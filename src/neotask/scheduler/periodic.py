@@ -171,6 +171,10 @@ class PeriodicTaskManager:
         Returns:
             周期任务ID
         """
+        if interval_seconds is None or interval_seconds <= 0:
+            # 0/负间隔会让 next_run 永远到期，扫描循环退化为热点循环
+            raise ValueError("interval_seconds must be greater than 0")
+
         task_id = task_id or self._generate_task_id()
 
         definition = PeriodicTaskDefinition(
@@ -309,6 +313,11 @@ class PeriodicTaskManager:
 
             instance = self._tasks[task_id]
             definition = instance.definition
+
+            if "interval_seconds" in kwargs:
+                interval_seconds = kwargs["interval_seconds"]
+                if interval_seconds is None or interval_seconds <= 0:
+                    raise ValueError("interval_seconds must be greater than 0")
 
             # 更新定义字段
             for key, value in kwargs.items():

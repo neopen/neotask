@@ -274,11 +274,14 @@ class WorkerPool:
             return TaskPriority.NORMAL.value
         return task.priority.value
 
-    async def _requeue_unstarted_task(self, task_id: str, attempts: int = 5) -> bool:
+    async def _requeue_unstarted_task(
+            self, task_id: str, attempts: int = 5, delay: float = 0
+    ) -> bool:
         """把已出队但未能开始执行的任务放回队列。
 
         多进程共享 SQLite 时写锁竞争可能让 ``start_task`` 抛错；此时任务已经从
         队列移除却仍是 PENDING，若不重新入队就会永久滞留（无人执行也无法等待）。
+        ``delay`` 用于锁后端故障这类需要退避的场景，避免立即重试形成忙循环。
         """
         try:
             priority = await self._resolve_task_priority(task_id)
@@ -287,7 +290,7 @@ class WorkerPool:
 
         for attempt in range(1, attempts + 1):
             try:
-                if await self._queue.push(task_id, priority):
+                if await self._queue.push(task_id, priority, delay=delay):
                     warning(f"Re-queued unstarted task {task_id} (attempt {attempt})")
                     return True
                 error(f"Re-queue task {task_id} rejected by queue (attempt {attempt}/{attempts})")
@@ -459,7 +462,20 @@ class WorkerPool:
                     watchdog = WatchDog(self._lock_manager, interval_ratio=0.3)
                     await watchdog.start(lock_key, ttl=30)
                 except Exception as e:
-                    error(f"Failed to acquire lock: {e}")
+                    error(
+                        f"Failed to acquire lock for task {task_id}: {e}; re-queueing"
+                    )
+                    # 锁后端暂时不可用时任务已出队，必须放回队列，否则它会一直
+                    # 停在 PENDING 且无人执行。先尽力释放，避免半成功获取的锁
+                    # 残留到 TTL 结束、让重新入队的副本再次拿不到锁。
+                    try:
+                        await self._lock_manager.release(lock_key)
+                    except Exception as release_err:
+                        debug(
+                            f"Failed to release lock {lock_key} after acquire error: "
+                            f"{release_err}"
+                        )
+                    await self._requeue_unstarted_task(task_id, delay=0.5)
                     return
             else:
                 # 无锁管理器（内存模式），不需要锁

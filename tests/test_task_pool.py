@@ -54,6 +54,15 @@ async def echo_executor(data: Dict[str, Any]) -> Dict[str, Any]:
     return {"echo": data}
 
 
+def _wait_until(predicate, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
 # ========== 测试类 ==========
 
 class TestTaskPoolInit:
@@ -558,6 +567,66 @@ class TestTaskPoolManagement:
             result = pool.wait_for_result(task_id, timeout=10)
             assert result == {"success": True, "attempts": 2}
             assert pool.get_status(task_id) == "success"
+
+    def test_retry_requeue_failure_marks_failed(self):
+        """手动重试入队失败时不能把任务留在无人执行的 PENDING"""
+        with TaskPool(
+            executor=failing_executor,
+            config=TaskPoolConfig(max_retries=0)
+        ) as pool:
+            task_id = pool.submit({"test": "retry_rejected"})
+            with pytest.raises(Exception):
+                pool.wait_for_result(task_id, timeout=10)
+            assert pool.get_status(task_id) == "failed"
+
+            async def deny_push(*args, **kwargs):
+                return False
+
+            original_push = pool._queue_scheduler.push
+            pool._queue_scheduler.push = deny_push
+            try:
+                assert pool.retry(task_id) is False
+            finally:
+                pool._queue_scheduler.push = original_push
+
+            assert pool.get_status(task_id) == "failed"
+            assert "queue rejected" in (pool.get_result(task_id)["error"] or "")
+
+    def test_lock_backend_error_requeues_task(self):
+        """锁后端瞬时异常时任务应重新入队，而不是从队列消失"""
+        class FlakyLock:
+            def __init__(self):
+                self.attempts = 0
+
+            async def acquire(self, *args, **kwargs):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise RuntimeError("lock backend unavailable")
+                return True
+
+            async def release(self, *args, **kwargs):
+                return True
+
+        with TaskPool(executor=echo_executor) as pool:
+            pool._worker_pool._lock_manager = FlakyLock()
+            task_id = pool.submit({"hello": "world"})
+
+            result = pool.wait_for_result(task_id, timeout=10)
+            assert result == {"echo": {"hello": "world"}}
+
+    def test_delete_completed_task_updates_local_counter(self):
+        """删除已成功任务后，本地 completed_count 应与存储口径一致"""
+        with TaskPool(executor=echo_executor) as pool:
+            task_id = pool.submit({"hello": "counter"})
+            assert pool.wait_for_result(task_id, timeout=10) == {
+                "echo": {"hello": "counter"}
+            }
+            assert _wait_until(lambda: pool.get_stats()["completed_count"] == 1)
+
+            assert pool.delete(task_id) is True
+            stats = pool.get_stats()
+            assert stats["completed_count"] == 0
+            assert stats["completed"] == 0
 
 
 class TestTaskPoolQueueControl:

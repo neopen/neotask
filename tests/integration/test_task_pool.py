@@ -12,11 +12,13 @@ See LICENSE File For Details.
 
 import pytest
 import asyncio
+import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any
 
 from neotask.api.task_pool import TaskPool, TaskPoolConfig
-from neotask.models.task import TaskStatus, TaskPriority
+from neotask.models.task import Task, TaskStatus, TaskPriority
 
 
 def _coverage_active() -> bool:
@@ -807,6 +809,161 @@ class TestTaskPoolEventBackpressure:
             assert stats["dropped_events"] > 0
         finally:
             release.set()
+            pool.shutdown()
+
+
+class TestTaskPoolAdversarialRecovery:
+    """真实使用中容易遗漏的异常路径"""
+
+    def test_restores_pending_task_missing_from_queue(self, tmp_path):
+        """崩溃后任务表有 PENDING、队列无副本时，启动必须自动补回队列"""
+        db = tmp_path / "restore-pending.db"
+        config = TaskPoolConfig.sqlite(str(db))
+        config.enable_reclaimer = False
+        pool = TaskPool(lambda data: {"echo": data}, config=config)
+        pool.start()
+        try:
+            pool.pause()
+            task_id = pool.submit({"x": 1})
+            assert pool.get_status(task_id) == "pending"
+        finally:
+            pool.shutdown()
+
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("DELETE FROM queue")
+            conn.commit()
+        finally:
+            conn.close()
+
+        recovered = TaskPool(lambda data: {"echo": data}, config=config)
+        recovered.start()
+        try:
+            assert recovered.wait_for_result(task_id, timeout=10) == {"echo": {"x": 1}}
+        finally:
+            recovered.shutdown()
+
+    def test_delayed_task_keeps_due_time_across_restart(self, tmp_path):
+        """持久化延时任务重启后不得被恢复逻辑提前执行"""
+        db = tmp_path / "delayed-restart.db"
+        config = TaskPoolConfig.sqlite(str(db))
+        first = TaskPool(lambda data: {"echo": data}, config=config)
+        first.start()
+        task_id = first.submit({"x": 3}, delay=1)
+        first.shutdown(graceful=False)
+
+        recovered = TaskPool(lambda data: {"echo": data}, config=config)
+        recovered.start()
+        try:
+            time.sleep(0.2)
+            assert recovered.get_status(task_id) == "pending"
+            assert recovered.wait_for_result(task_id, timeout=5) == {"echo": {"x": 3}}
+        finally:
+            recovered.shutdown()
+
+    def test_local_reclaimer_does_not_steal_live_remote_task(self, tmp_path):
+        """没有节点视图时不能仅凭 TTL 抢回其它节点仍在执行的长任务"""
+        config = TaskPoolConfig.sqlite(str(tmp_path / "reclaim-live.db"))
+        config.reclaimer_interval = 0.1
+        pool = TaskPool(lambda data: {"echo": data}, config=config)
+        pool.start()
+        try:
+            live = Task(
+                task_id="live-running",
+                data={"x": 2},
+                status=TaskStatus.RUNNING,
+                node_id="other-live-node",
+                ttl=1,
+                started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+            )
+            pool._run_coroutine(pool._task_repo.save(live))
+            results = pool._run_coroutine(pool._reclaimer.reclaim_now())
+
+            assert results == []
+            assert pool.get_status("live-running") == "running"
+            assert pool._run_coroutine(pool._queue_scheduler.size()) == 0
+        finally:
+            pool.shutdown()
+
+    def test_normal_shutdown_does_not_report_unexpected_loop_exit(self, monkeypatch):
+        critical_messages = []
+        monkeypatch.setattr(
+            "neotask.api.task_pool.critical", critical_messages.append
+        )
+        pool = TaskPool(lambda data: data, config=TaskPoolConfig.memory())
+        pool.start()
+        pool.shutdown()
+
+        assert critical_messages == []
+
+    def test_base_exception_does_not_kill_pool(self):
+        """执行器抛出 SystemExit 不能杀死事件循环，后续任务仍应完成"""
+        calls = []
+
+        def executor(data):
+            calls.append(data["n"])
+            if data["n"] == 1:
+                raise SystemExit("boom")
+            return {"n": data["n"]}
+
+        config = TaskPoolConfig.memory()
+        config.max_retries = 0
+        pool = TaskPool(executor, config=config)
+        pool.start()
+        try:
+            first = pool.submit({"n": 1})
+            with pytest.raises(Exception, match="SystemExit: boom"):
+                pool.wait_for_result(first, timeout=5)
+            assert pool.get_status(first) == "failed"
+
+            second = pool.submit({"n": 2})
+            assert pool.wait_for_result(second, timeout=5) == {"n": 2}
+            assert calls == [1, 2]
+        finally:
+            pool.shutdown()
+
+    def test_nonserializable_result_marks_failed_and_pool_survives(self, tmp_path):
+        """结果无法持久化时必须收尾为 FAILED，不能永久停留 RUNNING"""
+        def executor(data):
+            if data.get("bad"):
+                return object()
+            return {"ok": True}
+
+        pool = TaskPool(
+            executor, config=TaskPoolConfig.sqlite(str(tmp_path / "nonserializable.db"))
+        )
+        pool.start()
+        try:
+            bad = pool.submit({"bad": True})
+            with pytest.raises(Exception, match="Failed to persist task result"):
+                pool.wait_for_result(bad, timeout=5)
+            assert pool.get_status(bad) == "failed"
+            assert "Failed to persist task result" in pool.get_task(bad)["error"]
+
+            good = pool.submit({"bad": False})
+            assert pool.wait_for_result(good, timeout=5) == {"ok": True}
+        finally:
+            pool.shutdown()
+
+    def test_sync_api_inside_executor_fails_fast_without_deadlock(self):
+        """执行器内误调同步 API 必须立即报错，不能等待自身事件循环"""
+        holder = {}
+
+        def executor(data):
+            try:
+                holder["pool"].get_status("anything")
+            except RuntimeError as exc:
+                return {"error": str(exc)}
+            return {"error": None}
+
+        pool = TaskPool(executor, config=TaskPoolConfig.memory())
+        holder["pool"] = pool
+        pool.start()
+        try:
+            task_id = pool.submit({})
+            result = pool.wait_for_result(task_id, timeout=5)
+            assert "sync API cannot be called" in result["error"]
+        finally:
             pool.shutdown()
 
 

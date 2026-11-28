@@ -114,6 +114,7 @@ class TaskReclaimer:
         self._node_manager = node_manager
         self._dead_letter = dead_letter
         self._orphan_reclaim_warned = False
+        self._timeout_reclaim_warned = False
 
         self._running = False
         self._reclaim_loop_task: Optional[asyncio.Task] = None
@@ -229,7 +230,19 @@ class TaskReclaimer:
 
     async def _reclaim_timeout_tasks(self) -> List[ReclaimResult]:
         """回收超时任务"""
-        results = []
+        results: List[ReclaimResult] = []
+
+        # 没有节点视图时无法区分“长任务”与“死亡节点遗留任务”，按 TTL
+        # 强制抢回会把其它存活节点的任务重复执行；实际执行超时由 Worker 负责。
+        active_nodes = await self._get_active_nodes()
+        if active_nodes is None:
+            if not self._timeout_reclaim_warned:
+                warning(
+                    "Timeout reclaim skipped: no node manager configured, "
+                    "cannot determine whether the executor is still alive"
+                )
+                self._timeout_reclaim_warned = True
+            return results
 
         # 获取所有 RUNNING 状态的任务
         running_tasks = await self._task_repo.list_by_status(
@@ -239,6 +252,8 @@ class TaskReclaimer:
 
         now = time.time()
         for task in running_tasks:
+            if not task.node_id or task.node_id in active_nodes:
+                continue
             # 检查是否超时
             if task.started_at:
                 elapsed = now - task.started_at.timestamp()

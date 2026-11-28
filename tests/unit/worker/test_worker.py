@@ -363,3 +363,48 @@ class TestWorkerPool:
         assert stats[1].failed_tasks == 5
 
         await pool.stop()
+
+
+class TestWorkerLockContention:
+    """锁竞争下已出队的任务不得被丢弃
+
+    回归场景：任务失败重试会立即重新入队，而上一轮执行者此时可能仍在收尾、
+    尚未释放任务锁。抢先取到重试副本的 worker 若在拿锁失败后直接返回，任务会
+    永远停在 PENDING 且队列中没有副本（50 任务重试风暴实测稳定复现 2 条）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_lock_held_requeues_task_with_delay(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        monkeypatch.setattr("neotask.worker.pool.LOCK_CONTENTION_RETRIES", 1)
+        lock_manager = Mock()
+        lock_manager.acquire = AsyncMock(return_value=False)
+        lock_manager.release = AsyncMock(return_value=True)
+        lock_manager.extend = AsyncMock(return_value=True)
+
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            prefetch_size=10,
+            lock_manager=lock_manager,
+            enable_prefetch=False,
+        )
+        # 只测取到任务后的锁竞争分支：不启动后台 worker，避免它们同时
+        # 消费同一个 Mock 队列，干扰对目标分支的确定性验证。
+        pool._semaphore = asyncio.Semaphore(1)
+        pool._worker_stats = {0: WorkerStats(worker_id=0, active_tasks=0)}
+
+        await pool._execute_task(0, "test_task")
+
+        # 未开始执行：任务必须带着延迟放回队列，而不是凭空消失
+        mock_lifecycle.start_task.assert_not_awaited()
+        mock_queue_scheduler.push.assert_awaited()
+        args, kwargs = mock_queue_scheduler.push.await_args
+        assert args[0] == "test_task"
+        assert kwargs["delay"] > 0

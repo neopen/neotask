@@ -11,6 +11,8 @@ See LICENSE File For Details.
 """
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -169,6 +171,7 @@ class TestReclaimerIntegration:
             data={},
             status=TaskStatus.RUNNING,
             priority=TaskPriority.NORMAL,
+            node_id="dead-node",
             started_at=datetime.now(timezone.utc)
         )
         # 设置较短的 TTL
@@ -182,7 +185,12 @@ class TestReclaimerIntegration:
             task_timeout=1,
             enable_timeout_reclaim=True
         )
-        reclaimer = TaskReclaimer(task_repo, queue_scheduler, lock, None, config)
+        reclaimer = TaskReclaimer(
+            task_repo, queue_scheduler, lock, None, config,
+            node_manager=SimpleNamespace(
+                node_id="local-node", get_active_nodes=AsyncMock(return_value=[])
+            ),
+        )
 
         await reclaimer.start()
 
@@ -214,6 +222,7 @@ class TestReclaimerIntegration:
             data={},
             status=TaskStatus.RUNNING,
             priority=TaskPriority.NORMAL,
+            node_id="dead-node",
             retry_count=3,
             started_at=datetime.now(timezone.utc)
         )
@@ -228,7 +237,12 @@ class TestReclaimerIntegration:
             max_retries=2,
             enable_timeout_reclaim=True
         )
-        reclaimer = TaskReclaimer(task_repo, queue_scheduler, lock, None, config)
+        reclaimer = TaskReclaimer(
+            task_repo, queue_scheduler, lock, None, config,
+            node_manager=SimpleNamespace(
+                node_id="local-node", get_active_nodes=AsyncMock(return_value=[])
+            ),
+        )
 
         await reclaimer.start()
 
@@ -259,6 +273,7 @@ class TestReclaimerIntegration:
                 data={},
                 status=TaskStatus.RUNNING,
                 priority=TaskPriority.NORMAL,
+                node_id="dead-node",
                 started_at=datetime.now(timezone.utc)
             )
             task.ttl = 1
@@ -269,7 +284,12 @@ class TestReclaimerIntegration:
             task_timeout=1,
             enable_timeout_reclaim=True
         )
-        reclaimer = TaskReclaimer(task_repo, queue_scheduler, lock, None, config)
+        reclaimer = TaskReclaimer(
+            task_repo, queue_scheduler, lock, None, config,
+            node_manager=SimpleNamespace(
+                node_id="local-node", get_active_nodes=AsyncMock(return_value=[])
+            ),
+        )
 
         await reclaimer.start()
 

@@ -53,6 +53,12 @@ from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import TaskRepository
 from neotask.worker.prefetcher import TaskPrefetcher, PrefetchConfig, PrefetchStrategy
 
+# 任务失败重试会立即重新入队，而上一轮执行者此时可能仍在收尾、尚未释放任务
+# 锁。取到重试副本的 worker 必须先短暂等待锁释放，不能直接把副本丢弃。
+LOCK_CONTENTION_RETRIES = 5
+LOCK_CONTENTION_RETRY_INTERVAL = 0.02
+LOCK_CONTENTION_REQUEUE_DELAY = 0.5
+
 
 @dataclass
 class WorkerStats:
@@ -422,8 +428,10 @@ class WorkerPool:
 
             except asyncio.CancelledError:
                 break
-            except Exception as e:
-                error(f"Worker {worker_id} error: {e}")
+            except BaseException as e:
+                # 任务层已把执行器异常折算为失败；此处兜底任何漏网的
+                # BaseException，避免单个 worker 任务杀死整个事件循环线程。
+                error(f"Worker {worker_id} error: {type(e).__name__}: {e}")
                 await asyncio.sleep(0.1)
 
         debug(f"Worker {worker_id} stopped")
@@ -469,6 +477,25 @@ class WorkerPool:
                 try:
                     lock_acquired = await self._lock_manager.acquire(lock_key, ttl=30)
                     if not lock_acquired:
+                        # 失败重试副本可能被上一轮执行者持锁期间抢先出队：
+                        # 短暂等待其释放锁，避免直接丢弃这份重试副本。
+                        for _ in range(LOCK_CONTENTION_RETRIES):
+                            await asyncio.sleep(LOCK_CONTENTION_RETRY_INTERVAL)
+                            lock_acquired = await self._lock_manager.acquire(
+                                lock_key, ttl=30
+                            )
+                            if lock_acquired:
+                                break
+                    if not lock_acquired:
+                        # 仍被其它执行者持有：任务已出队但未开始，必须放回
+                        # 队列，否则它会永远停留在 PENDING 且无人执行。
+                        warning(
+                            f"Task {task_id} lock held by another executor; "
+                            "re-queueing with delay"
+                        )
+                        await self._requeue_unstarted_task(
+                            task_id, delay=LOCK_CONTENTION_REQUEUE_DELAY
+                        )
                         return
 
                     from neotask.lock.watchdog import WatchDog
@@ -545,6 +572,17 @@ class WorkerPool:
                         f"Failed to persist completion for task {task_id} "
                         f"(storage closing?): {save_err}"
                     )
+                    # 单条结果无法落库（如结果不可 JSON 序列化）时不能让任务
+                    # 永远停在 RUNNING：尽力改为 FAILED 并带上原因，唤醒等待方。
+                    try:
+                        await self._lifecycle.fail_task(
+                            task_id, f"Failed to persist task result: {save_err}"
+                        )
+                    except Exception as fail_err:
+                        debug(
+                            f"Failed to mark task {task_id} as FAILED after "
+                            f"completion persistence error: {fail_err}"
+                        )
 
                 # 更新统计
                 self._worker_stats[worker_id].completed_tasks += 1
@@ -585,6 +623,18 @@ class WorkerPool:
             except Exception as e:
                 err = str(e)
                 error(f"Task {task_id} failed: {err}")
+                await self._handle_task_failure(
+                    task_id, err, current_retry, worker_id,
+                    cost_recorder.payload() or None,
+                )
+
+            except BaseException as e:
+                # 执行器抛出 SystemExit/KeyboardInterrupt 等 BaseException 时，
+                # 若继续向上抛会经 worker 任务进入事件循环，直接杀死整个
+                # TaskPool 的事件循环线程，导致所有同步 API 永久阻塞。
+                # 这里统一折算为任务失败，让线程池保持可用。
+                err = f"{type(e).__name__}: {e}"
+                error(f"Task {task_id} aborted by {err}")
                 await self._handle_task_failure(
                     task_id, err, current_retry, worker_id,
                     cost_recorder.payload() or None,

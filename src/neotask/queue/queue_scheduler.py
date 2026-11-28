@@ -113,6 +113,10 @@ class QueueScheduler:
             return False
 
         if delay > 0:
+            if self._priority_queue.supports_persistent_delayed:
+                await self._priority_queue.push_delayed(task_id, priority, delay)
+                self._notify_tasks_available()
+                return True
             return await self._delayed_queue.schedule(task_id, priority, delay)
         else:
             # 容量已在上面查过，避免 PriorityQueue 再查一次 size()
@@ -168,11 +172,23 @@ class QueueScheduler:
         available = max(0, self._max_size - current_size)
 
         immediate: List[tuple] = []  # (index, task_id, priority)
+        remaining = available
         for index, (task_id, priority, delay) in enumerate(tasks):
+            if remaining <= 0:
+                break
             if delay > 0:
-                results[index] = await self._delayed_queue.schedule(task_id, priority, delay)
-            elif len(immediate) < available:
+                if self._priority_queue.supports_persistent_delayed:
+                    await self._priority_queue.push_delayed(task_id, priority, delay)
+                    results[index] = True
+                else:
+                    results[index] = await self._delayed_queue.schedule(
+                        task_id, priority, delay
+                    )
+                if results[index]:
+                    remaining -= 1
+            else:
                 immediate.append((index, task_id, priority))
+                remaining -= 1
 
         if immediate:
             pushed = await self._priority_queue.push_batch(
@@ -206,7 +222,7 @@ class QueueScheduler:
         event.clear()
         # 暂停时 pop() 恒返回空，不能以 size>0 判定「有任务」并立即返回，
         # 否则消费者陷入 pop→空→wait→True 的忙等，独占事件循环饿死其它协程。
-        if not self._paused and await self._priority_queue.size() > 0:
+        if not self._paused and await self.priority_size() > 0:
             return True
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
@@ -249,12 +265,16 @@ class QueueScheduler:
 
     async def size(self) -> int:
         """获取队列总大小（包括正在处理的任务？）"""
+        if self._priority_queue.supports_persistent_delayed:
+            return await self._priority_queue.size()
         priority_size = await self._priority_queue.size()
         delayed_size = await self._delayed_queue.size()
         return priority_size + delayed_size
 
     async def priority_size(self) -> int:
         """获取优先级队列大小"""
+        if self._priority_queue.supports_persistent_delayed:
+            return await self._priority_queue.size() - await self._priority_queue.delayed_size()
         return await self._priority_queue.size()
 
     async def count_by_priority(self) -> Dict[int, int]:
@@ -271,6 +291,8 @@ class QueueScheduler:
 
     async def delayed_size(self) -> int:
         """获取延迟队列大小"""
+        if self._priority_queue.supports_persistent_delayed:
+            return await self._priority_queue.delayed_size()
         return await self._delayed_queue.size()
 
     async def drain_delayed(self) -> int:
@@ -282,6 +304,11 @@ class QueueScheduler:
         Returns:
             被转移的任务数量
         """
+        if self._priority_queue.supports_persistent_delayed:
+            persistent_drained = await self._priority_queue.promote_delayed()
+            if persistent_drained:
+                self._notify_tasks_available()
+            return persistent_drained
         drained = await self._delayed_queue.drain()
         for task_id, priority in drained:
             await self._priority_queue.push(task_id, priority, check_capacity=False)
@@ -344,8 +371,8 @@ class QueueScheduler:
 
     async def get_stats(self) -> QueueSchedulerStats:
         """获取统计信息"""
-        priority_size = await self._priority_queue.size()
-        delayed_size = await self._delayed_queue.size()
+        priority_size = await self.priority_size()
+        delayed_size = await self.delayed_size()
         total_size = priority_size + delayed_size
 
         return QueueSchedulerStats(
@@ -362,6 +389,13 @@ class QueueScheduler:
         """获取详细统计信息"""
         priority_stats = await self._priority_queue.get_stats()
         delayed_stats = await self._delayed_queue.get_stats()
+        priority_size = await self.priority_size()
+        delayed_size = await self.delayed_size()
+        priority_stats["size"] = priority_size
+        priority_stats["usage_ratio"] = (
+            priority_size / self._max_size if self._max_size > 0 else 0
+        )
+        delayed_stats["size"] = delayed_size
 
         return {
             "priority_queue": priority_stats,

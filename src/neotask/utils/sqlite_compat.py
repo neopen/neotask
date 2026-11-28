@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union, cast
 
 import aiosqlite
 
@@ -45,15 +45,16 @@ def _is_readonly_sql(sql: str) -> bool:
 class LoopBoundCursor:
     """代理 ``aiosqlite.Cursor``。
 
-    只读语句返回的是**已缓冲**游标：``SELECT`` 的结果在
-    :meth:`LoopBoundSQLiteConnection.execute` 内一次取完并关闭语句，此后
-    ``fetch*`` 只读取内存副本。原因是 SQLite 的读快照在语句存活期间固定，
-    若 ``execute`` 与 ``fetch`` 分两次投递，其它协程在此期间发起的 SELECT
-    会复用同一条读连接上尚未结束的旧快照，读到写入提交前的陈旧数据
-    （跨实例状态判定会因此误判）。
+    **所有**语句都返回已缓冲游标：结果行 / ``description`` / ``rowcount``
+    在 :meth:`LoopBoundSQLiteConnection.execute` 内一次取完并关闭底层语句，
+    此后 ``fetch*`` 只读取内存副本。原因有两条：
 
-    写语句仍返回实时游标，``fetchone`` / ``fetchall`` 等在专用事件循环中执行；
-    ``description`` / ``rowcount`` 等只读属性直接暴露。
+    - 读语句：SQLite 的读快照在语句存活期间固定，若 ``execute`` 与 ``fetch``
+      分两次投递，其它协程在此期间发起的 SELECT 会复用同一条读连接上尚未
+      结束的旧快照，读到写入提交前的陈旧数据（跨实例状态判定会因此误判）；
+    - 写语句（如 ``DELETE ... RETURNING``）：语句存活期间连接仍处于事务中，
+      若此时其它协程的写触发 ``commit()``，SQLite 会直接报
+      ``cannot commit transaction - SQL statements in progress``。
     """
 
     def __init__(
@@ -63,13 +64,17 @@ class LoopBoundCursor:
             *,
             rows: Optional[List[Any]] = None,
             description: Any = None,
+            rowcount: int = -1,
+            lastrowid: Any = None,
     ) -> None:
         self._owner = owner
         self._cursor: Any = cursor
-        # 已缓冲模式：只读语句在 execute 内一次性取完全部行并关闭游标
+        # 已缓冲模式：语句在 execute 内一次性取完结果并关闭游标
         self._rows = rows
         self._pos = 0
         self._description = description
+        self._rowcount = rowcount
+        self._lastrowid = lastrowid
 
     async def fetchone(self) -> Optional[Any]:
         if self._rows is not None:
@@ -116,14 +121,14 @@ class LoopBoundCursor:
     def rowcount(self) -> int:
         """受影响的行数"""
         if self._rows is not None:
-            return -1
+            return self._rowcount
         return self._cursor.rowcount
 
     @property
     def lastrowid(self) -> Optional[int]:
         """最后插入行的 ID"""
         if self._rows is not None:
-            return None
+            return cast(Optional[int], self._lastrowid)
         return self._cursor.lastrowid
 
     async def __aenter__(self) -> "LoopBoundCursor":
@@ -167,6 +172,9 @@ class LoopBoundSQLiteConnection:
         # 未显式给出 isolation_level 时按 aiosqlite 默认（隐式事务）处理，
         # 保证直接构造代理的调用方仍能正常提交。
         self._autocommit = connect_kwargs.get("isolation_level", "") is None
+        # 调用方是否通过本代理显式执行过 BEGIN：自动提交模式下只有这种情况
+        # 的 commit() 才有实际内容，其余可直接 no-op（省一次跨 loop 派发）。
+        self._explicit_transaction = False
         # 读写分离：同一进程内用两条连接。
         # - 写连接只执行 INSERT/UPDATE/DELETE，永远不会持有读事务，写操作直接
         #   申请写锁，遇到其它进程持锁时由 busy_timeout 正常排队等待；
@@ -272,16 +280,21 @@ class LoopBoundSQLiteConnection:
         return await run_on_loop(fn, loop=loop)
 
     async def execute(self, sql: str, parameters: Optional[Iterable[Any]] = None) -> LoopBoundCursor:
-        """执行 SQL 并返回 loop 安全的游标代理。
+        """执行 SQL 并返回 loop 安全的（已缓冲）游标代理。
 
         SELECT / WITH 走只读连接，其余语句走写连接（见 ``__init__`` 注释）。
-        写语句持写串行锁执行，避免落入其它协程的批量事务窗口（BEGIN…COMMIT）。
 
-        只读语句持读串行锁把「执行 → 取完 → 关闭」一次完成：快照在语句开始时
-        固定，若中途让出给其它协程，它们随后发起的 SELECT 会复用本语句尚未
-        结束的旧快照，读到已提交写入之前的陈旧数据。结果是返回已缓冲游标。
+        两类语句都在锁内把「执行 → 取完 → 关闭」一次完成：
+
+        - 只读：快照在语句开始时固定，若中途让出给其它协程，它们随后发起的
+          SELECT 会复用本语句尚未结束的旧快照，读到已提交写入之前的陈旧数据；
+        - 写：``DELETE ... RETURNING`` 之类返回行的语句在语句存活期间会让连接
+          停留在事务中，若让出锁后其它协程触发 ``commit()``，SQLite 会报
+          ``cannot commit transaction - SQL statements in progress``。
         """
         readonly = _is_readonly_sql(sql)
+        if not readonly and sql.lstrip()[:5].upper() == "BEGIN":
+            self._explicit_transaction = True
 
         async def _factory(conn: aiosqlite.Connection) -> LoopBoundCursor:
             async def _exec() -> Any:
@@ -289,20 +302,22 @@ class LoopBoundSQLiteConnection:
                     return await conn.execute(sql)
                 return await conn.execute(sql, parameters)
 
-            if not readonly:
-                async with self._write_lock_on_loop():
-                    cursor = await _exec()
-                return LoopBoundCursor(self, cursor)
-
-            async with self._read_lock_on_loop():
+            lock = self._read_lock_on_loop() if readonly else self._write_lock_on_loop()
+            async with lock:
                 cursor = await _exec()
                 try:
                     rows = await cursor.fetchall()
                     description = cursor.description
+                    rowcount = cursor.rowcount if not readonly else -1
+                    lastrowid = cursor.lastrowid if not readonly else None
                 finally:
                     await cursor.close()
             return LoopBoundCursor(
-                self, rows=list(rows), description=description
+                self,
+                rows=list(rows),
+                description=description,
+                rowcount=rowcount,
+                lastrowid=lastrowid,
             )
 
         return await self._run(_factory, readonly=readonly)
@@ -312,12 +327,16 @@ class LoopBoundSQLiteConnection:
             sql: str,
             parameters: Iterable[Iterable[Any]],
     ) -> LoopBoundCursor:
-        """批量执行 SQL（持写串行锁）。"""
+        """批量执行 SQL（持写串行锁，返回已缓冲游标）。"""
 
         async def _factory(conn: aiosqlite.Connection) -> LoopBoundCursor:
             async with self._write_lock_on_loop():
                 cursor = await conn.executemany(sql, parameters)
-                return LoopBoundCursor(self, cursor)
+                try:
+                    rowcount = cursor.rowcount
+                finally:
+                    await cursor.close()
+            return LoopBoundCursor(self, rows=[], rowcount=rowcount)
 
         return await self._run(_factory)
 
@@ -418,35 +437,47 @@ class LoopBoundSQLiteConnection:
         return await self._run(_factory)
 
     async def executescript(self, sql_script: str) -> LoopBoundCursor:
-        """执行 SQL 脚本。"""
+        """执行 SQL 脚本（持写串行锁，执行完立即关闭底层语句）。"""
 
         async def _factory(conn: aiosqlite.Connection) -> LoopBoundCursor:
-            cursor = await conn.executescript(sql_script)
-            return LoopBoundCursor(self, cursor)
+            async with self._write_lock_on_loop():
+                cursor = await conn.executescript(sql_script)
+                try:
+                    rowcount = cursor.rowcount
+                finally:
+                    await cursor.close()
+            return LoopBoundCursor(self, rows=[], rowcount=rowcount)
 
         return await self._run(_factory)
 
     async def commit(self) -> None:
         """提交事务（自动提交模式下为安全 no-op，仅作用于写连接）。
 
-        自动提交模式下每条语句自成事务，没有显式 BEGIN 时 commit 无内容可提交；
-        直接返回，避免为一次空操作多付一次跨 loop 派发。若调用方手动执行了
-        ``BEGIN``（``in_transaction`` 为真），仍按原路径提交。
+        自动提交模式下每条语句自成事务，没有显式 BEGIN 时 commit 无内容可提交。
+        ``in_transaction`` 的判定必须在专用 loop 内、写串行锁内完成：锁外读取
+        到的状态可能属于其它协程正在执行的事务，据此发起 COMMIT 会提交别人的
+        半成品事务，或在语句仍活跃时触发
+        ``cannot commit transaction - SQL statements in progress``。
         """
-
-        async def _factory(conn: aiosqlite.Connection) -> None:
-            async with self._write_lock_on_loop():
-                await conn.commit()
 
         if self._write_conn is None:
             return
-        if self._autocommit and not self._write_conn.in_transaction:
+        # 自动提交且未显式 BEGIN：每条语句自成事务，commit 无内容可提交
+        if self._autocommit and not self._explicit_transaction:
             return
+
+        async def _factory(conn: aiosqlite.Connection) -> None:
+            async with self._write_lock_on_loop():
+                self._explicit_transaction = False
+                if self._autocommit and not conn.in_transaction:
+                    return
+                await conn.commit()
 
         await self._run(_factory)
 
     async def rollback(self) -> None:
         """回滚事务（仅作用于写连接，持写串行锁）。"""
+        self._explicit_transaction = False
 
         async def _factory(conn: aiosqlite.Connection) -> None:
             async with self._write_lock_on_loop():
@@ -467,6 +498,7 @@ class LoopBoundSQLiteConnection:
         self._bound_loop = None
         self._write_lock = None
         self._read_lock = None
+        self._explicit_transaction = False
 
         # loop 已不可用时直接放弃：守护线程退出后连接随之释放
         if loop is None or loop.is_closed() or not loop.is_running():

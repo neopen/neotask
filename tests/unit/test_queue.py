@@ -223,6 +223,18 @@ class TestQueueScheduler:
     """测试队列调度器"""
 
     @pytest.mark.asyncio
+    async def test_pop_non_positive_count_preserves_tasks(self):
+        """0/负弹出数不能被后端解释为无限制并清空队列"""
+        scheduler = QueueScheduler()
+        await scheduler.push("kept", 2)
+
+        assert await scheduler.pop(0) == []
+        assert await scheduler.pop(-1) == []
+        assert await scheduler.pop_with_priority(0) == []
+        assert await scheduler.pop_with_priority(-1) == []
+        assert await scheduler.pop() == ["kept"]
+
+    @pytest.mark.asyncio
     async def test_push_immediate(self):
         """测试即时任务入队"""
         scheduler = QueueScheduler()
@@ -299,6 +311,25 @@ class TestQueueScheduler:
             assert await scheduler.pop(1) == ["task-delayed"]
         finally:
             await scheduler.stop()
+
+    @pytest.mark.asyncio
+    async def test_wait_for_task_ignores_future_persistent_delayed_tasks(self, tmp_path):
+        """只有未来延迟任务时必须阻塞等待，不能按总队列大小忙等"""
+        from neotask.storage.sqlite import SQLiteQueueRepository
+
+        repo = SQLiteQueueRepository(str(tmp_path / "wait-delayed.db"))
+        scheduler = QueueScheduler(repo, max_size=10)
+        try:
+            assert await scheduler.push("future", 2, delay=60)
+            started = time.perf_counter()
+            woke = await scheduler.wait_for_task(timeout=0.05)
+            elapsed = time.perf_counter() - started
+
+            assert woke is False
+            assert elapsed >= 0.04
+            assert await scheduler.pop() == []
+        finally:
+            await repo.close()
 
     @pytest.mark.asyncio
     async def test_wait_for_task_times_out(self):

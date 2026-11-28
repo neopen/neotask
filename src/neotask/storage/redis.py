@@ -45,6 +45,7 @@ from neotask.storage.base import (
 #: 队列 zset 键：任务仓储的「创建即入队」原子脚本需要直接写入这两个键
 _QUEUE_PRIORITY_KEY = redis_key("queue:priority")
 _QUEUE_DELAYED_KEY = redis_key("queue:delayed")
+_QUEUE_DELAYED_PRIORITY_KEY = redis_key("queue:delayed:priorities")
 
 #: 终态任务不再接受进度更新（与 SQLite 后端保持一致）
 _TERMINAL_STATUS_VALUES = {
@@ -835,6 +836,8 @@ class RedisTaskRepository(TaskRepository):
 class RedisQueueRepository(QueueRepository):
     """Redis-based priority queue repository."""
 
+    supports_persistent_delayed = True
+
     def __init__(self, redis_url: str, max_connections: int = 10):
         self.redis_url = redis_url
         self.max_connections = max_connections
@@ -842,8 +845,11 @@ class RedisQueueRepository(QueueRepository):
         self._client: Optional[Any] = None
         self._queue_key = _QUEUE_PRIORITY_KEY
         self._delayed_key = _QUEUE_DELAYED_KEY
+        self._delayed_priority_key = _QUEUE_DELAYED_PRIORITY_KEY
 
         self._pop_script: Optional[Any] = None
+        self._pop_delayed_script: Optional[Any] = None
+        self._promote_script: Optional[Any] = None
 
     async def _get_client(self) -> Any:
         """Get Redis client with connection pooling."""
@@ -863,10 +869,23 @@ class RedisQueueRepository(QueueRepository):
             client = await self._get_client()
             lua_script = """
             local queue_key = KEYS[1]
+            local delayed_key = KEYS[2]
             local count = tonumber(ARGV[1])
+            local now = tonumber(ARGV[2])
+            local delayed_ids = redis.call(
+                'ZRANGEBYSCORE', delayed_key, '-inf', now, 'LIMIT', 0, count
+            )
+            for _, task_id in ipairs(delayed_ids) do
+                local priority = tonumber(redis.call(
+                    'HGET', KEYS[3], task_id
+                )) or 2
+                redis.call('ZADD', queue_key, priority, task_id)
+                redis.call('ZREM', delayed_key, task_id)
+                redis.call('HDEL', KEYS[3], task_id)
+            end
             local task_ids = redis.call('ZRANGE', queue_key, 0, count-1)
-            if #task_ids > 0 then
-                redis.call('ZREM', queue_key, unpack(task_ids))
+            for _, task_id in ipairs(task_ids) do
+                redis.call('ZREM', queue_key, task_id)
             end
             return task_ids
             """
@@ -880,7 +899,10 @@ class RedisQueueRepository(QueueRepository):
         if delay > 0:
             # 延迟任务使用单独的延迟队列
             execute_at = time.time() + delay
-            await client.zadd(self._delayed_key, {task_id: execute_at})
+            pipe = client.pipeline(transaction=True)
+            pipe.zadd(self._delayed_key, {task_id: execute_at})
+            pipe.hset(self._delayed_priority_key, task_id, priority)
+            await pipe.execute()
         else:
             await client.zadd(self._queue_key, {task_id: priority})
 
@@ -897,42 +919,36 @@ class RedisQueueRepository(QueueRepository):
         return len(items)
 
     async def pop(self, count: int = 1) -> List[str]:
-        """弹出任务（先处理延迟队列，再弹出优先级队列）"""
-        client = await self._get_client()
-
-        # 1. 处理到期的延迟任务
-        now = time.time()
-        delayed_tasks = await client.zrangebyscore(
-            self._delayed_key, 0, now, start=0, num=count
-        )
-
-        if delayed_tasks:
-            # 移除延迟队列中的任务
-            await client.zrem(self._delayed_key, *delayed_tasks)
-            # queue:delayed 只存 task_id 到到期时间的映射 不带优先级字段
-            # 迁移回优先级队列时无法还原 统一按 NORMAL 入队
-            for task_id in delayed_tasks:
-                await client.zadd(self._queue_key, {task_id: TaskPriority.NORMAL.value})
-
-        # 2. 从优先级队列弹出
+        """原子地提升到期任务并从优先级队列弹出"""
+        if count <= 0:
+            return []
         script = await self._get_pop_script()
-        pop_result = await script(keys=[self._queue_key], args=[count])
-
-        return pop_result
+        return await script(
+            keys=[self._queue_key, self._delayed_key, self._delayed_priority_key],
+            args=[count, time.time()],
+        )
 
     async def pop_delayed(self, count: int = 1) -> List[str]:
-        """仅弹出到期的延迟任务（不自动加入优先级队列）"""
+        """仅原子地弹出到期的延迟任务（不自动加入优先级队列）"""
+        if count <= 0:
+            return []
         client = await self._get_client()
-        now = time.time()
-
-        task_ids = await client.zrangebyscore(
-            self._delayed_key, 0, now, start=0, num=count
+        if self._pop_delayed_script is None:
+            self._pop_delayed_script = client.register_script("""
+                local task_ids = redis.call(
+                    'ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1],
+                    'LIMIT', 0, tonumber(ARGV[2])
+                )
+                for _, task_id in ipairs(task_ids) do
+                    redis.call('ZREM', KEYS[1], task_id)
+                    redis.call('HDEL', KEYS[2], task_id)
+                end
+                return task_ids
+            """)
+        return await self._pop_delayed_script(
+            keys=[self._delayed_key, self._delayed_priority_key],
+            args=[time.time(), count]
         )
-
-        if task_ids:
-            await client.zrem(self._delayed_key, *task_ids)
-
-        return task_ids
 
     async def remove(self, task_id: str) -> bool:
         """移除任务"""
@@ -941,6 +957,7 @@ class RedisQueueRepository(QueueRepository):
         removed = await client.zrem(self._queue_key, task_id)
         if not removed:
             removed = await client.zrem(self._delayed_key, task_id)
+            await client.hdel(self._delayed_priority_key, task_id)
 
         return removed > 0
 
@@ -952,6 +969,29 @@ class RedisQueueRepository(QueueRepository):
         pipe.zcard(self._delayed_key)
         priority_size, delayed_size = await pipe.execute()
         return int(priority_size) + int(delayed_size)
+
+    async def delayed_size(self) -> int:
+        client = await self._get_client()
+        return int(await client.zcard(self._delayed_key))
+
+    async def promote_delayed(self) -> int:
+        client = await self._get_client()
+        if self._promote_script is None:
+            self._promote_script = client.register_script("""
+                local task_ids = redis.call('ZRANGE', KEYS[1], 0, -1)
+                for _, task_id in ipairs(task_ids) do
+                    local priority = tonumber(redis.call(
+                        'HGET', KEYS[3], task_id
+                    )) or 2
+                    redis.call('ZADD', KEYS[2], priority, task_id)
+                    redis.call('ZREM', KEYS[1], task_id)
+                    redis.call('HDEL', KEYS[3], task_id)
+                end
+                return #task_ids
+            """)
+        return int(await self._promote_script(
+            keys=[self._delayed_key, self._queue_key, self._delayed_priority_key]
+        ))
 
     async def count_by_priority(self) -> Dict[int, int]:
         """按优先级统计排队任务数（每个档位一次 ZCOUNT，合并为一个 pipeline）"""
@@ -969,6 +1009,8 @@ class RedisQueueRepository(QueueRepository):
 
     async def peek(self, count: int = 1) -> List[str]:
         """查看队首任务"""
+        if count <= 0:
+            return []
         client = await self._get_client()
         return await client.zrange(self._queue_key, 0, count - 1)
 
@@ -977,6 +1019,7 @@ class RedisQueueRepository(QueueRepository):
         client = await self._get_client()
         await client.delete(self._queue_key)
         await client.delete(self._delayed_key)
+        await client.delete(self._delayed_priority_key)
 
     async def contains(self, task_id: str) -> bool:
         """检查任务是否在队列中"""

@@ -215,3 +215,24 @@ async def test_commit_dispatched_after_manual_begin(tmp_path):
         await cursor.close()
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_returning_cursor_is_drained_before_concurrent_commit(tmp_path):
+    """DELETE ... RETURNING 的语句必须在 commit 前收尾，否则共享连接报事务冲突"""
+    conn = create_connection(str(tmp_path / "returning-commit.db"))
+    try:
+        await conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        await conn.execute("INSERT INTO t VALUES (1)")
+        await conn.execute("BEGIN")
+
+        cursor = await conn.execute("DELETE FROM t WHERE id = 1 RETURNING id")
+        # 不先 fetch：实现必须在 execute 内取完并关闭底层游标，commit 才能进行
+        await conn.commit()
+        assert await cursor.fetchall() == [(1,)]
+
+        result = await conn.execute("SELECT COUNT(*) FROM t")
+        assert (await result.fetchone())[0] == 0
+        await result.close()
+    finally:
+        await conn.close()

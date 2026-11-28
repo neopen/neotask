@@ -412,7 +412,7 @@ class MemoryQueueRepository(QueueRepository):
         removed.clear()
         self._tombstones = 0
 
-    async def push(self, task_id: str, priority: int) -> None:
+    async def push(self, task_id: str, priority: int, delay: float = 0) -> None:
         """入队
 
         使用优先级作为第一排序键，序列号作为第二排序键确保 FIFO。
@@ -420,7 +420,10 @@ class MemoryQueueRepository(QueueRepository):
         Args:
             task_id: 任务ID
             priority: 优先级（数字越小优先级越高）
+            delay: 内存队列不支持延迟，传入正数时拒绝
         """
+        if delay > 0:
+            raise ValueError("MemoryQueueRepository does not support delayed tasks")
         with self._lock:
             self._enqueue_locked(task_id, priority)
             if is_debug_enabled():

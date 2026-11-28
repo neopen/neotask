@@ -68,7 +68,8 @@ _QUEUE_SCHEMA_STATEMENTS = (
     CREATE TABLE IF NOT EXISTS queue (
         task_id TEXT PRIMARY KEY,
         priority INTEGER NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        execute_at REAL
     )
     """,
     """
@@ -83,6 +84,18 @@ async def _ensure_queue_schema(conn: Any) -> None:
     for statement in _QUEUE_SCHEMA_STATEMENTS:
         cursor = await conn.execute(statement)
         await cursor.close()
+    cursor = await conn.execute("PRAGMA table_info(queue)")
+    try:
+        columns = {row[1] for row in await cursor.fetchall()}
+    finally:
+        await cursor.close()
+    if "execute_at" not in columns:
+        try:
+            await conn.execute("ALTER TABLE queue ADD COLUMN execute_at REAL")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+        await conn.commit()
 
 
 def _serialize_field(name: str, value: Any) -> Any:
@@ -853,6 +866,7 @@ class SQLiteQueueRepository(QueueRepository):
 
     #: 队列落盘，重启后未执行的任务仍在队列中
     is_persistent = True
+    supports_persistent_delayed = True
 
     def __init__(
             self,
@@ -889,12 +903,15 @@ class SQLiteQueueRepository(QueueRepository):
         await _ensure_queue_schema(conn)
         await conn.commit()
 
-    async def push(self, task_id: str, priority: int) -> None:
+    async def push(self, task_id: str, priority: int, delay: float = 0) -> None:
         await self._ensure_init()
+        import time
         from datetime import datetime
         await self._conn.execute(
-            "INSERT OR REPLACE INTO queue (task_id, priority, created_at) VALUES (?, ?, ?)",
-            (task_id, priority, datetime.now().isoformat())
+            "INSERT OR REPLACE INTO queue (task_id, priority, created_at, execute_at) "
+            "VALUES (?, ?, ?, ?)",
+            (task_id, priority, datetime.now().isoformat(),
+             time.time() + delay if delay > 0 else None),
         )
         await self._conn.commit()
 
@@ -916,6 +933,8 @@ class SQLiteQueueRepository(QueueRepository):
         return len(items)
 
     async def pop(self, count: int = 1) -> List[str]:
+        if count <= 0:
+            return []
         await self._ensure_init()
 
         if _HAS_DELETE_RETURNING:
@@ -923,9 +942,11 @@ class SQLiteQueueRepository(QueueRepository):
             cursor = await self._conn.execute(
                 "DELETE FROM queue WHERE task_id IN ("
                 "SELECT task_id FROM queue "
-                "ORDER BY priority ASC, created_at ASC LIMIT ?"
+                "WHERE execute_at IS NULL OR execute_at <= ? "
+                "ORDER BY CASE WHEN execute_at IS NULL THEN 0 ELSE 1 END, "
+                "priority ASC, COALESCE(execute_at, created_at) ASC LIMIT ?"
                 ") RETURNING task_id",
-                (count,)
+                (time.time(), count)
             )
             try:
                 rows = await cursor.fetchall()
@@ -936,8 +957,11 @@ class SQLiteQueueRepository(QueueRepository):
 
         # 旧版 SQLite：无 RETURNING，SELECT + DELETE 非原子（仅单进程安全）
         cursor = await self._conn.execute(
-            "SELECT task_id FROM queue ORDER BY priority ASC, created_at ASC LIMIT ?",
-            (count,)
+            "SELECT task_id FROM queue "
+            "WHERE execute_at IS NULL OR execute_at <= ? "
+            "ORDER BY CASE WHEN execute_at IS NULL THEN 0 ELSE 1 END, "
+            "priority ASC, COALESCE(execute_at, created_at) ASC LIMIT ?",
+            (time.time(), count)
         )
         try:
             rows = await cursor.fetchall()
@@ -973,12 +997,49 @@ class SQLiteQueueRepository(QueueRepository):
             await cursor.close()
         return row[0] if row else 0
 
+    async def delayed_size(self) -> int:
+        await self._ensure_init()
+        conn = self._conn
+        assert conn is not None
+        cursor = await conn.execute(
+            "SELECT COUNT(*) FROM queue WHERE execute_at IS NOT NULL"
+        )
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        return row[0] if row else 0
+
+    async def contains(self, task_id: str) -> bool:
+        await self._ensure_init()
+        conn = self._conn
+        assert conn is not None
+        cursor = await conn.execute(
+            "SELECT 1 FROM queue WHERE task_id = ?", (task_id,)
+        )
+        try:
+            return await cursor.fetchone() is not None
+        finally:
+            await cursor.close()
+
+    async def promote_delayed(self) -> int:
+        await self._ensure_init()
+        conn = self._conn
+        assert conn is not None
+        cursor = await conn.execute(
+            "UPDATE queue SET execute_at = NULL WHERE execute_at IS NOT NULL"
+        )
+        changed = cursor.rowcount
+        await cursor.close()
+        await conn.commit()
+        return changed
+
     async def count_by_priority(self) -> Dict[int, int]:
         """按优先级分组计数（走 idx_queue_order 索引）"""
         await self._ensure_init()
         conn: Any = self._conn
         cursor = await conn.execute(
-            "SELECT priority, COUNT(*) FROM queue GROUP BY priority"
+            "SELECT priority, COUNT(*) FROM queue WHERE execute_at IS NULL GROUP BY priority"
         )
         try:
             rows = await cursor.fetchall()
@@ -987,10 +1048,15 @@ class SQLiteQueueRepository(QueueRepository):
         return {int(priority): int(count) for priority, count in rows}
 
     async def peek(self, count: int = 1) -> List[str]:
+        if count <= 0:
+            return []
         await self._ensure_init()
         cursor = await self._conn.execute(
-            "SELECT task_id FROM queue ORDER BY priority ASC, created_at ASC LIMIT ?",
-            (count,)
+            "SELECT task_id FROM queue "
+            "WHERE execute_at IS NULL OR execute_at <= ? "
+            "ORDER BY CASE WHEN execute_at IS NULL THEN 0 ELSE 1 END, "
+            "priority ASC, COALESCE(execute_at, created_at) ASC LIMIT ?",
+            (time.time(), count)
         )
         try:
             rows = await cursor.fetchall()

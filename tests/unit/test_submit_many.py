@@ -162,6 +162,82 @@ class TestRepositoryBatch:
         await task_repo.delete("r-full")
 
     @pytest.mark.asyncio
+    async def test_sqlite_non_positive_pop_and_peek_preserve_queue(self, tmp_path):
+        repo = SQLiteQueueRepository(str(tmp_path / "nonpositive.db"))
+        try:
+            await repo.push("kept", TaskPriority.NORMAL.value)
+            assert await repo.pop(0) == []
+            assert await repo.pop(-1) == []
+            assert await repo.peek(0) == []
+            assert await repo.peek(-1) == []
+            assert await repo.size() == 1
+            assert await repo.pop() == ["kept"]
+        finally:
+            await repo.close()
+
+    @pytest.mark.asyncio
+    async def test_sqlite_concurrent_legacy_queue_upgrade(self, tmp_path):
+        import asyncio
+        import sqlite3
+
+        db = tmp_path / "legacy-queue.db"
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute(
+                "CREATE TABLE queue (task_id TEXT PRIMARY KEY, "
+                "priority INTEGER NOT NULL, created_at TEXT NOT NULL)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        repos = [
+            SQLiteQueueRepository(str(db)),
+            SQLiteQueueRepository(str(db)),
+        ]
+        try:
+            await asyncio.gather(*(repo._ensure_init() for repo in repos))
+            await repos[0].push("upgraded", TaskPriority.NORMAL.value)
+            assert await repos[1].pop() == ["upgraded"]
+        finally:
+            for repo in repos:
+                await repo.close()
+
+    @pytest.mark.asyncio
+    async def test_redis_delayed_priority_survives_promotion(self):
+        import asyncio
+
+        from neotask.storage.redis import RedisQueueRepository
+
+        redis_lib = pytest.importorskip("redis")
+
+        redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/14")
+        try:
+            client = redis_lib.Redis.from_url(redis_url, decode_responses=True)
+            client.ping()
+        except Exception as exc:
+            pytest.skip(f"redis unavailable: {exc}")
+
+        repo = RedisQueueRepository(redis_url)
+        ids = ["delayed-critical-regression", "normal-regression"]
+        try:
+            for task_id in ids:
+                await repo.remove(task_id)
+            await repo.push(ids[0], TaskPriority.CRITICAL.value, delay=0.01)
+            await repo.push(ids[1], TaskPriority.NORMAL.value)
+            await asyncio.sleep(0.03)
+
+            assert await repo.pop(0) == []
+            assert await repo.pop(-1) == []
+            assert await repo.size() == 2
+            assert await repo.pop(2) == ids
+            assert await repo.delayed_size() == 0
+        finally:
+            for task_id in ids:
+                await repo.remove(task_id)
+            await repo.close()
+
+    @pytest.mark.asyncio
     async def test_sqlite_push_batch(self, tmp_path):
         repo = SQLiteQueueRepository(str(tmp_path / "batch.db"))
         items = [(f"sq-{i}", TaskPriority.HIGH.value) for i in range(3)]
@@ -179,6 +255,52 @@ class TestRepositoryBatch:
         ])
         assert results == [True, True, False]
         assert await scheduler.size() == 2
+
+    @pytest.mark.asyncio
+    async def test_sqlite_persistent_delayed_capacity_and_stats(self, tmp_path):
+        repo = SQLiteQueueRepository(str(tmp_path / "delayed-capacity.db"))
+        scheduler = QueueScheduler(queue_repo=repo, max_size=1)
+        try:
+            assert await scheduler.push("late", TaskPriority.NORMAL.value, delay=60)
+            assert await scheduler.size() == 1
+            assert await scheduler.priority_size() == 0
+            assert await scheduler.delayed_size() == 1
+            stats = await scheduler.get_stats()
+            assert stats.priority_queue_size == 0
+            assert stats.delayed_queue_size == 1
+            assert stats.total_size == 1
+            detailed = await scheduler.get_detailed_stats()
+            assert detailed["priority_queue"]["size"] == 0
+            assert detailed["delayed_queue"]["size"] == 1
+            assert await scheduler.push("now", TaskPriority.HIGH.value) is False
+            assert await scheduler.pop() == []
+            assert await scheduler.contains("late") is True
+
+            assert await scheduler.drain_delayed() == 1
+            assert await scheduler.size() == 1
+            assert await scheduler.priority_size() == 1
+            assert await scheduler.delayed_size() == 0
+            assert await scheduler.pop() == ["late"]
+        finally:
+            await repo.close()
+
+    @pytest.mark.asyncio
+    async def test_sqlite_batch_delayed_tasks_use_persistent_queue(self, tmp_path):
+        repo = SQLiteQueueRepository(str(tmp_path / "delayed-batch.db"))
+        scheduler = QueueScheduler(queue_repo=repo, max_size=2)
+        try:
+            results = await scheduler.push_batch([
+                ("late-0", TaskPriority.HIGH.value, 60),
+                ("late-1", TaskPriority.NORMAL.value, 60),
+                ("overflow", TaskPriority.NORMAL.value, 0),
+            ])
+            assert results == [True, True, False]
+            assert await scheduler.size() == 2
+            assert await scheduler.delayed_size() == 2
+            assert await repo.contains("late-0") is True
+            assert await repo.contains("late-1") is True
+        finally:
+            await repo.close()
 
 
 class TestSubmitMany:

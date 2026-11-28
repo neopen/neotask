@@ -702,6 +702,7 @@ class TaskLifecycleManager:
             self,
             push: Callable[[str, int], Awaitable[bool]],
             limit: int = 1000,
+            contains: Optional[Callable[[str], Awaitable[bool]]] = None,
     ) -> int:
         """把任务表中仍为 PENDING 的任务重新入队
 
@@ -715,11 +716,24 @@ class TaskLifecycleManager:
         Returns:
             成功恢复的任务数量
         """
-        tasks = await self._task_repo.list_by_status(TaskStatus.PENDING, limit=limit)
         restored = 0
-        for task in tasks:
-            if await push(task.task_id, task.priority.value):
-                restored += 1
+        offset = 0
+        while restored < limit:
+            tasks = await self._task_repo.list_by_status(
+                TaskStatus.PENDING, limit=limit, offset=offset
+            )
+            if not tasks:
+                break
+            for task in tasks:
+                if contains is not None and await contains(task.task_id):
+                    continue
+                if await push(task.task_id, task.priority.value):
+                    restored += 1
+                    if restored >= limit:
+                        break
+            if contains is None or len(tasks) < limit:
+                break
+            offset += len(tasks)
 
         if restored:
             info(f"Restored {restored} pending task(s) into queue")
@@ -1629,15 +1643,36 @@ class TaskLifecycleManager:
             limit: int = 100,
             offset: int = 0
     ) -> List[Task]:
-        """列出任务"""
+        """列出任务
+
+        不指定 ``status`` 时按状态轮流取样：各状态分别取出最多 ``limit`` 条，
+        再逐轮交错合并。这样既不会被某一状态的大量任务挤掉其它状态，也能
+        保证返回数量随 ``limit`` 生效（``limit`` 小于状态数时也至少返回一条，
+        而不是按 ``limit // 状态数`` 得到 0 条）。
+        """
         if status:
             return await self._task_repo.list_by_status(status, limit, offset)
+        if limit <= 0:
+            return []
 
-        # 获取所有状态的任务
-        tasks = []
-        for s in TaskStatus:
-            tasks.extend(await self._task_repo.list_by_status(s, limit // 5, offset))
-        return tasks[:limit]
+        per_status = [
+            await self._task_repo.list_by_status(s, offset + limit, 0)
+            for s in TaskStatus
+        ]
+        tasks: List[Task] = []
+        index = 0
+        while len(tasks) < offset + limit:
+            appended = False
+            for batch in per_status:
+                if index < len(batch):
+                    tasks.append(batch[index])
+                    appended = True
+                    if len(tasks) >= offset + limit:
+                        break
+            if not appended:
+                break
+            index += 1
+        return tasks[offset:]
 
     async def _emit_event(self, event_type: str, task_id: str, data=None):
         """发送事件"""

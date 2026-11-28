@@ -564,8 +564,10 @@ class CheckpointRepository(ABC):
 class QueueRepository(ABC):
     """Repository interface for task queue."""
 
+    supports_persistent_delayed = False
+
     @abstractmethod
-    async def push(self, task_id: str, priority: int) -> None:
+    async def push(self, task_id: str, priority: int, delay: float = 0) -> None:
         """Push task to queue with priority."""
         pass
 
@@ -606,6 +608,15 @@ class QueueRepository(ABC):
     async def clear(self) -> None:
         """Clear all tasks from queue."""
         pass
+
+    async def delayed_size(self) -> int:
+        return 0
+
+    async def promote_delayed(self) -> int:
+        return 0
+
+    async def contains(self, task_id: str) -> bool:
+        return False
 
     async def count_by_priority(self) -> Dict[int, int]:
         """统计各优先级的排队任务数；不支持的后端返回空字典。

@@ -231,6 +231,14 @@ class TaskScheduler:
             # 确保是真正的事件循环对象
             loop = self._pool._loop
             if isinstance(loop, asyncio.AbstractEventLoop):
+                # 任务内部调用同步 API 会等自己所属的循环，永久死锁
+                if threading.current_thread() is getattr(self._pool, '_loop_thread', None):
+                    coro.close()
+                    raise RuntimeError(
+                        "TaskScheduler sync API cannot be called from inside a "
+                        "task running on the pool's event loop; use the *_async "
+                        "method instead."
+                    )
                 future = asyncio.run_coroutine_threadsafe(coro, loop)
                 return future.result()
 

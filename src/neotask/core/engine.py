@@ -460,7 +460,7 @@ class TaskEngine:
         Returns:
             是否成功唤醒并重新入队
         """
-        task = await self._lifecycle_manager.get_task(task_id)
+        task = await self._lifecycle_manager.get_task(task_id, refresh=True)
         if not task or task.status != TaskStatus.WAITING:
             return False
 

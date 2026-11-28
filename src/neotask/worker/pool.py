@@ -223,10 +223,23 @@ class WorkerPool:
         with self._lock:
             exec_task = self._running_tasks.get(task_id)
         if exec_task is not None:
+            if exec_task.done():
+                # 协程已结束（完成/失败/挂起）但 done 回调尚未清理运行表：
+                # 交给调用方按生命周期状态处理，避免把 waiting 任务误报为已取消
+                self._on_exec_task_done(task_id, exec_task)
+                return False
+            # 挂起中的任务可能尚未离开运行表：以存储状态为准，交给调用方
+            # 通过生命周期取消，不能把 cancel 当成已生效
+            task = await self._lifecycle.get_task(task_id, refresh=True)
+            if task is None or task.status not in (
+                TaskStatus.PENDING,
+                TaskStatus.RUNNING,
+            ):
+                return False
             # 兜底挂接回调：运行表也可能由外部直接登记（如测试/自定义调度），
             # 不能只依赖 worker 轮询清理（空队列退避最长 0.5s 才清理一次）
             exec_task.add_done_callback(
-                lambda task: self._on_exec_task_done(task_id, task)
+                lambda done_task: self._on_exec_task_done(task_id, done_task)
             )
             exec_task.cancel()
             return True

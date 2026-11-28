@@ -1127,6 +1127,8 @@ class TaskPool:
     def cancel(self, task_id: str) -> bool:
         """取消任务（同步）"""
         self._ensure_running()
+        # 其它节点可能已推进状态：先刷新本实例缓存，避免用陈旧状态做 CAS
+        self._run_coroutine(self._lifecycle.get_task(task_id, refresh=True))
         self._forget_unenqueued(task_id)
         self._worker_pool.forget_pending_retry(task_id)
         if self._run_coroutine(self._queue_scheduler.remove(task_id)):
@@ -1138,6 +1140,8 @@ class TaskPool:
 
     async def cancel_async(self, task_id: str) -> bool:
         """取消任务（异步）"""
+        # 其它节点可能已推进状态：先刷新本实例缓存，避免用陈旧状态做 CAS
+        await self._lifecycle.get_task(task_id, refresh=True)
         self._forget_unenqueued(task_id)
         self._worker_pool.forget_pending_retry(task_id)
         if await self._queue_scheduler.remove(task_id):
@@ -1155,7 +1159,8 @@ class TaskPool:
         """删除任务（异步）"""
         self._forget_unenqueued(task_id)
         self._worker_pool.forget_pending_retry(task_id)
-        task = await self._lifecycle.get_task(task_id)
+        # 刷新后再修正计数，避免按陈旧状态减错计数器
+        task = await self._lifecycle.get_task(task_id, refresh=True)
         deleted = await self._lifecycle.delete_task(task_id)
         if deleted and task is not None:
             # deleted 事件负载保持 null（契约稳定），计数在删除入口本地修正
@@ -1194,7 +1199,10 @@ class TaskPool:
 
     async def signal_async(self, task_id: str, payload: Any = None) -> bool:
         """向等待中的任务发送信号（异步）"""
-        task = await self._lifecycle.get_task(task_id)
+        # signal 可能由非执行节点发起：本实例缓存往往仍是任务创建时的
+        # PENDING 副本，必须先回查存储，否则会把真实的 waiting 任务误判为
+        # 不可唤醒。
+        task = await self._lifecycle.get_task(task_id, refresh=True)
         if not task or task.status != TaskStatus.WAITING:
             return False
 

@@ -336,7 +336,7 @@ class TaskDispatcher:
         Worker 出队时会因状态不是 PENDING 而直接跳过。已在队列中的 PENDING 任务
         不会重复入队；RUNNING / SUCCESS 任务不允许重试，避免重复执行或覆盖结果。
         """
-        task = await self._lifecycle.get_task(task_id)
+        task = await self._lifecycle.get_task(task_id, refresh=True)
         if not task:
             return False
 

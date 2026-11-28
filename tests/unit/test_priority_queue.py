@@ -221,6 +221,20 @@ class TestPriorityQueue:
         assert tasks_with_priority == []
 
     @pytest.mark.asyncio
+    async def test_non_positive_counts_are_empty(self, priority_queue):
+        await priority_queue.push("kept", 1)
+
+        assert await priority_queue.pop(0) == []
+        assert await priority_queue.pop(-1) == []
+        assert await priority_queue.pop_with_priority(0) == []
+        assert await priority_queue.pop_with_priority(-1) == []
+        assert await priority_queue.peek(0) == []
+        assert await priority_queue.peek(-1) == []
+        assert await priority_queue.peek_with_priority(0) == []
+        assert await priority_queue.peek_with_priority(-1) == []
+        assert await priority_queue.pop() == ["kept"]
+
+    @pytest.mark.asyncio
     async def test_fifo_for_same_priority(self, priority_queue):
         """测试相同优先级下的 FIFO 顺序"""
         await priority_queue.push("first", 1)

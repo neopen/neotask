@@ -358,5 +358,21 @@ class TaskDispatcher:
         priority_value = task.priority.value
 
         if delay > 0:
-            return await self._queue.schedule_delayed(task_id, priority_value, delay)
-        return await self._queue.push(task_id, priority_value)
+            queued = await self._queue.schedule_delayed(
+                task_id, priority_value, delay
+            )
+        else:
+            queued = await self._queue.push(task_id, priority_value)
+
+        if not queued:
+            # 任务已从终态重置为 PENDING，入队失败必须收尾；否则它会一直停在
+            # PENDING 且不在任何队列中，既不会执行也无法再次被领取。
+            warning(
+                f"Retry for task {task_id} could not be enqueued; marking as FAILED"
+            )
+            await self._lifecycle.fail_task(
+                task_id,
+                "Failed to requeue task for retry: queue rejected task",
+                allow_pending=True,
+            )
+        return queued

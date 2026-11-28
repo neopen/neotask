@@ -355,10 +355,15 @@ class MetricsCollector:
             with self._lock:
                 self._metrics.retry_counts.append(retry_count)
 
+        old = (old_status or "").lower()
         with self._lock:
             self._metrics.total_failed += 1
-            if old_status == "waiting":
+            if old == "waiting":
                 self._metrics.waiting = max(0, self._metrics.waiting - 1)
+            elif old == "pending":
+                # 入队被拒 / 启动即失败：任务从未进入执行，pending gauge 必须回退，
+                # 否则指标会长期虚高（队列已空但 pending 不为 0）。
+                self._metrics.pending = max(0, self._metrics.pending - 1)
             else:
                 self._metrics.running = max(0, self._metrics.running - 1)
 
@@ -376,8 +381,11 @@ class MetricsCollector:
         """
         with self._lock:
             self._metrics.total_cancelled += 1
-            if old_status == "waiting":
+            old = (old_status or "").lower()
+            if old == "waiting":
                 self._metrics.waiting = max(0, self._metrics.waiting - 1)
+            elif old == "pending":
+                self._metrics.pending = max(0, self._metrics.pending - 1)
             else:
                 self._metrics.running = max(0, self._metrics.running - 1)
 

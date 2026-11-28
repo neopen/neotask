@@ -69,6 +69,28 @@ class TestMetricsCollector:
         assert summary["success_rate"] == 0.0
 
     @pytest.mark.asyncio
+    async def test_failed_pending_task_decrements_pending(self, metrics_collector):
+        """入队被拒等从未开始的任务失败后，pending 计数必须回退"""
+        await metrics_collector.record_task_submit("task_pending", priority=2)
+        await metrics_collector.record_task_failed("task_pending", old_status="PENDING")
+
+        summary = metrics_collector.get_summary()
+        assert summary["pending"] == 0
+        assert summary["running"] == 0
+        assert summary["total_failed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_cancelled_pending_task_decrements_pending(self, metrics_collector):
+        """尚未开始的取消任务同样必须回退 pending 计数"""
+        await metrics_collector.record_task_submit("task_pending", priority=2)
+        await metrics_collector.record_task_cancelled("task_pending", old_status="PENDING")
+
+        summary = metrics_collector.get_summary()
+        assert summary["pending"] == 0
+        assert summary["running"] == 0
+        assert summary["total_cancelled"] == 1
+
+    @pytest.mark.asyncio
     async def test_record_task_cancelled(self, metrics_collector):
         """测试记录任务取消"""
         await metrics_collector.record_task_submit("task_001", priority=2)

@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Any, Union
 
-from neotask.common.logger import debug
+from neotask.common.logger import debug, warning
 from neotask.models.schedule import PeriodicTaskDefinition, PeriodicTaskInstance, PeriodicTaskStatus, MissedExecutionPolicy, PeriodicExecutionRecord
 from neotask.scheduler.cron_parser import CronParser
 
@@ -515,7 +515,8 @@ class PeriodicTaskManager:
 
             except asyncio.CancelledError:
                 break
-            except Exception:
+            except Exception as e:
+                warning(f"Periodic scheduler scan failed: {e}")
                 await asyncio.sleep(self._scan_interval)
 
     async def _execute_periodic_task(self, task_id: str, instance: PeriodicTaskInstance) -> None:

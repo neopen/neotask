@@ -436,13 +436,16 @@ class TaskEngine:
 
     async def cancel(self, task_id: str) -> bool:
         """取消任务"""
-        # 尝试从队列移除
-        removed = await self._queue_scheduler.remove(task_id)
-        if removed:
-            return await self._lifecycle_manager.cancel_task(task_id)
+        # 状态可能已被其它节点推动：刷新缓存，确保后续 CAS 基于最新状态
+        await self._lifecycle_manager.get_task(task_id, refresh=True)
 
-        # 尝试取消正在执行的任务
-        return await self._worker_pool.cancel_task(task_id)
+        # 尝试从队列移除；未在队列中则尝试取消正在执行的任务
+        removed = await self._queue_scheduler.remove(task_id)
+        if not removed and await self._worker_pool.cancel_task(task_id):
+            return True
+
+        # 等待中/已出队但未执行的任务：直接按生命周期状态取消
+        return await self._lifecycle_manager.cancel_task(task_id)
 
     async def signal(self, task_id: str, payload: Any = None) -> bool:
         """向等待中的任务发送信号

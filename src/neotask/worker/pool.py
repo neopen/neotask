@@ -539,6 +539,10 @@ class WorkerPool:
                         # 残留到 TTL 结束、让重新入队的副本再次拿不到锁。
                         try:
                             await self._lock_manager.release(lock_key)
+                            # 已就地释放：清掉标记，避免外层 finally 二次释放，
+                            # 那会误删其它节点刚拿到的同名锁
+                            lock_acquired = False
+                            watchdog = None
                         except Exception as release_err:
                             debug(
                                 f"Failed to release lock {lock_key} after acquire error: "

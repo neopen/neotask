@@ -885,6 +885,43 @@ class TestExecuteTaskResourceCleanup:
         assert stats.is_busy is False
 
 
+    @pytest.mark.asyncio
+    async def test_watchdog_start_failure_releases_lock_once(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        """看门狗启动失败时只释放一次锁
+
+        就地释放后必须清掉 ``lock_acquired``，否则外层 finally 会二次 release，
+        在 Redis 模式下可能删掉其它节点刚拿到的同名锁。
+        """
+        class BoomWatchDog:
+            def __init__(self, lock, interval_ratio=0.3):
+                pass
+
+            async def start(self, key, ttl):
+                raise RuntimeError("watchdog start failed")
+
+            async def stop(self, key):
+                raise AssertionError("stop must not be called after failed start")
+
+        monkeypatch.setattr("neotask.lock.watchdog.WatchDog", BoomWatchDog)
+
+        lock_manager = Mock()
+        lock_manager.acquire = AsyncMock(return_value=True)
+        lock_manager.release = AsyncMock(return_value=True)
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle, lock_manager,
+        )
+
+        await pool._execute_task(0, "test_task")
+
+        lock_manager.release.assert_awaited_once_with("task:test_task")
+        assert pool._worker_stats[0].active_tasks == 0
+
+
 class TestDeadLetterCasGuard:
     """终态 CAS 失败时不得投递死信
 

@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -28,6 +28,11 @@ from neotask.scheduler.cron_parser import CronParser
 from neotask.scheduler.periodic import PeriodicTaskManager
 from neotask.scheduler.time_wheel import TimeWheel
 from neotask.storage.periodic import create_periodic_store
+
+# 重启前回收上一轮调度线程的等待上限（秒）
+SCHEDULER_JOIN_TIMEOUT = 5.0
+# 启动时等待 TaskPool 事件循环就绪的上限（秒）
+POOL_LOOP_WAIT_TIMEOUT = 5.0
 
 
 class TaskScheduler:
@@ -113,6 +118,8 @@ class TaskScheduler:
         self._persistence_warning_emitted = False
 
         self._running = False
+        self._shutting_down = False
+        self._lifecycle_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -128,74 +135,116 @@ class TaskScheduler:
             3. 启动TimeWheel（如果启用）
             4. 启动调度线程
 
+        ``start``/``shutdown`` 由 ``_lifecycle_lock`` 串行化：两个线程同时首次
+        提交时若都能通过 ``_running`` 判定，就会各建一套 PeriodicTaskManager 并
+        各起一条扫描线程，同一到期任务被提交两次；停机过程中并发重启则会用
+        ``_stop_event.clear()`` 唤醒尚未退出的旧线程，得到同样的双份调度。
+
         设计模式: Template Method Pattern - 定义启动流程
         """
-        # 先启动 TaskPool（它会在独立线程中启动事件循环）
-        self._pool.start()
+        with self._lifecycle_lock:
+            if self._shutting_down:
+                raise RuntimeError("TaskScheduler is shutting down")
+            if self._running:
+                return
 
-        # 等待 TaskPool 的事件循环就绪
-        import time
-        timeout = 5
-        start_time = time.time()
-        while (not hasattr(self._pool, '_loop') or
-               self._pool._loop is None or
-               not isinstance(self._pool._loop, asyncio.AbstractEventLoop)) and \
-                time.time() - start_time < timeout:
-            time.sleep(0.01)
+            # 先回收上一轮可能仍存活的调度线程，再放行新的 stop_event
+            self._reap_scheduler_thread()
 
-        if not hasattr(self._pool, '_loop') or self._pool._loop is None:
-            raise RuntimeError("TaskPool event loop not available")
+            # 启动 TaskPool（它会在独立线程中启动事件循环）
+            self._pool.start()
 
-        if self._running:
+            # 等待 TaskPool 的事件循环就绪
+            timeout = POOL_LOOP_WAIT_TIMEOUT
+            start_time = time.time()
+            while (not hasattr(self._pool, '_loop') or
+                   self._pool._loop is None or
+                   not isinstance(self._pool._loop, asyncio.AbstractEventLoop)) and \
+                    time.time() - start_time < timeout:
+                time.sleep(0.01)
+
+            if not hasattr(self._pool, '_loop') or self._pool._loop is None:
+                raise RuntimeError("TaskPool event loop not available")
+
+            self._running = True
+            self._stop_event.clear()
+
+            # 获取 TaskPool 的事件循环
+            self._loop = self._pool._loop
+
+            try:
+                # 异步初始化组件（使用 TaskPool 的事件循环）
+                if self._config.enable_periodic_manager:
+                    # enable_persistence=True 时按存储类型创建周期任务专属存储，
+                    # 使 interval/cron/at 周期任务可跨重启恢复（见 FINDINGS 3.4）。
+                    periodic_store = None
+                    if self._config.enable_persistence:
+                        periodic_store = create_periodic_store(
+                            storage_type=self._config.storage_type,
+                            sqlite_path=self._config.sqlite_path,
+                            redis_url=self._config.redis_url,
+                        )
+                    self._periodic_manager = PeriodicTaskManager(
+                        task_pool=self._pool,
+                        storage=periodic_store
+                    )
+                    # 使用 call_soon_threadsafe + Future 的方式
+                    future = asyncio.run_coroutine_threadsafe(
+                        self._periodic_manager.start(),
+                        self._loop
+                    )
+                    try:
+                        future.result(timeout=5)
+                    except Exception as e:
+                        warning(f"Failed to start periodic manager: {e}")
+
+                if self._config.enable_time_wheel:
+                    self._time_wheel = TimeWheel(
+                        slot_count=self._config.time_wheel_slots,
+                        tick_interval=self._config.time_wheel_tick
+                    )
+                    future = asyncio.run_coroutine_threadsafe(
+                        self._time_wheel.start(self._on_delayed_task_ready),
+                        self._loop
+                    )
+                    try:
+                        future.result(timeout=5)
+                    except Exception as e:
+                        warning(f"Failed to start time wheel: {e}")
+
+                # 启动调度线程
+                self._start_scheduler_thread()
+            except BaseException:
+                # 半途失败必须整体回滚，否则 ``_running=True`` 而线程不存在，
+                # 周期任务永远不会被触发且后续 start() 会直接短路返回
+                self._running = False
+                self._stop_event.set()
+                self._reap_scheduler_thread()
+                raise
+
+    def _reap_scheduler_thread(self) -> None:
+        """等待上一轮调度线程真正退出
+
+        ``shutdown`` 的 join 有超时上限，卡在网络提交上的线程可能仍然存活。此时
+        直接重启会让两条循环同时扫描同一份周期任务表，每次触发都重复提交。
+        """
+        thread = self._scheduler_thread
+        if thread is None:
+            return
+        if not thread.is_alive():
+            self._scheduler_thread = None
             return
 
-        self._running = True
+        self._stop_event.set()
+        thread.join(timeout=SCHEDULER_JOIN_TIMEOUT)
+        if thread.is_alive():
+            raise RuntimeError(
+                "Previous TaskScheduler thread is still running after "
+                f"{SCHEDULER_JOIN_TIMEOUT}s; refuse to start a second scheduler "
+                "because it would double-fire every periodic task"
+            )
+        self._scheduler_thread = None
         self._stop_event.clear()
-
-        # 获取 TaskPool 的事件循环
-        self._loop = self._pool._loop
-
-        # 异步初始化组件（使用 TaskPool 的事件循环）
-        if self._config.enable_periodic_manager:
-            # enable_persistence=True 时按存储类型创建周期任务专属存储，
-            # 使 interval/cron/at 周期任务可跨重启恢复（见 FINDINGS 3.4）。
-            periodic_store = None
-            if self._config.enable_persistence:
-                periodic_store = create_periodic_store(
-                    storage_type=self._config.storage_type,
-                    sqlite_path=self._config.sqlite_path,
-                    redis_url=self._config.redis_url,
-                )
-            self._periodic_manager = PeriodicTaskManager(
-                task_pool=self._pool,
-                storage=periodic_store
-            )
-            # 使用 call_soon_threadsafe + Future 的方式
-            future = asyncio.run_coroutine_threadsafe(
-                self._periodic_manager.start(),
-                self._loop
-            )
-            try:
-                future.result(timeout=5)
-            except Exception as e:
-                print(f"Failed to start periodic manager: {e}")
-
-        if self._config.enable_time_wheel:
-            self._time_wheel = TimeWheel(
-                slot_count=self._config.time_wheel_slots,
-                tick_interval=self._config.time_wheel_tick
-            )
-            future = asyncio.run_coroutine_threadsafe(
-                self._time_wheel.start(self._on_delayed_task_ready),
-                self._loop
-            )
-            try:
-                future.result(timeout=5)
-            except Exception as e:
-                print(f"Failed to start time wheel: {e}")
-
-        # 启动调度线程
-        self._start_scheduler_thread()
 
     def _get_or_create_event_loop(self) -> asyncio.AbstractEventLoop:
         """获取或创建事件循环
@@ -231,6 +280,14 @@ class TaskScheduler:
             # 确保是真正的事件循环对象
             loop = self._pool._loop
             if isinstance(loop, asyncio.AbstractEventLoop):
+                # 任务内部调用同步 API 会等自己所属的循环，永久死锁
+                if threading.current_thread() is getattr(self._pool, '_loop_thread', None):
+                    coro.close()
+                    raise RuntimeError(
+                        "TaskScheduler sync API cannot be called from inside a "
+                        "task running on the pool's event loop; use the *_async "
+                        "method instead."
+                    )
                 future = asyncio.run_coroutine_threadsafe(coro, loop)
                 return future.result()
 
@@ -296,18 +353,17 @@ class TaskScheduler:
                             else:
                                 periodic_task.next_run = now + timedelta(seconds=periodic_task.interval_seconds)
 
-                            # 检查是否达到最大执行次数
-                            if periodic_task.max_runs and periodic_task.run_count >= periodic_task.max_runs:
-                                del self._periodic_tasks[task_id]
-                                continue
-
-                            # 执行任务
+                            # 执行任务（max_runs=1 时也必须先提交首次执行）
                             exec_task_id = f"EXEC_{task_id}_{periodic_task.run_count}_{uuid.uuid4().hex[:4]}"
                             self._pool.submit(
                                 periodic_task.data,
                                 exec_task_id,
                                 periodic_task.priority
                             )
+
+                            # 检查是否达到最大执行次数
+                            if periodic_task.max_runs and periodic_task.run_count >= periodic_task.max_runs:
+                                del self._periodic_tasks[task_id]
 
                 await asyncio.sleep(self._config.scan_interval)
 
@@ -319,17 +375,33 @@ class TaskScheduler:
     def shutdown(self, graceful: bool = True, timeout: float = 30) -> None:
         """关闭调度器
 
+        ``_lifecycle_lock`` 与 ``_shutting_down`` 让停机期间的并发提交要么排队
+        等停机结束，要么拿到明确异常，而不是在 ``start()`` 里把 ``_stop_event``
+        重新清空、复活一条仍在扫描的旧调度线程。
+
         Args:
             graceful: 是否优雅关闭，等待当前任务完成
             timeout: 优雅关闭超时时间（秒）
 
         设计模式: Template Method Pattern - 定义关闭流程
         """
+        with self._lifecycle_lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
+            try:
+                self._shutdown(graceful, timeout)
+            finally:
+                self._shutting_down = False
+
+    def _shutdown(self, graceful: bool, timeout: float) -> None:
         self._running = False
         self._stop_event.set()
 
         if self._scheduler_thread and self._scheduler_thread.is_alive():
-            self._scheduler_thread.join(timeout=5)
+            self._scheduler_thread.join(timeout=SCHEDULER_JOIN_TIMEOUT)
+        if self._scheduler_thread is not None and not self._scheduler_thread.is_alive():
+            self._scheduler_thread = None
 
         # 停机摘要所需数据必须在停止组件前采集
         delayed_pending = 0
@@ -394,9 +466,14 @@ class TaskScheduler:
     def _ensure_running(self) -> None:
         """确保调度器正在运行
 
+        停机过程中不允许惰性重启：``start()`` 会重建管理器并清空 ``_stop_event``，
+        那会把尚未退出的旧调度线程重新唤醒，同一周期任务被双份提交。
+
         设计模式: Lazy Initialization Pattern - 按需启动
         """
         if not self._running:
+            if self._shutting_down:
+                raise RuntimeError("TaskScheduler is shutting down")
             self.start()
 
     def _warn_if_periodic_not_durable(self) -> None:

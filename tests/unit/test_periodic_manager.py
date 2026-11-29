@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -57,6 +57,15 @@ class TestPeriodicTaskManager:
         assert task["name"] == "test_interval"
         assert task["interval_seconds"] == 60
         assert task["max_runs"] == 10
+
+    @pytest.mark.parametrize("interval", [0, -1, None])
+    async def test_create_interval_rejects_non_positive(self, periodic_manager, interval):
+        """0/负/缺失间隔会让 next_run 永远到期，必须在入口拒绝"""
+        with pytest.raises(ValueError, match="interval_seconds must be greater than 0"):
+            await periodic_manager.create_interval(
+                interval_seconds=interval,
+                task_data={"action": "test"},
+            )
 
     async def test_create_cron_task(self, periodic_manager):
         """测试创建Cron任务"""
@@ -127,6 +136,18 @@ class TestPeriodicTaskManager:
         task = await periodic_manager.get_task(task_id)
         assert task["name"] == "updated_name"
         assert task["priority"] == 3
+
+    @pytest.mark.parametrize("interval", [0, -1, None])
+    async def test_update_interval_rejects_non_positive(self, periodic_manager, interval):
+        task_id = await periodic_manager.create_interval(
+            interval_seconds=60, task_data={"action": "test"}
+        )
+
+        with pytest.raises(ValueError, match="interval_seconds must be greater than 0"):
+            await periodic_manager.update_task(task_id, interval_seconds=interval)
+
+        task = await periodic_manager.get_task(task_id)
+        assert task["interval_seconds"] == 60
 
     async def test_list_tasks(self, periodic_manager):
         """测试列出任务"""

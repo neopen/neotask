@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -91,6 +91,29 @@ class TestDelayedQueue:
 
         assert "task_1" not in executed
         assert "task_2" in executed
+
+    async def test_reschedule_replaces_old_deadline(self):
+        """同 ID 改期必须移除旧堆项，并按新数据仅执行一次"""
+        queue = DelayedQueue(check_interval=0.005)
+        executed = []
+
+        async def callback(task_id, priority, data=None):
+            executed.append((task_id, priority, data))
+
+        await queue.start(callback)
+        try:
+            await queue.schedule("same_task", 1, 10, {"version": 1})
+            await queue.schedule("same_task", 2, 0.01, {"version": 2})
+            assert await queue.size() == 1
+
+            deadline = time.monotonic() + 1
+            while not executed and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+
+            assert executed == [("same_task", 2, {"version": 2})]
+            assert await queue.size() == 0
+        finally:
+            await queue.stop()
 
     async def test_cancel_nonexistent_task(self):
         """测试取消不存在的任务"""

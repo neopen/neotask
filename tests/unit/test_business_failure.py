@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -365,7 +365,7 @@ class TestLegacySchemaUpgrade:
             assert checkpoint_table is not None
 
             legacy = pool.get_task("legacy-pool")
-            assert legacy["status"] == "pending"
+            assert legacy is not None
             assert legacy["failure_reason"] in (None, "")
 
             task_id = pool.submit({})

@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -11,13 +11,20 @@ See LICENSE File For Details.
 """
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from neotask.utils.redis_compat import DEFAULT_PROTOCOL, create_client, resolve_protocol
+from neotask.utils.redis_compat import (
+    DEFAULT_PROTOCOL,
+    LoopBoundRedisClient,
+    create_client,
+    resolve_protocol,
+)
 from tests.conftest import skip_if_no_redis
 
-REDIS_URL = "redis://127.0.0.1:6379/12"
+REDIS_URL = "redis://127.0.0.1:6379/2"
 KEY = "neotask:test:loop-bound-client"
 SET_KEY = f"{KEY}:set"
 
@@ -49,6 +56,58 @@ def _use_client_in_standalone_loop(client) -> None:
         assert await script(keys=[KEY]) == "from-loop-a"
 
     asyncio.run(_run())
+
+
+class TestLoopBoundScript:
+    async def test_script_is_registered_and_queued_in_pipeline(self):
+        owner = LoopBoundRedisClient("redis://127.0.0.1:6379/2")
+        pipeline = SimpleNamespace()
+        registered = []
+        pipeline.scripts = SimpleNamespace(add=registered.append)
+        commands = []
+
+        def evalsha(*args):
+            commands.append(args)
+            pipeline.last_result = 7
+            return pipeline
+
+        async def execute(raise_on_error=True):
+            return ["OK", pipeline.last_result]
+
+        def set_value(*args, **kwargs):
+            pipeline.last_result = "OK"
+            return pipeline
+
+        pipeline.set = set_value
+        pipeline.evalsha = evalsha
+        pipeline.execute = execute
+
+        async def run_factory(factory):
+            client = SimpleNamespace(
+                pipeline=lambda **kwargs: pipeline,
+                register_script=lambda source: SimpleNamespace(sha="script-sha", source=source),
+            )
+            return await factory(client)
+
+        owner._execute = run_factory
+        pipe = owner.pipeline()
+        pipe.set("key", "value")
+        queued = owner.register_script("return 7")(keys=["key"], args=[3], client=pipe)
+
+        assert queued is pipe
+        assert commands == []
+        assert await pipe.execute() == ["OK", 7]
+        assert commands == [("script-sha", 1, "key", 3)]
+        assert registered.pop().source == "return 7"
+
+    async def test_direct_script_executes_on_owner_loop(self):
+        owner = LoopBoundRedisClient("redis://127.0.0.1:6379/2")
+        execute = AsyncMock(return_value=9)
+        owner._execute = execute
+        script = owner.register_script("return 9")
+
+        assert await script(keys=["key"], args=[2]) == 9
+        execute.assert_awaited_once()
 
 
 @pytest.mark.asyncio

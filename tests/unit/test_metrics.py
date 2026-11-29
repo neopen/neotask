@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -69,6 +69,28 @@ class TestMetricsCollector:
         assert summary["success_rate"] == 0.0
 
     @pytest.mark.asyncio
+    async def test_failed_pending_task_decrements_pending(self, metrics_collector):
+        """入队被拒等从未开始的任务失败后，pending 计数必须回退"""
+        await metrics_collector.record_task_submit("task_pending", priority=2)
+        await metrics_collector.record_task_failed("task_pending", old_status="PENDING")
+
+        summary = metrics_collector.get_summary()
+        assert summary["pending"] == 0
+        assert summary["running"] == 0
+        assert summary["total_failed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_cancelled_pending_task_decrements_pending(self, metrics_collector):
+        """尚未开始的取消任务同样必须回退 pending 计数"""
+        await metrics_collector.record_task_submit("task_pending", priority=2)
+        await metrics_collector.record_task_cancelled("task_pending", old_status="PENDING")
+
+        summary = metrics_collector.get_summary()
+        assert summary["pending"] == 0
+        assert summary["running"] == 0
+        assert summary["total_cancelled"] == 1
+
+    @pytest.mark.asyncio
     async def test_record_task_cancelled(self, metrics_collector):
         """测试记录任务取消"""
         await metrics_collector.record_task_submit("task_001", priority=2)
@@ -87,6 +109,24 @@ class TestMetricsCollector:
 
         summary = metrics_collector.get_summary()
         assert summary["total_retried"] == 2
+
+    @pytest.mark.asyncio
+    async def test_retry_moves_running_gauge_to_pending(self, metrics_collector):
+        """失败重试后 running 必须清零，直到下一次真正开始执行"""
+        await metrics_collector.record_task_submit("task_retry")
+        await metrics_collector.record_task_start("task_retry")
+        await metrics_collector.record_task_retry("task_retry", 1)
+
+        summary = metrics_collector.get_summary()
+        assert summary["running"] == 0
+        assert summary["pending"] == 1
+
+        await metrics_collector.record_task_start("task_retry")
+        await metrics_collector.record_task_complete("task_retry")
+        summary = metrics_collector.get_summary()
+        assert summary["running"] == 0
+        assert summary["pending"] == 0
+        assert summary["total_completed"] == 1
 
     @pytest.mark.asyncio
     async def test_record_task_scheduled(self, metrics_collector):

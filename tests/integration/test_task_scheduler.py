@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -500,6 +500,33 @@ async def test_shutdown_does_not_resurrect_terminal_wheel_task():
     finally:
         if scheduler._running:
             scheduler.shutdown(graceful=False)
+
+
+async def test_sync_api_inside_executor_fails_fast():
+    """调度器任务内误调同步 API 同样必须立即报错，避免自等待死锁"""
+    holder = {}
+
+    def executor(data):
+        try:
+            holder["scheduler"].get_periodic_tasks()
+        except RuntimeError as exc:
+            return {"error": str(exc)}
+        return {"error": None}
+
+    config = SchedulerConfig(
+        storage_type="memory",
+        enable_periodic_manager=True,
+        enable_time_wheel=False,
+    )
+    scheduler = TaskScheduler(executor=executor, config=config)
+    holder["scheduler"] = scheduler
+    scheduler.start()
+    try:
+        task_id = scheduler.submit({"x": 1})
+        result = scheduler.wait_for_result(task_id, timeout=5)
+        assert "TaskScheduler sync API cannot be called" in result["error"]
+    finally:
+        scheduler.shutdown()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -101,10 +101,12 @@ class TaskPrefetcher:
     def __init__(
         self,
         queue_scheduler: QueueScheduler,
-        config: Optional[PrefetchConfig] = None
+        config: Optional[PrefetchConfig] = None,
+        priority_resolver: Optional[Callable[[str], Awaitable[int]]] = None,
     ):
         self._queue = queue_scheduler
         self._config = config or PrefetchConfig()
+        self._priority_resolver = priority_resolver
         # 队列与需求事件延迟到 start() 中创建：Python 3.8 的 asyncio.Queue /
         # asyncio.Event 在构造时就会绑定当前线程的事件循环，在无循环的调用方
         # 线程里构造会抛 RuntimeError。
@@ -438,17 +440,34 @@ class TaskPrefetcher:
             if to_fetch <= 0:
                 return 0
 
-            # 从共享队列获取任务
-            if self._config.enable_batch_pop:
-                task_ids = await self._queue.pop(to_fetch)
-            else:
-                task_ids = []
-                for _ in range(to_fetch):
-                    task_id = await self._queue.pop(1)
-                    if task_id:
-                        task_ids.extend(task_id)
-                    else:
+            # 共享队列的 pop 可能已经移除任务、但结果尚未返回。用 shield 隔离
+            # 取消，并在取消后等待该次 pop 完成，把结果回灌，避免任务凭空消失。
+            fetch_task = asyncio.create_task(self._fetch_from_shared(to_fetch))
+            try:
+                task_ids = await asyncio.shield(fetch_task)
+            except asyncio.CancelledError:
+                while not fetch_task.done():
+                    try:
+                        await asyncio.shield(fetch_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
                         break
+                try:
+                    task_ids = fetch_task.result()
+                except BaseException:
+                    task_ids = []
+                recovery = asyncio.create_task(self._return_prefetched(task_ids))
+                while not recovery.done():
+                    try:
+                        await asyncio.shield(recovery)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not recovery.cancelled():
+                    recovery.exception()
+                raise
 
             # 放入本地队列
             for task_id in task_ids:
@@ -469,6 +488,40 @@ class TaskPrefetcher:
             self._prefetch_in_progress = False
 
         return fetched_count
+
+    async def _return_prefetched(self, task_ids: List[str]) -> None:
+        for task_id in task_ids:
+            try:
+                priority = TaskPriority.NORMAL.value
+                if self._priority_resolver is not None:
+                    try:
+                        priority = await self._priority_resolver(task_id)
+                    except Exception as exc:
+                        warning(
+                            f"Failed to resolve priority for {task_id}, "
+                            f"using NORMAL: {exc}"
+                        )
+                if not await self._queue.re_enqueue(task_id, priority):
+                    self._local_queue.put_nowait(task_id)
+            except Exception as exc:
+                self._local_queue.put_nowait(task_id)
+                warning(
+                    f"Failed to return prefetched task {task_id} to "
+                    f"shared queue: {exc}"
+                )
+
+    async def _fetch_from_shared(self, count: int) -> List[str]:
+        """从共享队列取一批任务，供取消保护包装。"""
+        if self._config.enable_batch_pop:
+            return await self._queue.pop(count)
+
+        task_ids: List[str] = []
+        for _ in range(count):
+            popped = await self._queue.pop(1)
+            if not popped:
+                break
+            task_ids.extend(popped)
+        return task_ids
 
     async def _update_stats(self, fetched_count: int, start_time: float) -> None:
         """更新统计信息"""

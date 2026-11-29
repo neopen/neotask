@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -37,6 +37,15 @@ class PriorityQueue(BaseQueue):
         self._sequence = 0  # 用于稳定排序（相同优先级时FIFO）
         self._task_index: Dict[str, Tuple[int, float, str]] = {}  # task_id -> item 快速查找
 
+    def _enqueue_locked(self, task_id: str, priority: int) -> None:
+        if task_id in self._task_index:
+            self._heap = [item for item in self._heap if item[2] != task_id]
+            heapq.heapify(self._heap)
+        self._sequence += 1
+        item = (priority, self._sequence, task_id)
+        heapq.heappush(self._heap, item)
+        self._task_index[task_id] = item
+
     async def push(
             self,
             task_id: str,
@@ -66,11 +75,43 @@ class PriorityQueue(BaseQueue):
             await self._repository.push(task_id, priority)
         else:
             with self._lock:
-                self._sequence += 1
-                item = (priority, self._sequence, task_id)
-                heapq.heappush(self._heap, item)
-                self._task_index[task_id] = item
+                self._enqueue_locked(task_id, priority)
         return True
+
+    @property
+    def supports_persistent_delayed(self) -> bool:
+        return bool(
+            self._repository
+            and getattr(self._repository, "supports_persistent_delayed", False)
+        )
+
+    async def push_delayed(self, task_id: str, priority: int, delay: float) -> None:
+        assert self._repository is not None
+        await self._repository.push(task_id, priority, delay=delay)
+
+    async def push_with_capacity(
+            self, task_id: str, priority: int, delay: float, max_size: int
+    ) -> Optional[bool]:
+        if self._repository is None:
+            return None
+        return await self._repository.push_with_capacity(
+            task_id, priority, delay, max_size
+        )
+
+    async def push_batch_with_capacity(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> Optional[List[bool]]:
+        if self._repository is None:
+            return None
+        return await self._repository.push_batch_with_capacity(items, max_size)
+
+    async def delayed_size(self) -> int:
+        assert self._repository is not None
+        return await self._repository.delayed_size()
+
+    async def promote_delayed(self) -> int:
+        assert self._repository is not None
+        return await self._repository.promote_delayed()
 
     async def push_batch(self, items: List[Tuple[str, int]]) -> int:
         """批量入队。
@@ -86,14 +127,13 @@ class PriorityQueue(BaseQueue):
 
         with self._lock:
             for task_id, priority in items:
-                self._sequence += 1
-                item = (priority, self._sequence, task_id)
-                heapq.heappush(self._heap, item)
-                self._task_index[task_id] = item
+                self._enqueue_locked(task_id, priority)
         return len(items)
 
     async def pop(self, count: int = 1) -> List[str]:
         """出队，返回任务ID列表"""
+        if count <= 0:
+            return []
         if is_debug_enabled():
             debug(f"[PRIORITY_QUEUE] pop: use_repo={self._use_repository}")
         if self._use_repository:
@@ -109,6 +149,8 @@ class PriorityQueue(BaseQueue):
 
     async def pop_with_priority(self, count: int = 1) -> List[Tuple[str, int]]:
         """出队并返回优先级"""
+        if count <= 0:
+            return []
         if self._use_repository:
             task_ids = await self._repository.pop(count)
             # 从存储获取优先级（简化处理）
@@ -160,6 +202,8 @@ class PriorityQueue(BaseQueue):
 
     async def peek(self, count: int = 1) -> List[str]:
         """查看队首任务"""
+        if count <= 0:
+            return []
         if self._use_repository:
             return await self._repository.peek(count)
 
@@ -169,6 +213,8 @@ class PriorityQueue(BaseQueue):
 
     async def peek_with_priority(self, count: int = 1) -> List[Tuple[str, int]]:
         """查看队首任务及优先级"""
+        if count <= 0:
+            return []
         if self._use_repository:
             task_ids = await self._repository.peek(count)
             return [(tid, 5) for tid in task_ids]
@@ -192,8 +238,8 @@ class PriorityQueue(BaseQueue):
     async def contains(self, task_id: str) -> bool:
         """检查任务是否在队列中"""
         if self._use_repository:
-            # 存储层需要实现 contains 方法
-            return False
+            assert self._repository is not None
+            return await self._repository.contains(task_id)
 
         with self._lock:
             return task_id in self._task_index

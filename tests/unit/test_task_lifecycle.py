@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -322,6 +322,52 @@ class TestTaskLifecycleManager:
 
         assert len(tasks) <= 5
         assert all(isinstance(t, Task) for t in tasks)
+
+    @pytest.mark.asyncio
+    async def test_list_tasks_round_robin_honors_small_limit(self, lifecycle_manager):
+        """未指定状态时必须跨状态合并，且小 limit 不能因整除而返回空列表"""
+        pending = await lifecycle_manager.create_task(
+            data={"kind": "pending"}, task_id="rr_pending"
+        )
+        running = await lifecycle_manager.create_task(
+            data={"kind": "running"}, task_id="rr_running"
+        )
+        await lifecycle_manager.start_task(running.task_id, "worker")
+        success = await lifecycle_manager.create_task(
+            data={"kind": "success"}, task_id="rr_success"
+        )
+        await lifecycle_manager.start_task(success.task_id, "worker")
+        await lifecycle_manager.complete_task(success.task_id, {"ok": True})
+
+        tasks = await lifecycle_manager.list_tasks(limit=2)
+
+        assert len(tasks) == 2
+        assert len({task.status for task in tasks}) == 2
+        assert {task.task_id for task in tasks} <= {
+            pending.task_id, running.task_id, success.task_id
+        }
+
+    @pytest.mark.asyncio
+    async def test_list_tasks_offset_applies_after_status_merge(self, lifecycle_manager):
+        """混合状态分页必须在交错合并后切片，不能把全局 offset 下推"""
+        for index in range(3):
+            await lifecycle_manager.create_task(
+                data={"index": index}, task_id=f"page-p{index}"
+            )
+            running = await lifecycle_manager.create_task(
+                data={"index": index}, task_id=f"page-r{index}"
+            )
+            await lifecycle_manager.start_task(running.task_id, "worker")
+
+        first = await lifecycle_manager.list_tasks(limit=4)
+        second = await lifecycle_manager.list_tasks(limit=4, offset=4)
+        combined = [task.task_id for task in first + second]
+
+        assert len(combined) == 6
+        assert len(set(combined)) == 6
+        assert set(combined) == {
+            f"page-p{index}" for index in range(3)
+        } | {f"page-r{index}" for index in range(3)}
 
     @pytest.mark.asyncio
     async def test_list_tasks_by_status(self, lifecycle_manager):

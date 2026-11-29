@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -564,8 +564,10 @@ class CheckpointRepository(ABC):
 class QueueRepository(ABC):
     """Repository interface for task queue."""
 
+    supports_persistent_delayed = False
+
     @abstractmethod
-    async def push(self, task_id: str, priority: int) -> None:
+    async def push(self, task_id: str, priority: int, delay: float = 0) -> None:
         """Push task to queue with priority."""
         pass
 
@@ -581,6 +583,18 @@ class QueueRepository(ABC):
         for task_id, priority in items:
             await self.push(task_id, priority)
         return len(items)
+
+    async def push_with_capacity(
+            self, task_id: str, priority: int, delay: float, max_size: int
+    ) -> Optional[bool]:
+        """原子地按容量入队；None 表示后端不支持该能力。"""
+        return None
+
+    async def push_batch_with_capacity(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> Optional[List[bool]]:
+        """原子地按容量批量入队；None 表示后端不支持该能力。"""
+        return None
 
     @abstractmethod
     async def pop(self, count: int = 1) -> List[str]:
@@ -606,6 +620,15 @@ class QueueRepository(ABC):
     async def clear(self) -> None:
         """Clear all tasks from queue."""
         pass
+
+    async def delayed_size(self) -> int:
+        return 0
+
+    async def promote_delayed(self) -> int:
+        return 0
+
+    async def contains(self, task_id: str) -> bool:
+        return False
 
     async def count_by_priority(self) -> Dict[int, int]:
         """统计各优先级的排队任务数；不支持的后端返回空字典。

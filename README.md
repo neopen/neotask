@@ -217,10 +217,16 @@ timeline
                           : Suspend & Resume via Checkpoint
 
     section v1.4
-        Export & Reliability : Prometheus Exporter (optional)
-                            : Crash Recovery Boundary
-                            : Graceful Shutdown Config
-                            : Retry Semantics Unification
+        Single-Node Console : Task List Ordering & Pagination
+                           : Signal / Cancel / Retry Console
+                           : Prometheus Exporter
+                           : Crash Recovery & Shutdown Matrix
+
+    section v1.5
+        Dedupe & Group Limits : Slot-Scoped Periodic Task ID
+                              : Cross-Instance Cron Dedupe
+                              : Group Concurrency Cap
+                              : Token-Bucket Rate Limit
 
     section v2.0
         NeoFlow Execution Plane: Task Consumer (pull)

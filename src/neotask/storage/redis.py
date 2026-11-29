@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -45,6 +45,7 @@ from neotask.storage.base import (
 #: 队列 zset 键：任务仓储的「创建即入队」原子脚本需要直接写入这两个键
 _QUEUE_PRIORITY_KEY = redis_key("queue:priority")
 _QUEUE_DELAYED_KEY = redis_key("queue:delayed")
+_QUEUE_DELAYED_PRIORITY_KEY = redis_key("queue:delayed:priorities")
 
 #: 终态任务不再接受进度更新（与 SQLite 后端保持一致）
 _TERMINAL_STATUS_VALUES = {
@@ -52,6 +53,9 @@ _TERMINAL_STATUS_VALUES = {
     TaskStatus.FAILED.value,
     TaskStatus.CANCELLED.value,
 }
+
+#: 供 Lua 用 ``string.find`` 定界匹配的状态白名单，形如 ``|cancelled|failed|success|``
+_TERMINAL_STATUS_FILTER = "|" + "|".join(sorted(_TERMINAL_STATUS_VALUES)) + "|"
 
 #: 终态过期索引：score = 完成时间 + ttl（无完成时间时用创建时间 + 2*ttl）。
 #: 清理时按 score 范围取到期任务，避免全量读取任务实体。
@@ -106,6 +110,55 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('SADD', KEYS[2], ARGV[2])
+if ARGV[3] ~= '' then
+    redis.call('SADD', KEYS[3], ARGV[2])
+end
+if ARGV[4] == '' then
+    redis.call('ZREM', KEYS[4], ARGV[2])
+else
+    redis.call('ZADD', KEYS[4], ARGV[4], ARGV[2])
+end
+if ARGV[5] == '' then
+    redis.call('ZREM', KEYS[5], ARGV[2])
+else
+    redis.call('ZADD', KEYS[5], ARGV[5], ARGV[2])
+end
+return 1
+"""
+
+_SAVE_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if raw then
+    local ok, current = pcall(cjson.decode, raw)
+    if ok and type(current) == 'table' then
+        local old_status = current['status']
+        if old_status and old_status ~= ARGV[3] then
+            redis.call('SREM', KEYS[6] .. old_status, ARGV[2])
+        end
+        local old_parent = current['parent_task_id']
+        if old_parent == cjson.null then
+            old_parent = ''
+        end
+        if old_parent and old_parent ~= '' and old_parent ~= ARGV[4] then
+            redis.call('SREM', KEYS[7] .. old_parent, ARGV[2])
+        end
+    end
+end
+redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SADD', KEYS[2], ARGV[2])
+if ARGV[4] ~= '' then
+    redis.call('SADD', KEYS[3], ARGV[2])
+end
+if ARGV[5] == '' then
+    redis.call('ZREM', KEYS[4], ARGV[2])
+else
+    redis.call('ZADD', KEYS[4], ARGV[5], ARGV[2])
+end
+if ARGV[6] == '' then
+    redis.call('ZREM', KEYS[5], ARGV[2])
+else
+    redis.call('ZADD', KEYS[5], ARGV[6], ARGV[2])
+end
 return 1
 """
 
@@ -117,14 +170,69 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
 local limit = tonumber(ARGV[3])
-if size >= limit then
-    redis.call('SET', KEYS[1], ARGV[1])
-    redis.call('SADD', KEYS[2], ARGV[2])
-    return 0
+local queued = 0
+if size < limit then
+    redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+    queued = 1
 end
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('SADD', KEYS[2], ARGV[2])
-redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+if ARGV[5] ~= '' then
+    redis.call('SADD', KEYS[5], ARGV[2])
+end
+if ARGV[6] == '' then
+    redis.call('ZREM', KEYS[6], ARGV[2])
+else
+    redis.call('ZADD', KEYS[6], ARGV[6], ARGV[2])
+end
+if ARGV[7] == '' then
+    redis.call('ZREM', KEYS[7], ARGV[2])
+else
+    redis.call('ZADD', KEYS[7], ARGV[7], ARGV[2])
+end
+return queued
+"""
+
+#: 删除脚本：在实体自己的读改写事务里取当前状态，一次性清理状态索引、父子索引、
+#: 终态过期索引与等待超时索引。
+#:
+#: 分步 ``GET`` → ``SREM`` 有几毫秒窗口：并发状态 CAS 会把状态改成别的值，
+#: 于是 SREM 打到错误的状态集合，实体已消失但状态集合里留下永久僵尸成员，
+#: ``count_by_status`` 从此恒偏高。
+#:
+#: KEYS: 1=任务键 2=终态过期索引 3=状态索引前缀 4=父子索引前缀 5=等待超时索引
+#: ARGV: 1=task_id 2=状态白名单（形如 ``|a|b|``，空串表示无条件删除）
+#: 返回 1 已删除 / 0 实体不存在 / -1 实体保留（状态不在白名单，仅摘出过期索引）
+_DELETE_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    redis.call('ZREM', KEYS[2], ARGV[1])
+    redis.call('ZREM', KEYS[5], ARGV[1])
+    return 0
+end
+local decoded_ok, current = pcall(cjson.decode, raw)
+if decoded_ok and type(current) == 'table' then
+    local status = current['status']
+    if ARGV[2] ~= '' then
+        if not status then
+            status = ''
+        end
+        if string.find(ARGV[2], '|' .. tostring(status) .. '|', 1, true) == nil then
+            redis.call('ZREM', KEYS[2], ARGV[1])
+            return -1
+        end
+    end
+    if status then
+        redis.call('SREM', KEYS[3] .. tostring(status), ARGV[1])
+    end
+    local parent = current['parent_task_id']
+    if parent and parent ~= cjson.null then
+        redis.call('SREM', KEYS[4] .. tostring(parent), ARGV[1])
+    end
+end
+redis.call('DEL', KEYS[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[5], ARGV[1])
 return 1
 """
 
@@ -133,9 +241,111 @@ return 1
 #:
 #: KEYS: 1=任务键 2=新状态集合 3=旧状态集合 4=父子索引 5=终态过期索引
 #:       6=等待超时索引
-#: ARGV: 1=任务 JSON 2=task_id 3=expected 4=新状态 5=parent_task_id(可空)
-#:       6=过期 score（空字符串表示移除）7=等待超时 score（空字符串表示移除）
-_CAS_FIELDS_LUA = """
+#: ARGV: 1=字段补丁 JSON 2=task_id 3=expected 4=新状态 5=parent_task_id(可空)
+#:       6=字段名 JSON 数组 7=是否更新父索引
+_DERIVED_INDEX_LUA = """
+local function parse_timestamp(value)
+    if not value then
+        return nil
+    end
+    local numeric = tonumber(value)
+    if numeric then
+        return numeric
+    end
+    local year, month, day, hour, minute, second, rest = string.match(
+        tostring(value),
+        '^(%d%d%d%d)-(%d%d)-(%d%d)[T ](%d%d):(%d%d):(%d%d)(.*)$'
+    )
+    if not year then
+        return nil
+    end
+    year, month, day = tonumber(year), tonumber(month), tonumber(day)
+    hour, minute, second = tonumber(hour), tonumber(minute), tonumber(second)
+    local fraction = 0
+    local digits = string.match(rest, '^%.(%d+)')
+    if digits then
+        fraction = tonumber('0.' .. digits) or 0
+        rest = string.sub(rest, #digits + 2)
+    end
+    if rest == '' then
+        return os.time({
+            year = year, month = month, day = day,
+            hour = hour, min = minute, sec = second,
+        }) + fraction
+    end
+    local offset = 0
+    if rest ~= 'Z' then
+        local sign, offset_hour, offset_minute = string.match(
+            rest, '^([+-])(%d%d):?(%d%d)$'
+        )
+        if sign then
+            offset = tonumber(offset_hour) * 3600 + tonumber(offset_minute) * 60
+            if sign == '-' then
+                offset = -offset
+            end
+        end
+    end
+    local adjusted_year = year
+    if month <= 2 then
+        adjusted_year = adjusted_year - 1
+    end
+    local era = math.floor(adjusted_year / 400)
+    local year_of_era = adjusted_year - era * 400
+    local adjusted_month = month
+    if month > 2 then
+        adjusted_month = month - 3
+    else
+        adjusted_month = month + 9
+    end
+    local day_of_year = math.floor((153 * adjusted_month + 2) / 5) + day - 1
+    local day_of_era = year_of_era * 365 + math.floor(year_of_era / 4)
+        - math.floor(year_of_era / 100) + day_of_year
+    local days = era * 146097 + day_of_era - 719468
+    return days * 86400 + hour * 3600 + minute * 60 + second + fraction - offset
+end
+
+local function terminal_expiry(current)
+    local status = current['status']
+    if status ~= 'success' and status ~= 'failed' and status ~= 'cancelled' then
+        return nil
+    end
+    local ttl = tonumber(current['ttl']) or 3600
+    local completed_at = parse_timestamp(current['completed_at'])
+    if completed_at then
+        return completed_at + ttl
+    end
+    local created_at = parse_timestamp(current['created_at'])
+    if created_at then
+        return created_at + ttl * 2
+    end
+    return os.time() + ttl
+end
+
+local function waiting_timeout(current)
+    if current['status'] ~= 'waiting' then
+        return nil
+    end
+    local data = current['data']
+    if type(data) == 'string' then
+        local decoded
+        local ok
+        ok, decoded = pcall(cjson.decode, data)
+        if ok then
+            data = decoded
+        end
+    end
+    if type(data) ~= 'table' then
+        return nil
+    end
+    local signal = data['__signal__']
+    if type(signal) ~= 'table' then
+        return nil
+    end
+    return tonumber(signal['timeout_at'])
+end
+"""
+
+_CAS_FIELDS_LUA = _DERIVED_INDEX_LUA + """
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     return 0
@@ -144,23 +354,144 @@ local ok, current = pcall(cjson.decode, raw)
 if not ok or type(current) ~= 'table' or current['status'] ~= ARGV[3] then
     return 0
 end
-redis.call('SET', KEYS[1], ARGV[1])
+local patch_ok, patch = pcall(cjson.decode, ARGV[1])
+local fields_ok, fields = pcall(cjson.decode, ARGV[6])
+if not patch_ok or not fields_ok or type(patch) ~= 'table' or type(fields) ~= 'table' then
+    return redis.error_reply('invalid CAS field payload')
+end
+local old_parent = current['parent_task_id']
+if old_parent == cjson.null then
+    old_parent = ''
+end
+local expiry_changed = false
+local timeout_changed = false
+for _, field in ipairs(fields) do
+    if field == 'status' or field == 'completed_at' or field == 'ttl' then
+        expiry_changed = true
+    end
+    if field == 'status' or field == 'data' then
+        timeout_changed = true
+    end
+    if field == 'parent_task_id' then
+        local parent = patch[field]
+        if parent == cjson.null then
+            patch[field] = ''
+        elseif parent ~= nil and type(parent) ~= 'string' then
+            return redis.error_reply('invalid parent_task_id')
+        end
+    end
+    current[field] = patch[field]
+end
+redis.call('SET', KEYS[1], cjson.encode(current))
 redis.call('SADD', KEYS[2], ARGV[2])
 if ARGV[4] ~= ARGV[3] then
     redis.call('SREM', KEYS[3], ARGV[2])
 end
-if ARGV[5] ~= '' then
-    redis.call('SADD', KEYS[4], ARGV[2])
+if ARGV[7] == '1' then
+    if old_parent and old_parent ~= '' and old_parent ~= ARGV[5] then
+        redis.call('SREM', KEYS[4] .. old_parent, ARGV[2])
+    end
+    if ARGV[5] ~= '' then
+        redis.call('SADD', KEYS[4] .. ARGV[5], ARGV[2])
+    end
 end
-if ARGV[6] == '' then
-    redis.call('ZREM', KEYS[5], ARGV[2])
-else
-    redis.call('ZADD', KEYS[5], ARGV[6], ARGV[2])
+if expiry_changed then
+    local score = terminal_expiry(current)
+    if score then
+        redis.call('ZADD', KEYS[5], score, ARGV[2])
+    else
+        redis.call('ZREM', KEYS[5], ARGV[2])
+    end
 end
-if ARGV[7] == '' then
-    redis.call('ZREM', KEYS[6], ARGV[2])
-else
-    redis.call('ZADD', KEYS[6], ARGV[7], ARGV[2])
+if timeout_changed then
+    local timeout_at = waiting_timeout(current)
+    if timeout_at then
+        redis.call('ZADD', KEYS[6], timeout_at, ARGV[2])
+    else
+        redis.call('ZREM', KEYS[6], ARGV[2])
+    end
+end
+return 1
+"""
+
+
+_UPDATE_FIELDS_LUA = _DERIVED_INDEX_LUA + """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ok, current = pcall(cjson.decode, raw)
+if not ok or type(current) ~= 'table' then
+    return redis.error_reply('invalid task payload')
+end
+if ARGV[4] == '1' then
+    local status = current['status']
+    if status == 'success' or status == 'failed' or status == 'cancelled' then
+        return 0
+    end
+end
+local patch_ok, patch = pcall(cjson.decode, ARGV[1])
+local fields_ok, fields = pcall(cjson.decode, ARGV[3])
+if not patch_ok or not fields_ok or type(patch) ~= 'table' or type(fields) ~= 'table' then
+    return redis.error_reply('invalid update field payload')
+end
+local old_status = current['status']
+local old_parent = current['parent_task_id']
+if old_parent == cjson.null then
+    old_parent = ''
+end
+local expiry_changed = false
+local timeout_changed = false
+for _, field in ipairs(fields) do
+    if field == 'status' or field == 'completed_at' or field == 'ttl' then
+        expiry_changed = true
+    end
+    if field == 'status' or field == 'data' then
+        timeout_changed = true
+    end
+    current[field] = patch[field]
+end
+local new_status = current['status']
+local new_parent = current['parent_task_id']
+if ARGV[5] == '1' then
+    if old_parent ~= nil and old_parent ~= '' and type(old_parent) ~= 'string' then
+        return redis.error_reply('invalid parent_task_id')
+    end
+    if new_parent == cjson.null then
+        new_parent = ''
+        current['parent_task_id'] = new_parent
+    elseif new_parent ~= nil and type(new_parent) ~= 'string' then
+        return redis.error_reply('invalid parent_task_id')
+    end
+end
+redis.call('SET', KEYS[1], cjson.encode(current))
+if old_status ~= new_status then
+    redis.call('SREM', KEYS[2] .. old_status, ARGV[2])
+end
+redis.call('SADD', KEYS[2] .. new_status, ARGV[2])
+if ARGV[5] == '1' then
+    if old_parent and old_parent ~= '' and old_parent ~= new_parent then
+        redis.call('SREM', KEYS[3] .. old_parent, ARGV[2])
+    end
+    if new_parent and new_parent ~= '' then
+        redis.call('SADD', KEYS[3] .. new_parent, ARGV[2])
+    end
+end
+if expiry_changed then
+    local score = terminal_expiry(current)
+    if score then
+        redis.call('ZADD', KEYS[4], score, ARGV[2])
+    else
+        redis.call('ZREM', KEYS[4], ARGV[2])
+    end
+end
+if timeout_changed then
+    local timeout_at = waiting_timeout(current)
+    if timeout_at then
+        redis.call('ZADD', KEYS[5], timeout_at, ARGV[2])
+    else
+        redis.call('ZREM', KEYS[5], ARGV[2])
+    end
 end
 return 1
 """
@@ -176,8 +507,11 @@ class RedisTaskRepository(TaskRepository):
         # 避免 TaskPool 内部 loop 与调用方 loop 共用连接池时跨 loop 报错
         self._client: Optional[Any] = None
         self._save_if_absent_script: Optional[Any] = None
+        self._save_script: Optional[Any] = None
         self._submit_script: Optional[Any] = None
         self._cas_script: Optional[Any] = None
+        self._update_fields_script: Optional[Any] = None
+        self._delete_script: Optional[Any] = None
         self._expiry_key = _TERMINAL_EXPIRY_KEY
 
 
@@ -208,45 +542,48 @@ class RedisTaskRepository(TaskRepository):
         """父子索引键（``parent:<parent_task_id>`` 集合）"""
         return redis_key(f"parent:{parent_task_id}")
 
+    def _delete_keys(self, task_id: str) -> List[str]:
+        """删除脚本的 KEYS：实体、终态过期索引、两类索引前缀、等待超时索引"""
+        return [
+            self._task_key(task_id),
+            self._expiry_key,
+            redis_key("status:"),
+            redis_key("parent:"),
+            _SIGNAL_TIMEOUT_KEY,
+        ]
+
+    def _get_delete_script(self, client: Any) -> Any:
+        if self._delete_script is None:
+            self._delete_script = client.register_script(_DELETE_LUA)
+        return self._delete_script
+
     async def save(self, task: Task) -> None:
-        """保存任务 - 使用 JSON 序列化存储"""
+        """原子保存任务 JSON、状态索引、父子索引与到期索引。"""
         client = await self._get_client()
-        key = self._task_key(task.task_id)
-
-        # 同步状态索引：先移除旧状态的成员关系，否则任务会同时残留在多个 status:* 集合中
-        old_data = await client.get(key)
-        if old_data:
-            try:
-                old_status = json.loads(old_data).get("status")
-            except (ValueError, TypeError):
-                old_status = None
-            if old_status and old_status != task.status.value:
-                await client.srem(self._status_key(old_status), task.task_id)
-
-        # 使用 JSON 字符串存储整个任务
+        if self._save_script is None:
+            self._save_script = client.register_script(_SAVE_LUA)
         task_dict = task.to_dict()
-        await client.set(key, json.dumps(task_dict, default=str))
-
-        # 添加到状态索引
-        await client.sadd(self._status_key(task.status.value), task.task_id)
-
-        # 维护父子索引，供 get_children() 免全量扫描
-        if task.parent_task_id:
-            await client.sadd(self._parent_key(task.parent_task_id), task.task_id)
-
-        # 同步终态过期索引
         score = _expiry_score(task_dict)
-        if score is None:
-            await client.zrem(self._expiry_key, task.task_id)
-        else:
-            await client.zadd(self._expiry_key, {task.task_id: score})
-
-        # 同步等待超时索引（只有 WAITING 且有 timeout_at 的任务在集合内）
         timeout_at = waiting_timeout_at(task)
-        if timeout_at is None:
-            await client.zrem(_SIGNAL_TIMEOUT_KEY, task.task_id)
-        else:
-            await client.zadd(_SIGNAL_TIMEOUT_KEY, {task.task_id: timeout_at})
+        await self._save_script(
+            keys=[
+                self._task_key(task.task_id),
+                self._status_key(task.status.value),
+                self._parent_key(task.parent_task_id or "_none_"),
+                self._expiry_key,
+                _SIGNAL_TIMEOUT_KEY,
+                redis_key("status:"),
+                redis_key("parent:"),
+            ],
+            args=[
+                json.dumps(task_dict, default=str),
+                task.task_id,
+                task.status.value,
+                task.parent_task_id or "",
+                "" if score is None else score,
+                "" if timeout_at is None else timeout_at,
+            ],
+        )
 
     async def save_if_absent(self, task: Task) -> bool:
         """单条 Lua 完成「查重 + SET + SADD」，把新任务提交压到 1 次往返"""
@@ -255,20 +592,26 @@ class RedisTaskRepository(TaskRepository):
         if script is None:
             script = client.register_script(_SAVE_IF_ABSENT_LUA)
             self._save_if_absent_script = script
+        task_dict = task.to_dict()
+        score = _expiry_score(task_dict)
+        timeout_at = waiting_timeout_at(task)
         created = await script(
             keys=[
                 self._task_key(task.task_id),
                 self._status_key(task.status.value),
+                self._parent_key(task.parent_task_id or "_none_"),
+                self._expiry_key,
+                _SIGNAL_TIMEOUT_KEY,
             ],
             args=[
-                json.dumps(task.to_dict(), default=str),
+                json.dumps(task_dict, default=str),
                 task.task_id,
+                task.parent_task_id or "",
+                "" if score is None else score,
+                "" if timeout_at is None else timeout_at,
             ],
         )
-        inserted = int(created) == 1
-        if inserted and task.parent_task_id:
-            await client.sadd(self._parent_key(task.parent_task_id), task.task_id)
-        return inserted
+        return int(created) == 1
 
     async def save_if_absent_and_enqueue(
             self, task: Task, max_size: int
@@ -289,42 +632,6 @@ class RedisTaskRepository(TaskRepository):
             script = client.register_script(_SUBMIT_LUA)
             self._submit_script = script
 
-        outcome = await script(
-            keys=[
-                self._task_key(task.task_id),
-                self._status_key(task.status.value),
-                _QUEUE_PRIORITY_KEY,
-                _QUEUE_DELAYED_KEY,
-            ],
-            args=[
-                json.dumps(task.to_dict(), default=str),
-                task.task_id,
-                max_size,
-                task.priority.value,
-            ],
-        )
-        outcome = int(outcome)
-        if outcome < 0:
-            raise TaskAlreadyExistsError(task.task_id)
-        # 无论队列是否已满，任务都已写入存储，需要同步父子索引
-        if task.parent_task_id:
-            await client.sadd(self._parent_key(task.parent_task_id), task.task_id)
-        return outcome == 1
-
-    async def save_fields_if_status(
-            self, task: Task, fields: Iterable[str], expected
-    ) -> bool:
-        """状态 CAS：单条 Lua 完成「比较状态 → 写任务 → 同步索引」
-
-        Redis 后端始终保存完整任务 JSON，``fields`` 不参与写入；状态比较与
-        写入在脚本内原子执行，多个实例并发转换时只有一个能匹配到旧状态。
-        """
-        client = await self._get_client()
-        script = self._cas_script
-        if script is None:
-            script = client.register_script(_CAS_FIELDS_LUA)
-            self._cas_script = script
-
         task_dict = task.to_dict()
         score = _expiry_score(task_dict)
         timeout_at = waiting_timeout_at(task)
@@ -332,7 +639,8 @@ class RedisTaskRepository(TaskRepository):
             keys=[
                 self._task_key(task.task_id),
                 self._status_key(task.status.value),
-                self._status_key(self._status_value(expected)),
+                _QUEUE_PRIORITY_KEY,
+                _QUEUE_DELAYED_KEY,
                 self._parent_key(task.parent_task_id or "_none_"),
                 self._expiry_key,
                 _SIGNAL_TIMEOUT_KEY,
@@ -340,56 +648,96 @@ class RedisTaskRepository(TaskRepository):
             args=[
                 json.dumps(task_dict, default=str),
                 task.task_id,
-                self._status_value(expected),
-                task.status.value,
+                max_size,
+                task.priority.value,
                 task.parent_task_id or "",
                 "" if score is None else score,
                 "" if timeout_at is None else timeout_at,
             ],
         )
+        outcome = int(outcome)
+        if outcome < 0:
+            raise TaskAlreadyExistsError(task.task_id)
+        return outcome == 1
+
+    async def save_fields_if_status(
+            self, task: Task, fields: Iterable[str], expected
+    ) -> bool:
+        """状态 CAS：单条 Lua 合并请求字段并同步索引，保留并发写入的其它字段"""
+        client = await self._get_client()
+        script = self._cas_script
+        if script is None:
+            script = client.register_script(_CAS_FIELDS_LUA)
+            self._cas_script = script
+
+        task_dict = task.to_dict()
+        field_names = tuple(fields)
+        patch = {field: task_dict.get(field) for field in field_names}
+        outcome = await script(
+            keys=[
+                self._task_key(task.task_id),
+                self._status_key(task.status.value),
+                self._status_key(self._status_value(expected)),
+                self._parent_key(""),
+                self._expiry_key,
+                _SIGNAL_TIMEOUT_KEY,
+            ],
+            args=[
+                json.dumps(patch, default=str),
+                task.task_id,
+                self._status_value(expected),
+                task.status.value,
+                task.parent_task_id or "",
+                json.dumps(field_names),
+                "1" if "parent_task_id" in field_names else "0",
+            ],
+        )
         return int(outcome) == 1
 
     async def save_batch(self, tasks: List[Task]) -> List[str]:
-        """批量保存任务：一次 ``MGET`` 查重 + 一个 pipeline 写入。
+        """批量保存任务：pipeline 内逐条原子查重写入。
 
-        返回实际新增的 task_id（已存在的会被跳过，不覆盖已有任务）。
+        返回实际新增的 task_id；不能用 ``MGET`` 预查结果虚报成功，因为预查与
+        写入之间其它实例可能插入同 ID。
         """
         if not tasks:
             return []
 
         client = await self._get_client()
-        keys = [self._task_key(task.task_id) for task in tasks]
-        existing_values = await client.mget(keys)
+        script = self._save_if_absent_script
+        if script is None:
+            script = client.register_script(_SAVE_IF_ABSENT_LUA)
+            self._save_if_absent_script = script
 
         pipe = client.pipeline()
-        saved: List[str] = []
-        status_ids: Dict[str, List[str]] = {}
-        parent_ids: Dict[str, List[str]] = {}
-        for task, old_value in zip(tasks, existing_values):
-            if old_value:
-                continue
-            saved.append(task.task_id)
+        for task in tasks:
             task_dict = task.to_dict()
-            pipe.set(
-                self._task_key(task.task_id),
-                json.dumps(task_dict, default=str),
-            )
-            status_ids.setdefault(task.status.value, []).append(task.task_id)
-            if task.parent_task_id:
-                parent_ids.setdefault(task.parent_task_id, []).append(task.task_id)
-
             score = _expiry_score(task_dict)
-            if score is not None:
-                pipe.zadd(self._expiry_key, {task.task_id: score})
+            timeout_at = waiting_timeout_at(task)
+            script(
+                keys=[
+                    self._task_key(task.task_id),
+                    self._status_key(task.status.value),
+                    self._parent_key(task.parent_task_id or "_none_"),
+                    self._expiry_key,
+                    _SIGNAL_TIMEOUT_KEY,
+                ],
+                args=[
+                    json.dumps(task_dict, default=str),
+                    task.task_id,
+                    task.parent_task_id or "",
+                    "" if score is None else score,
+                    "" if timeout_at is None else timeout_at,
+                ],
+                client=pipe,
+            )
 
-        for status, task_ids in status_ids.items():
-            pipe.sadd(self._status_key(status), *task_ids)
-
-        for parent_task_id, task_ids in parent_ids.items():
-            pipe.sadd(self._parent_key(parent_task_id), *task_ids)
-
-        await pipe.execute()
-        return saved
+        outcomes = await pipe.execute()
+        return [
+            task.task_id
+            for task, outcome in zip(tasks, outcomes)
+            if int(outcome) == 1
+        ]
 
     async def get(self, task_id: str) -> Optional[Task]:
         """获取任务"""
@@ -404,18 +752,14 @@ class RedisTaskRepository(TaskRepository):
         return Task.from_dict(task_dict)
 
     async def delete(self, task_id: str) -> bool:
-        """删除任务"""
+        """原子删除任务实体与全部派生索引（1 次往返）"""
         client = await self._get_client()
-        task = await self.get(task_id)
-        if task:
-            await client.srem(self._status_key(task.status.value), task_id)
-            if task.parent_task_id:
-                await client.srem(self._parent_key(task.parent_task_id), task_id)
-        key = self._task_key(task_id)
-        result = await client.delete(key)
-        await client.zrem(self._expiry_key, task_id)
-        await client.zrem(_SIGNAL_TIMEOUT_KEY, task_id)
-        return result > 0
+        script = self._get_delete_script(client)
+        outcome = await script(
+            keys=self._delete_keys(task_id),
+            args=[task_id, ""],
+        )
+        return int(outcome) == 1
 
     async def delete_batch(self, task_ids: List[str]) -> int:
         """批量删除任务
@@ -430,34 +774,13 @@ class RedisTaskRepository(TaskRepository):
             return 0
 
         client = await self._get_client()
-        keys = [self._task_key(task_id) for task_id in task_ids]
-        raws = await client.mget(keys)
-
+        script = self._get_delete_script(client)
         pipe = client.pipeline()
-        deleted_count = 0
+        for task_id in task_ids:
+            script(keys=self._delete_keys(task_id), args=[task_id, ""], client=pipe)
 
-        for task_id, raw in zip(task_ids, raws):
-            if raw:
-                try:
-                    task_dict = json.loads(raw)
-                    status = task_dict.get("status")
-                    parent_task_id = task_dict.get("parent_task_id")
-                except (ValueError, TypeError):
-                    status = None
-                    parent_task_id = None
-                if status:
-                    # 从状态索引中移除
-                    pipe.srem(self._status_key(status), task_id)
-                if parent_task_id:
-                    pipe.srem(self._parent_key(parent_task_id), task_id)
-                deleted_count += 1
-            # 删除任务键与终态过期索引
-            pipe.delete(self._task_key(task_id))
-            pipe.zrem(self._expiry_key, task_id)
-            pipe.zrem(_SIGNAL_TIMEOUT_KEY, task_id)
-
-        await pipe.execute()
-        return deleted_count
+        outcomes = await pipe.execute()
+        return sum(1 for outcome in outcomes if int(outcome) == 1)
 
     async def delete_expired_terminal(
             self,
@@ -476,28 +799,20 @@ class RedisTaskRepository(TaskRepository):
         if not candidates:
             return []
 
-        raws = await client.mget([self._task_key(task_id) for task_id in candidates])
-        expired: List[str] = []
-        stale: List[str] = []
-        for task_id, raw in zip(candidates, raws):
-            if not raw:
-                stale.append(task_id)
-                continue
-            try:
-                status = json.loads(raw).get("status")
-            except (ValueError, TypeError):
-                status = None
-            if status not in _TERMINAL_STATUS_VALUES:
-                # 状态已被改回非终态（如手动重试）或数据损坏：清理索引即可
-                stale.append(task_id)
-                continue
-            expired.append(task_id)
+        script = self._get_delete_script(client)
+        pipe = client.pipeline()
+        for task_id in candidates:
+            script(keys=self._delete_keys(task_id),
+                   args=[task_id, _TERMINAL_STATUS_FILTER], client=pipe)
+        outcomes = await pipe.execute()
 
-        if expired:
-            await self.delete_batch(expired)
-        if stale:
-            await client.zrem(self._expiry_key, *stale)
-        return expired
+        # 脚本已顺带将「实体不存在」与「已被改回非终态」的候选摘出过期索引，
+        # 这里只需统计真正删掉的任务
+        return [
+            task_id
+            for task_id, outcome in zip(candidates, outcomes)
+            if int(outcome) == 1
+        ]
 
     async def list_by_status(self, status: TaskStatus, limit: int = 100, offset: int = 0) -> List[Task]:
         """按状态列出任务：一次 SMEMBERS + 一次 MGET，避免逐条 GET 的 N 次往返"""
@@ -659,41 +974,52 @@ class RedisTaskRepository(TaskRepository):
         tasks.sort(key=lambda task: task.created_at)
         return tasks[offset:offset + limit]
 
+    def _queue_field_update(
+            self,
+            client: Any,
+            pipe: Any,
+            task_id: str,
+            task_dict: Dict[str, Any],
+            changes: Dict[str, Any],
+            guard_terminal: bool = False,
+    ) -> Any:
+        if self._update_fields_script is None:
+            self._update_fields_script = client.register_script(_UPDATE_FIELDS_LUA)
+        return self._update_fields_script(
+            keys=[
+                self._task_key(task_id),
+                self._status_key(""),
+                self._parent_key(""),
+                self._expiry_key,
+                _SIGNAL_TIMEOUT_KEY,
+            ],
+            args=[
+                json.dumps(changes, default=str),
+                task_id,
+                json.dumps(list(changes)),
+                "1" if guard_terminal else "0",
+                "1" if "parent_task_id" in changes else "0",
+            ],
+            client=pipe,
+        )
+
     async def update_status(self, task_id: str, status: TaskStatus, **kwargs) -> bool:
         """更新任务状态"""
         client = await self._get_client()
-        key = self._task_key(task_id)
-
-        # 获取现有任务
-        data = await client.get(key)
+        data = await client.get(self._task_key(task_id))
         if not data:
             return False
-
         task_dict = json.loads(data)
-        old_status = task_dict.get("status")
-        task_dict["status"] = status.value
-
-        # 更新其他字段
-        for key_name, value in kwargs.items():
-            if key_name in task_dict:
-                task_dict[key_name] = value
-
-        # 保存更新
-        await client.set(key, json.dumps(task_dict, default=str))
-
-        # 更新状态索引
-        if old_status:
-            await client.srem(self._status_key(old_status), task_id)
-        await client.sadd(self._status_key(status.value), task_id)
-
-        # 同步终态过期索引
-        score = _expiry_score(task_dict)
-        if score is None:
-            await client.zrem(self._expiry_key, task_id)
-        else:
-            await client.zadd(self._expiry_key, {task_id: score})
-
-        return True
+        changes = {"status": status.value if hasattr(status, "value") else status}
+        for name, value in kwargs.items():
+            if name in task_dict:
+                changes[name] = (
+                    "" if name == "parent_task_id" and value is None else value
+                )
+        pipe = client.pipeline()
+        self._queue_field_update(client, pipe, task_id, task_dict, changes)
+        outcomes = await pipe.execute()
+        return bool(outcomes and int(outcomes[0]) == 1)
 
     async def update_status_batch(
         self,
@@ -711,44 +1037,27 @@ class RedisTaskRepository(TaskRepository):
             return 0
 
         client = await self._get_client()
-        pipe = client.pipeline()
-        success_count = 0
+        task_ids = [task_id for task_id, _, _ in updates]
+        read_pipe = client.pipeline()
+        for task_id in task_ids:
+            read_pipe.get(self._task_key(task_id))
+        raws = await read_pipe.execute()
 
-        for task_id, status, kwargs in updates:
-            key = self._task_key(task_id)
+        write_pipe = client.pipeline()
+        for (task_id, status, kwargs), raw in zip(updates, raws):
+            if not raw:
+                continue
+            task_dict = json.loads(raw)
+            changes = {"status": status.value if hasattr(status, "value") else status}
+            for name, value in kwargs.items():
+                if name in task_dict:
+                    changes[name] = (
+                        "" if name == "parent_task_id" and value is None else value
+                    )
+            self._queue_field_update(client, write_pipe, task_id, task_dict, changes)
 
-            # 获取现有任务
-            data = await client.get(key)
-            if data:
-                task_dict = json.loads(data)
-                old_status = task_dict.get("status")
-                task_dict["status"] = status.value if hasattr(status, 'value') else status
-
-                for key_name, value in kwargs.items():
-                    if key_name in task_dict:
-                        task_dict[key_name] = value
-
-                pipe.set(key, json.dumps(task_dict, default=str))
-
-                # 更新状态索引
-                if old_status:
-                    pipe.srem(self._status_key(old_status), task_id)
-                pipe.sadd(
-                    self._status_key(status.value if hasattr(status, "value") else status),
-                    task_id,
-                )
-
-                # 同步终态过期索引
-                score = _expiry_score(task_dict)
-                if score is None:
-                    pipe.zrem(self._expiry_key, task_id)
-                else:
-                    pipe.zadd(self._expiry_key, {task_id: score})
-
-                success_count += 1
-
-        await pipe.execute()
-        return success_count
+        outcomes = await write_pipe.execute()
+        return sum(int(outcome) == 1 for outcome in outcomes)
 
     async def update_progress(self, task_id: str, progress: float, message: str = "") -> bool:
         """单条更新进度：GET + SET，避免走基类 get+save 的重复读取"""
@@ -766,10 +1075,11 @@ class RedisTaskRepository(TaskRepository):
         if task_dict.get("status") in _TERMINAL_STATUS_VALUES:
             return False
 
-        task_dict["progress"] = progress
-        task_dict["progress_message"] = message
-        await client.set(key, json.dumps(task_dict, default=str))
-        return True
+        changes = {"progress": progress, "progress_message": message}
+        outcome = await self._queue_field_update(
+            client, None, task_id, task_dict, changes, guard_terminal=True
+        )
+        return int(outcome) == 1
 
     async def update_progress_batch(
             self,
@@ -795,7 +1105,6 @@ class RedisTaskRepository(TaskRepository):
 
         # 2. 合并进度后批量写回
         write_pipe = client.pipeline()
-        updated = 0
         for task_id, raw in zip(task_ids, raws):
             if not raw:
                 continue
@@ -803,21 +1112,18 @@ class RedisTaskRepository(TaskRepository):
                 task_dict = json.loads(raw)
             except (ValueError, TypeError):
                 continue
-            if task_dict.get("status") in _TERMINAL_STATUS_VALUES:
-                continue
-
             progress, message = updates[task_id]
-            task_dict["progress"] = progress
-            task_dict["progress_message"] = message
-            write_pipe.set(
-                self._task_key(task_id),
-                json.dumps(task_dict, default=str),
+            self._queue_field_update(
+                client,
+                write_pipe,
+                task_id,
+                task_dict,
+                {"progress": progress, "progress_message": message},
+                guard_terminal=True,
             )
-            updated += 1
 
-        if updated:
-            await write_pipe.execute()
-        return updated
+        outcomes = await write_pipe.execute()
+        return sum(int(outcome) == 1 for outcome in outcomes)
 
     async def exists(self, task_id: str) -> bool:
         """检查任务是否存在"""
@@ -832,8 +1138,75 @@ class RedisTaskRepository(TaskRepository):
             self._client = None
 
 
+_QUEUE_REPLACE_LUA = """
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+removed = removed + redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('HDEL', KEYS[3], ARGV[1])
+if tonumber(ARGV[3]) > 0 then
+    redis.call('ZADD', KEYS[2], tonumber(ARGV[2]) + tonumber(ARGV[3]), ARGV[1])
+    redis.call('HSET', KEYS[3], ARGV[1], ARGV[4])
+else
+    redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+end
+return 1
+"""
+
+_QUEUE_PUSH_CAPACITY_LUA = """
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+removed = removed + redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('HDEL', KEYS[3], ARGV[1])
+local size = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
+if removed == 0 and size >= tonumber(ARGV[5]) then
+    return 0
+end
+if tonumber(ARGV[3]) > 0 then
+    redis.call('ZADD', KEYS[2], tonumber(ARGV[2]) + tonumber(ARGV[3]), ARGV[1])
+    redis.call('HSET', KEYS[3], ARGV[1], ARGV[4])
+else
+    redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+end
+return 1
+"""
+
+_QUEUE_PUSH_BATCH_CAPACITY_LUA = """
+local results = {}
+local offset = 1
+while offset <= #ARGV do
+    local task_id = ARGV[offset]
+    local priority = ARGV[offset + 1]
+    local delay = tonumber(ARGV[offset + 2])
+    local removed = redis.call('ZREM', KEYS[1], task_id)
+    removed = removed + redis.call('ZREM', KEYS[2], task_id)
+    redis.call('HDEL', KEYS[3], task_id)
+    local size = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
+    if removed > 0 or size < tonumber(ARGV[offset + 3]) then
+        if delay > 0 then
+            redis.call('ZADD', KEYS[2], tonumber(ARGV[offset + 4]) + delay, task_id)
+            redis.call('HSET', KEYS[3], task_id, priority)
+        else
+            redis.call('ZADD', KEYS[1], priority, task_id)
+        end
+        results[#results + 1] = 1
+    else
+        results[#results + 1] = 0
+    end
+    offset = offset + 5
+end
+return results
+"""
+
+_QUEUE_CLEAR_LUA = """
+redis.call('DEL', KEYS[1])
+redis.call('DEL', KEYS[2])
+redis.call('DEL', KEYS[3])
+return 1
+"""
+
+
 class RedisQueueRepository(QueueRepository):
     """Redis-based priority queue repository."""
+
+    supports_persistent_delayed = True
 
     def __init__(self, redis_url: str, max_connections: int = 10):
         self.redis_url = redis_url
@@ -842,8 +1215,15 @@ class RedisQueueRepository(QueueRepository):
         self._client: Optional[Any] = None
         self._queue_key = _QUEUE_PRIORITY_KEY
         self._delayed_key = _QUEUE_DELAYED_KEY
+        self._delayed_priority_key = _QUEUE_DELAYED_PRIORITY_KEY
 
         self._pop_script: Optional[Any] = None
+        self._pop_delayed_script: Optional[Any] = None
+        self._promote_script: Optional[Any] = None
+        self._replace_script: Optional[Any] = None
+        self._push_capacity_script: Optional[Any] = None
+        self._push_batch_capacity_script: Optional[Any] = None
+        self._clear_script: Optional[Any] = None
 
     async def _get_client(self) -> Any:
         """Get Redis client with connection pooling."""
@@ -863,10 +1243,23 @@ class RedisQueueRepository(QueueRepository):
             client = await self._get_client()
             lua_script = """
             local queue_key = KEYS[1]
+            local delayed_key = KEYS[2]
             local count = tonumber(ARGV[1])
+            local now = tonumber(ARGV[2])
+            local delayed_ids = redis.call(
+                'ZRANGEBYSCORE', delayed_key, '-inf', now, 'LIMIT', 0, count
+            )
+            for _, task_id in ipairs(delayed_ids) do
+                local priority = tonumber(redis.call(
+                    'HGET', KEYS[3], task_id
+                )) or 2
+                redis.call('ZADD', queue_key, priority, task_id)
+                redis.call('ZREM', delayed_key, task_id)
+                redis.call('HDEL', KEYS[3], task_id)
+            end
             local task_ids = redis.call('ZRANGE', queue_key, 0, count-1)
-            if #task_ids > 0 then
-                redis.call('ZREM', queue_key, unpack(task_ids))
+            for _, task_id in ipairs(task_ids) do
+                redis.call('ZREM', queue_key, task_id)
             end
             return task_ids
             """
@@ -874,15 +1267,60 @@ class RedisQueueRepository(QueueRepository):
         return self._pop_script
 
     async def push(self, task_id: str, priority: int, delay: float = 0) -> None:
-        """推入任务到队列"""
+        """推入任务到队列；同 ID 的即时/延迟旧副本会被原子替换。"""
         client = await self._get_client()
+        if self._replace_script is None:
+            self._replace_script = client.register_script(_QUEUE_REPLACE_LUA)
+        await self._replace_script(
+            keys=[
+                self._queue_key,
+                self._delayed_key,
+                self._delayed_priority_key,
+            ],
+            args=[task_id, time.time(), delay, priority],
+        )
 
-        if delay > 0:
-            # 延迟任务使用单独的延迟队列
-            execute_at = time.time() + delay
-            await client.zadd(self._delayed_key, {task_id: execute_at})
-        else:
-            await client.zadd(self._queue_key, {task_id: priority})
+    async def push_with_capacity(
+            self, task_id: str, priority: int, delay: float, max_size: int
+    ) -> bool:
+        client = await self._get_client()
+        if self._push_capacity_script is None:
+            self._push_capacity_script = client.register_script(
+                _QUEUE_PUSH_CAPACITY_LUA
+            )
+        outcome = await self._push_capacity_script(
+            keys=[
+                self._queue_key,
+                self._delayed_key,
+                self._delayed_priority_key,
+            ],
+            args=[task_id, time.time(), delay, priority, max_size],
+        )
+        return int(outcome) == 1
+
+    async def push_batch_with_capacity(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> List[bool]:
+        if not items:
+            return []
+        client = await self._get_client()
+        if self._push_batch_capacity_script is None:
+            self._push_batch_capacity_script = client.register_script(
+                _QUEUE_PUSH_BATCH_CAPACITY_LUA
+            )
+        now = time.time()
+        args: List[Any] = []
+        for task_id, priority, delay in items:
+            args.extend((task_id, priority, delay, max_size, now))
+        outcome = await self._push_batch_capacity_script(
+            keys=[
+                self._queue_key,
+                self._delayed_key,
+                self._delayed_priority_key,
+            ],
+            args=args,
+        )
+        return [bool(int(value)) for value in outcome]
 
     async def push_batch(self, items: List[Tuple[str, int]]) -> int:
         """批量入队：一个 pipeline 完成全部 ZADD"""
@@ -897,52 +1335,51 @@ class RedisQueueRepository(QueueRepository):
         return len(items)
 
     async def pop(self, count: int = 1) -> List[str]:
-        """弹出任务（先处理延迟队列，再弹出优先级队列）"""
-        client = await self._get_client()
-
-        # 1. 处理到期的延迟任务
-        now = time.time()
-        delayed_tasks = await client.zrangebyscore(
-            self._delayed_key, 0, now, start=0, num=count
-        )
-
-        if delayed_tasks:
-            # 移除延迟队列中的任务
-            await client.zrem(self._delayed_key, *delayed_tasks)
-            # queue:delayed 只存 task_id 到到期时间的映射 不带优先级字段
-            # 迁移回优先级队列时无法还原 统一按 NORMAL 入队
-            for task_id in delayed_tasks:
-                await client.zadd(self._queue_key, {task_id: TaskPriority.NORMAL.value})
-
-        # 2. 从优先级队列弹出
+        """原子地提升到期任务并从优先级队列弹出"""
+        if count <= 0:
+            return []
         script = await self._get_pop_script()
-        pop_result = await script(keys=[self._queue_key], args=[count])
-
-        return pop_result
+        return await script(
+            keys=[self._queue_key, self._delayed_key, self._delayed_priority_key],
+            args=[count, time.time()],
+        )
 
     async def pop_delayed(self, count: int = 1) -> List[str]:
-        """仅弹出到期的延迟任务（不自动加入优先级队列）"""
+        """仅原子地弹出到期的延迟任务（不自动加入优先级队列）"""
+        if count <= 0:
+            return []
         client = await self._get_client()
-        now = time.time()
-
-        task_ids = await client.zrangebyscore(
-            self._delayed_key, 0, now, start=0, num=count
+        if self._pop_delayed_script is None:
+            self._pop_delayed_script = client.register_script("""
+                local task_ids = redis.call(
+                    'ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1],
+                    'LIMIT', 0, tonumber(ARGV[2])
+                )
+                for _, task_id in ipairs(task_ids) do
+                    redis.call('ZREM', KEYS[1], task_id)
+                    redis.call('HDEL', KEYS[2], task_id)
+                end
+                return task_ids
+            """)
+        return await self._pop_delayed_script(
+            keys=[self._delayed_key, self._delayed_priority_key],
+            args=[time.time(), count]
         )
 
-        if task_ids:
-            await client.zrem(self._delayed_key, *task_ids)
-
-        return task_ids
-
     async def remove(self, task_id: str) -> bool:
-        """移除任务"""
+        """从优先级队列与延时队列同时移除任务
+
+        不能写成「先删优先级队列，没删到再删延时队列」：promote 与提交的竞态下
+        任务可能同时挂在两个 zset 里，短路会留下延时队列幽灵副本，到期后又弹出
+        一个已经不存在的任务。
+        """
         client = await self._get_client()
-
-        removed = await client.zrem(self._queue_key, task_id)
-        if not removed:
-            removed = await client.zrem(self._delayed_key, task_id)
-
-        return removed > 0
+        pipe = client.pipeline(transaction=False)
+        pipe.zrem(self._queue_key, task_id)
+        pipe.zrem(self._delayed_key, task_id)
+        pipe.hdel(self._delayed_priority_key, task_id)
+        from_priority, from_delayed, _ = await pipe.execute()
+        return int(from_priority) + int(from_delayed) > 0
 
     async def size(self) -> int:
         """获取队列大小（两个 ZCARD 合并为一个 pipeline 往返）"""
@@ -952,6 +1389,29 @@ class RedisQueueRepository(QueueRepository):
         pipe.zcard(self._delayed_key)
         priority_size, delayed_size = await pipe.execute()
         return int(priority_size) + int(delayed_size)
+
+    async def delayed_size(self) -> int:
+        client = await self._get_client()
+        return int(await client.zcard(self._delayed_key))
+
+    async def promote_delayed(self) -> int:
+        client = await self._get_client()
+        if self._promote_script is None:
+            self._promote_script = client.register_script("""
+                local task_ids = redis.call('ZRANGE', KEYS[1], 0, -1)
+                for _, task_id in ipairs(task_ids) do
+                    local priority = tonumber(redis.call(
+                        'HGET', KEYS[3], task_id
+                    )) or 2
+                    redis.call('ZADD', KEYS[2], priority, task_id)
+                    redis.call('ZREM', KEYS[1], task_id)
+                    redis.call('HDEL', KEYS[3], task_id)
+                end
+                return #task_ids
+            """)
+        return int(await self._promote_script(
+            keys=[self._delayed_key, self._queue_key, self._delayed_priority_key]
+        ))
 
     async def count_by_priority(self) -> Dict[int, int]:
         """按优先级统计排队任务数（每个档位一次 ZCOUNT，合并为一个 pipeline）"""
@@ -969,14 +1429,23 @@ class RedisQueueRepository(QueueRepository):
 
     async def peek(self, count: int = 1) -> List[str]:
         """查看队首任务"""
+        if count <= 0:
+            return []
         client = await self._get_client()
         return await client.zrange(self._queue_key, 0, count - 1)
 
     async def clear(self) -> None:
-        """清空队列"""
+        """原子清空队列，避免并发延迟入队落在两次 DELETE 之间。"""
         client = await self._get_client()
-        await client.delete(self._queue_key)
-        await client.delete(self._delayed_key)
+        if self._clear_script is None:
+            self._clear_script = client.register_script(_QUEUE_CLEAR_LUA)
+        await self._clear_script(
+            keys=[
+                self._queue_key,
+                self._delayed_key,
+                self._delayed_priority_key,
+            ]
+        )
 
     async def contains(self, task_id: str) -> bool:
         """检查任务是否在队列中"""

@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -12,7 +12,9 @@ See LICENSE File For Details.
 
 import asyncio
 import copy
+import os
 import random
+import socket
 import threading
 import time
 
@@ -36,6 +38,7 @@ from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.models.task import Task, TaskPriority, TaskStats, TaskStatus
 from neotask.storage.base import CheckpointRepository, TaskRepository
+from neotask.utils.async_utils import run_uninterruptibly
 
 
 #: 进度落库硬性最小间隔（秒）。同一任务两次进度写入间隔小于该值时跳过存储
@@ -702,6 +705,7 @@ class TaskLifecycleManager:
             self,
             push: Callable[[str, int], Awaitable[bool]],
             limit: int = 1000,
+            contains: Optional[Callable[[str], Awaitable[bool]]] = None,
     ) -> int:
         """把任务表中仍为 PENDING 的任务重新入队
 
@@ -715,16 +719,136 @@ class TaskLifecycleManager:
         Returns:
             成功恢复的任务数量
         """
-        tasks = await self._task_repo.list_by_status(TaskStatus.PENDING, limit=limit)
         restored = 0
-        for task in tasks:
-            if await push(task.task_id, task.priority.value):
-                restored += 1
+        offset = 0
+        while restored < limit:
+            tasks = await self._task_repo.list_by_status(
+                TaskStatus.PENDING, limit=limit, offset=offset
+            )
+            if not tasks:
+                break
+            for task in tasks:
+                if contains is not None and await contains(task.task_id):
+                    continue
+                if await push(task.task_id, task.priority.value):
+                    restored += 1
+                    if restored >= limit:
+                        break
+            if contains is None or len(tasks) < limit:
+                break
+            offset += len(tasks)
 
         if restored:
             info(f"Restored {restored} pending task(s) into queue")
         return restored
 
+    @staticmethod
+    def _is_abandoned_local_node(node_id: str) -> bool:
+        hostname, separator, pid_text = (node_id or "").rpartition("-")
+        if not separator or hostname != socket.gethostname() or not pid_text.isdigit():
+            return False
+        pid = int(pid_text)
+        if pid <= 0:
+            return False
+
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() != 5
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value != 259
+            finally:
+                kernel32.CloseHandle(handle)
+
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
+
+    async def restore_abandoned_running_tasks(
+            self,
+            push: Callable[[str, int], Awaitable[bool]],
+            contains: Optional[Callable[[str], Awaitable[bool]]] = None,
+            limit: int = 1000,
+    ) -> int:
+        """只恢复可确认已退出的本机节点任务，未知节点一律保持 RUNNING"""
+        restored = 0
+        offset = 0
+        while restored < limit:
+            tasks = await self._task_repo.list_by_status(
+                TaskStatus.RUNNING, limit=limit, offset=offset
+            )
+            if not tasks:
+                break
+            recovered_this_page = 0
+            for task in tasks:
+                if not self._is_abandoned_local_node(task.node_id):
+                    continue
+                async def _restore_task(task: Task = task) -> bool:
+                    original_node_id = task.node_id
+                    original_started_at = task.started_at
+                    original_error = task.error
+                    task.status = TaskStatus.PENDING
+                    task.node_id = ""
+                    task.started_at = None
+                    task.error = "Recovered after executor process exited"
+                    if not await self._task_repo.save_fields_if_status(
+                            task,
+                            ("status", "node_id", "started_at", "error"),
+                            TaskStatus.RUNNING,
+                    ):
+                        return False
+                    try:
+                        already_queued = (
+                            contains is not None and await contains(task.task_id)
+                        )
+                        if already_queued or await push(task.task_id, task.priority.value):
+                            return True
+                        raise RuntimeError("queue full or disabled")
+                    except BaseException as exc:
+                        if isinstance(exc, Exception):
+                            warning(
+                                f"Failed to requeue abandoned task {task.task_id}: {exc}"
+                            )
+                        task.status = TaskStatus.RUNNING
+                        task.node_id = original_node_id
+                        task.started_at = original_started_at
+                        task.error = original_error
+                        await self._task_repo.save_fields_if_status(
+                            task,
+                            ("status", "node_id", "started_at", "error"),
+                            TaskStatus.PENDING,
+                        )
+                        raise
+
+                try:
+                    recovered = await run_uninterruptibly(_restore_task())
+                except Exception:
+                    continue
+                if recovered:
+                    restored += 1
+                    recovered_this_page += 1
+                    if restored >= limit:
+                        break
+            offset = 0 if recovered_this_page else offset + len(tasks)
+
+        if restored:
+            info(f"Restored {restored} abandoned running task(s) into queue")
+        return restored
 
     async def start_task(self, task_id: str, node_id: str) -> bool:
         """开始执行任务
@@ -1629,15 +1753,36 @@ class TaskLifecycleManager:
             limit: int = 100,
             offset: int = 0
     ) -> List[Task]:
-        """列出任务"""
+        """列出任务
+
+        不指定 ``status`` 时按状态轮流取样：各状态分别取出最多 ``limit`` 条，
+        再逐轮交错合并。这样既不会被某一状态的大量任务挤掉其它状态，也能
+        保证返回数量随 ``limit`` 生效（``limit`` 小于状态数时也至少返回一条，
+        而不是按 ``limit // 状态数`` 得到 0 条）。
+        """
         if status:
             return await self._task_repo.list_by_status(status, limit, offset)
+        if limit <= 0:
+            return []
 
-        # 获取所有状态的任务
-        tasks = []
-        for s in TaskStatus:
-            tasks.extend(await self._task_repo.list_by_status(s, limit // 5, offset))
-        return tasks[:limit]
+        per_status = [
+            await self._task_repo.list_by_status(s, offset + limit, 0)
+            for s in TaskStatus
+        ]
+        tasks: List[Task] = []
+        index = 0
+        while len(tasks) < offset + limit:
+            appended = False
+            for batch in per_status:
+                if index < len(batch):
+                    tasks.append(batch[index])
+                    appended = True
+                    if len(tasks) >= offset + limit:
+                        break
+            if not appended:
+                break
+            index += 1
+        return tasks[offset:]
 
     async def _emit_event(self, event_type: str, task_id: str, data=None):
         """发送事件"""

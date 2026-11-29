@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -105,6 +105,31 @@ async def test_stale_status_is_rejected_without_writing(repo):
     assert stored.error is None
 
 
+async def test_field_cas_preserves_concurrent_unrequested_updates(repo):
+    """回收快照不能覆盖执行者在同一 RUNNING 状态下写入的进度"""
+    task = _task()
+    await repo.save(task)
+    running = _started(task, "node-a")
+    assert await repo.save_fields_if_status(running, _RUNNING_FIELDS, TaskStatus.PENDING)
+
+    latest = running.clone()
+    latest.update_progress(0.75, "still working")
+    latest.checkpoint_version = 3
+    await repo.save(latest)
+
+    stale = running.clone()
+    stale.status = TaskStatus.PENDING
+    assert await repo.save_fields_if_status(
+        stale, ("status", "node_id"), TaskStatus.RUNNING
+    )
+
+    stored = await repo.get(task.task_id)
+    assert stored.status == TaskStatus.PENDING
+    assert stored.progress == 0.75
+    assert stored.progress_message == "still working"
+    assert stored.checkpoint_version == 3
+
+
 async def test_missing_task_returns_false(repo):
     """任务不存在时 CAS 返回 False"""
     task = _task(task_id="cas-missing")
@@ -116,6 +141,40 @@ async def test_missing_task_returns_false(repo):
     reason="set REDIS_TEST_URL or NEOTASK_RUN_REDIS to run Redis tests",
 )
 class TestRedisCasIndexes:
+    async def test_field_cas_preserves_concurrent_unrequested_updates(self):
+        if not await _redis_available():
+            pytest.skip("Redis not available")
+
+        repo = RedisTaskRepository(_redis_url())
+        task_id = "cas-redis-fields"
+        try:
+            await repo.delete(task_id)
+            task = _task(task_id)
+            await repo.save(task)
+            running = _started(task, "node-a")
+            assert await repo.save_fields_if_status(
+                running, _RUNNING_FIELDS, TaskStatus.PENDING
+            )
+
+            latest = running.clone()
+            latest.update_progress(0.6, "checkpointed")
+            latest.checkpoint_version = 2
+            await repo.save(latest)
+
+            stale = running.clone()
+            stale.status = TaskStatus.PENDING
+            assert await repo.save_fields_if_status(
+                stale, ("status",), TaskStatus.RUNNING
+            )
+            stored = await repo.get(task_id)
+            assert stored.status == TaskStatus.PENDING
+            assert stored.progress == 0.6
+            assert stored.progress_message == "checkpointed"
+            assert stored.checkpoint_version == 2
+        finally:
+            await repo.delete(task_id)
+            await repo.close()
+
     async def test_transitions_keep_status_and_expiry_indexes(self):
         """Redis CAS 需同步状态集合、父子索引与终态过期索引"""
         if not await _redis_available():

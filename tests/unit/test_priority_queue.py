@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -219,6 +219,20 @@ class TestPriorityQueue:
 
         tasks_with_priority = await priority_queue.pop_with_priority(5)
         assert tasks_with_priority == []
+
+    @pytest.mark.asyncio
+    async def test_non_positive_counts_are_empty(self, priority_queue):
+        await priority_queue.push("kept", 1)
+
+        assert await priority_queue.pop(0) == []
+        assert await priority_queue.pop(-1) == []
+        assert await priority_queue.pop_with_priority(0) == []
+        assert await priority_queue.pop_with_priority(-1) == []
+        assert await priority_queue.peek(0) == []
+        assert await priority_queue.peek(-1) == []
+        assert await priority_queue.peek_with_priority(0) == []
+        assert await priority_queue.peek_with_priority(-1) == []
+        assert await priority_queue.pop() == ["kept"]
 
     @pytest.mark.asyncio
     async def test_fifo_for_same_priority(self, priority_queue):

@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -11,6 +11,9 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import subprocess
+import sys
+import textwrap
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -569,6 +572,153 @@ class TestLifecycleCache:
         stats = await manager.get_task_stats()
         assert stats.total == 6
         assert stats.completed == 6
+
+
+class TestAbandonedRunningRecovery:
+    @pytest.mark.asyncio
+    async def test_only_confirmed_dead_node_is_requeued(self, monkeypatch):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo, EventBus())
+        dead = Task(task_id="dead", data={})
+        dead.start("dead-node")
+        live = Task(task_id="live", data={})
+        live.start("live-node")
+        await repo.save(dead)
+        await repo.save(live)
+        monkeypatch.setattr(
+            manager, "_is_abandoned_local_node", lambda node_id: node_id == "dead-node"
+        )
+        queued = []
+
+        async def push(task_id, priority):
+            queued.append(task_id)
+            return True
+
+        assert await manager.restore_abandoned_running_tasks(push) == 1
+        assert queued == ["dead"]
+        assert (await repo.get("dead")).status == TaskStatus.PENDING
+        assert (await repo.get("live")).status == TaskStatus.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_requeue_failure_restores_running(self, monkeypatch):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo, EventBus())
+        task = Task(task_id="dead", data={})
+        task.start("dead-node")
+        await repo.save(task)
+        monkeypatch.setattr(manager, "_is_abandoned_local_node", lambda node_id: True)
+
+        async def push(task_id, priority):
+            raise RuntimeError("queue unavailable")
+
+        assert await manager.restore_abandoned_running_tasks(push) == 0
+        stored = await repo.get("dead")
+        assert stored.status == TaskStatus.RUNNING
+        assert stored.node_id == "dead-node"
+
+
+    @pytest.mark.asyncio
+    async def test_requeue_rejection_restores_running(self, monkeypatch):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo, EventBus())
+        task = Task(task_id="dead", data={})
+        task.start("dead-node")
+        await repo.save(task)
+        monkeypatch.setattr(manager, "_is_abandoned_local_node", lambda node_id: True)
+
+        async def push(task_id, priority):
+            return False
+
+        assert await manager.restore_abandoned_running_tasks(push) == 0
+        stored = await repo.get("dead")
+        assert stored.status == TaskStatus.RUNNING
+        assert stored.node_id == "dead-node"
+        assert stored.started_at == task.started_at
+
+    @pytest.mark.asyncio
+    async def test_restores_running_task_after_real_process_exit(self, tmp_path):
+        from neotask.storage.sqlite import SQLiteTaskRepository
+
+        db_path = str(tmp_path / "abandoned.db")
+        child_code = textwrap.dedent(
+            """
+            import asyncio
+            import os
+            import socket
+            import sys
+            from neotask.models.task import Task
+            from neotask.storage.sqlite import SQLiteTaskRepository
+
+            async def main():
+                repo = SQLiteTaskRepository(sys.argv[1])
+                task = Task(task_id="crashed", data={"payload": 1})
+                task.start(f"{socket.gethostname()}-{os.getpid()}")
+                await repo.save(task)
+                await repo.close()
+                print(os.getpid())
+
+            asyncio.run(main())
+            """
+        )
+        def run_child():
+            return subprocess.run(
+                [sys.executable, "-c", child_code, db_path],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+
+        completed = await asyncio.get_running_loop().run_in_executor(None, run_child)
+        assert completed.stdout.strip().isdigit()
+
+        repo = SQLiteTaskRepository(db_path)
+        manager = TaskLifecycleManager(repo, EventBus())
+        queued = []
+
+        async def push(task_id, priority):
+            queued.append((task_id, priority))
+            return True
+
+        try:
+            assert await manager.restore_abandoned_running_tasks(push) == 1
+            assert queued == [("crashed", TaskPriority.NORMAL.value)]
+            stored = await repo.get("crashed")
+            assert stored.status == TaskStatus.PENDING
+            assert stored.node_id == ""
+        finally:
+            await repo.close()
+
+
+    @pytest.mark.asyncio
+    async def test_cancellation_waits_for_abandoned_requeue(self, monkeypatch):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo, EventBus())
+        task = Task(task_id="dead", data={})
+        task.start("dead-node")
+        await repo.save(task)
+        monkeypatch.setattr(manager, "_is_abandoned_local_node", lambda node_id: True)
+        push_started = asyncio.Event()
+        release_push = asyncio.Event()
+        queued = []
+
+        async def push(task_id, priority):
+            push_started.set()
+            await release_push.wait()
+            queued.append(task_id)
+            return True
+
+        restore = asyncio.create_task(manager.restore_abandoned_running_tasks(push))
+        await push_started.wait()
+        restore.cancel()
+        await asyncio.sleep(0)
+        assert not restore.done()
+        release_push.set()
+        with pytest.raises(asyncio.CancelledError):
+            await restore
+
+        assert queued == ["dead"]
+        assert (await repo.get("dead")).status == TaskStatus.PENDING
 
 
 # ========== 独立运行测试 ==========

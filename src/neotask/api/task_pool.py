@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -14,13 +14,13 @@ import asyncio
 import inspect
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Callable, Union
 
 from neotask.common.constants import EventType
 from neotask.common.exceptions import UnsupportedFeatureError
-from neotask.common.logger import error, debug, info, warning
+from neotask.common.logger import error, debug, info, warning, critical
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.core.heartbeat import HeartbeatManager, HeartbeatConfig
@@ -48,6 +48,13 @@ from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
 # 检查（storage ping + psutil 采样，后者还会同步阻塞事件循环约 0.1s）代价过高；
 # 窗口内直接返回上次结果，过期才重新检查。
 HEALTH_CHECK_TTL = 5.0
+
+#: 启动等待上限；超时后必须停掉后台循环，否则调用方重试会并行跑两套 worker
+STARTUP_TIMEOUT = 5.0
+#: 启动失败后给取消中的协程一个短窗口，避免 loop.close() 留下 pending task
+STARTUP_ABORT_JOIN_TIMEOUT = 1.0
+#: graceful timeout 用尽后的组件清理宽限，保证 shutdown() 不会无限阻塞
+SHUTDOWN_CLEANUP_GRACE = 10.0
 
 
 class MetricsSubscription:
@@ -196,6 +203,26 @@ class TaskPool:
         if self._config.storage_type == StorageType.REDIS and self._config.redis_url:
             self._init_distributed_components()
 
+        # 非 Redis 部署没有节点视图，不能仅按 TTL 回收 RUNNING 任务：那会抢回
+        # 其它存活节点仍在执行的长任务。保留回收器实例供存储锁清理使用。
+        if self._reclaimer is None and self._config.enable_reclaimer:
+            self._reclaimer = TaskReclaimer(
+                task_repo=self._task_repo,
+                queue_scheduler=self._queue_scheduler,
+                lock=self._lock_manager,
+                event_bus=self._event_bus,
+                config=ReclaimerConfig(
+                    interval=self._config.reclaimer_interval,
+                    task_timeout=int(self._config.task_timeout or 300),
+                    max_retries=self._config.max_retries,
+                    enable_timeout_reclaim=True,
+                    enable_orphan_reclaim=True,
+                    enable_stale_lock_reclaim=True,
+                ),
+                node_manager=None,
+                dead_letter=None,
+            )
+
         # 初始化监控
         self._metrics = MetricsCollector() if self._config.enable_metrics else None
         self._health_checker = SystemHealthChecker(
@@ -226,9 +253,14 @@ class TaskPool:
         # 运行状态
         self._running = False
         self._started = False
+        self._shutting_down = False
+        self._lifecycle_lock = threading.RLock()
         # start() 等到组件就绪再返回；启动失败时把异常带回调用方
         self._ready_event = threading.Event()
         self._startup_error: Optional[BaseException] = None
+        self._startup_failed = False
+        self._loop_ready = threading.Event()
+        self._startup_abort = threading.Event()
 
         # 线程安全的执行器
         self._executor_service = ThreadPoolExecutor(max_workers=1, thread_name_prefix="TaskPool")
@@ -273,7 +305,7 @@ class TaskPool:
             if self._config.enable_reclaimer:
                 reclaimer_config = ReclaimerConfig(
                     interval=self._config.reclaimer_interval,
-                    task_timeout=self._config.task_timeout or 300,
+                    task_timeout=int(self._config.task_timeout or 300),
                     max_retries=self._config.max_retries,
                     enable_timeout_reclaim=True,
                     enable_orphan_reclaim=True,
@@ -480,6 +512,8 @@ class TaskPool:
             self._waiting_count = max(0, self._waiting_count - 1)
         elif status == TaskStatus.FAILED.value:
             self._failed_count = max(0, self._failed_count - 1)
+        elif status == TaskStatus.SUCCESS.value:
+            self._completed_count = max(0, self._completed_count - 1)
 
     def _remember_unenqueued(self, task_id: str) -> None:
         with self._counter_lock:
@@ -496,28 +530,62 @@ class TaskPool:
     def _ensure_running(self):
         """确保服务正在运行"""
         if not self._running:
+            if self._shutting_down:
+                raise RuntimeError("TaskPool is shutting down")
             self.start()
 
     def _run_coroutine(self, coro):
         """运行协程 - 线程安全版本"""
-        if self._loop is None:
+        loop = self._loop
+        loop_thread = self._loop_thread
+        if loop is None or loop.is_closed():
+            coro.close()
             raise RuntimeError("TaskPool not started. Call start() first.")
 
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        # 同步 API 依赖「调用线程阻塞等待事件循环执行」，在任务内部（事件循环
+        # 线程）调用会自己等自己，永久死锁。检测到后立即报错并提示异步版本。
+        if threading.current_thread() is loop_thread:
+            coro.close()
+            raise RuntimeError(
+                "TaskPool sync API cannot be called from inside a task running "
+                "on the pool's event loop; use the *_async method instead."
+            )
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as exc:
+            # is_closed() 与提交之间仍可能被 shutdown 关循环；未提交的协程不会
+            # 被事件循环回收，必须在这里关闭，避免 "coroutine was never awaited"
+            coro.close()
+            raise RuntimeError("TaskPool stopped while submitting coroutine") from exc
         return future.result()
 
     # ========== 生命周期管理 ==========
 
     def start(self) -> None:
         """启动任务池"""
+        with self._lifecycle_lock:
+            self._start()
+
+    def _start(self) -> None:
         if self._running:
             return
+        if self._startup_failed:
+            raise RuntimeError(
+                "TaskPool startup previously failed; create a new TaskPool instance"
+            )
+        if self._loop_thread is not None and self._loop_thread.is_alive():
+            raise RuntimeError("TaskPool startup is still in progress")
 
         # 创建独立的事件循环线程
         def run_loop():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             self._loop = loop
+            self._loop_ready.set()
+            if self._startup_abort.is_set():
+                loop.close()
+                return
 
             async def start_components():
                 # 启动期完成存储初始化/升级：升级失败在 start() 暴露，
@@ -532,11 +600,20 @@ class TaskPool:
                 self._lifecycle.start_progress_flusher()
                 await self._event_bus.start()
                 await self._queue_scheduler.start()
-                # 队列未持久化时，从任务表重建待执行任务
-                if not getattr(self._queue_repo, "is_persistent", True):
-                    await self._lifecycle.restore_pending_tasks(
-                        self._queue_scheduler.push
+                if self._config.storage_type == StorageType.SQLITE:
+                    await self._lifecycle.restore_abandoned_running_tasks(
+                        self._queue_scheduler.push,
+                        contains=self._queue_scheduler.contains,
                     )
+                # 从任务表重建未入队的 PENDING 任务。
+                # 进程崩溃时预取器已从队列弹出、但尚未执行的任务会从队列中
+                # 消失而只留在任务表里；停机前「已创建未入队」的任务同样如此。
+                # 入队按 task_id 幂等（INSERT OR REPLACE），持久化队列中已存在
+                # 的任务重复 push 不会产生重复执行。
+                await self._lifecycle.restore_pending_tasks(
+                    self._queue_scheduler.push,
+                    contains=self._queue_scheduler.contains,
+                )
                 await self._worker_pool.start()
                 await self._supervisor.start()
 
@@ -587,21 +664,52 @@ class TaskPool:
                 self._startup_error = exc
                 self._ready_event.set()
             finally:
+                if self._started:
+                    # 启动完成后事件循环意外退出（未捕获的 BaseException）：
+                    # 必须标记未运行，否则后续同步 API 会因 loop 已关闭而
+                    # 永久阻塞在 run_coroutine_threadsafe().result()。
+                    critical(
+                        f"TaskPool event loop exited unexpectedly: "
+                        f"{type(self._startup_error).__name__}: {self._startup_error}"
+                    )
+                    self._running = False
                 # 关闭循环，避免每次 start/shutdown 残留一个常驻循环线程
                 try:
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(
+                            asyncio.wait(pending, timeout=STARTUP_ABORT_JOIN_TIMEOUT)
+                        )
                     loop.close()
                 except Exception:
                     pass
 
         self._startup_error = None
         self._ready_event.clear()
+        self._loop_ready.clear()
+        self._startup_abort.clear()
         self._loop_thread = threading.Thread(target=run_loop, daemon=True)
         self._loop_thread.start()
 
         # 等待组件启动完成（含存储建表/补列），失败时把原始异常抛给调用方
-        if not self._ready_event.wait(timeout=5):
+        if not self._ready_event.wait(timeout=STARTUP_TIMEOUT):
+            self._startup_failed = True
+            self._startup_abort.set()
+            # 线程可能还没执行到 self._loop = loop；等它发布循环引用后再停，
+            # 否则超时返回时后台线程仍会继续启动一整套组件
+            self._loop_ready.wait(timeout=STARTUP_ABORT_JOIN_TIMEOUT)
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except RuntimeError:
+                    pass
+            self._loop_thread.join(timeout=STARTUP_ABORT_JOIN_TIMEOUT)
             raise RuntimeError("Failed to start TaskPool: startup timed out")
         if self._startup_error is not None:
+            self._startup_failed = True
             raise self._startup_error
 
         self._running = True
@@ -609,9 +717,17 @@ class TaskPool:
 
     def shutdown(self, graceful: bool = True, timeout: float = 30) -> None:
         """关闭任务池"""
-        if not self._running:
-            return
+        with self._lifecycle_lock:
+            if not self._running:
+                return
+            self._shutting_down = True
+            try:
+                self._shutdown(graceful, timeout)
+            finally:
+                self._shutting_down = False
 
+    def _shutdown(self, graceful: bool, timeout: float) -> None:
+        self._started = False
         self._running = False
         info("Shutting down TaskPool...")
 
@@ -658,6 +774,7 @@ class TaskPool:
             # 停止核心组件
             await self._supervisor.stop()
             await self._worker_pool.stop(graceful, timeout)
+            await self._executor.shutdown()
             await self._queue_scheduler.stop()
 
             if self._reporter_manager:
@@ -698,7 +815,7 @@ class TaskPool:
             if unenqueued_pending:
                 warning(
                     f"Shutdown summary: {unenqueued_pending} pending task(s) were created "
-                    "but never enqueued; they will NOT be executed automatically after restart"
+                    "but never enqueued; restart recovery will retry them"
                 )
             if delayed_pending:
                 warning(
@@ -708,12 +825,19 @@ class TaskPool:
                 )
 
         # 执行关闭
+        loop = self._loop
         try:
-            if self._loop and self._loop.is_running():
+            if loop is not None and loop.is_running():
                 # 尝试在当前循环中执行
-                future = asyncio.run_coroutine_threadsafe(shutdown_components(), self._loop)
+                future = asyncio.run_coroutine_threadsafe(shutdown_components(), loop)
                 try:
-                    future.result(timeout=timeout + 5)
+                    future.result(timeout=timeout + SHUTDOWN_CLEANUP_GRACE)
+                except FutureTimeoutError:
+                    future.cancel()
+                    error(
+                        "TaskPool shutdown timed out after "
+                        f"{timeout + SHUTDOWN_CLEANUP_GRACE}s; forcing loop stop"
+                    )
                 except Exception as e:
                     error(f"Failed to stop components: {e}")
             else:
@@ -726,10 +850,7 @@ class TaskPool:
             else:
                 error(f"Shutdown error: {e}")
 
-        self._started = False
-
         # 停止并回收事件循环线程，避免线程泄漏以及重启时残留旧循环
-        loop = self._loop
         thread = self._loop_thread
         self._loop = None
         self._loop_thread = None
@@ -1127,6 +1248,8 @@ class TaskPool:
     def cancel(self, task_id: str) -> bool:
         """取消任务（同步）"""
         self._ensure_running()
+        # 其它节点可能已推进状态：先刷新本实例缓存，避免用陈旧状态做 CAS
+        self._run_coroutine(self._lifecycle.get_task(task_id, refresh=True))
         self._forget_unenqueued(task_id)
         self._worker_pool.forget_pending_retry(task_id)
         if self._run_coroutine(self._queue_scheduler.remove(task_id)):
@@ -1138,6 +1261,8 @@ class TaskPool:
 
     async def cancel_async(self, task_id: str) -> bool:
         """取消任务（异步）"""
+        # 其它节点可能已推进状态：先刷新本实例缓存，避免用陈旧状态做 CAS
+        await self._lifecycle.get_task(task_id, refresh=True)
         self._forget_unenqueued(task_id)
         self._worker_pool.forget_pending_retry(task_id)
         if await self._queue_scheduler.remove(task_id):
@@ -1155,7 +1280,11 @@ class TaskPool:
         """删除任务（异步）"""
         self._forget_unenqueued(task_id)
         self._worker_pool.forget_pending_retry(task_id)
-        task = await self._lifecycle.get_task(task_id)
+        # 失败重试可能仍在延迟队列中；只删任务行会留下幽灵副本，继续占用
+        # 容量并在到期后弹出已经不存在的任务。
+        await self._queue_scheduler.remove(task_id)
+        # 刷新后再修正计数，避免按陈旧状态减错计数器
+        task = await self._lifecycle.get_task(task_id, refresh=True)
         deleted = await self._lifecycle.delete_task(task_id)
         if deleted and task is not None:
             # deleted 事件负载保持 null（契约稳定），计数在删除入口本地修正
@@ -1194,7 +1323,10 @@ class TaskPool:
 
     async def signal_async(self, task_id: str, payload: Any = None) -> bool:
         """向等待中的任务发送信号（异步）"""
-        task = await self._lifecycle.get_task(task_id)
+        # signal 可能由非执行节点发起：本实例缓存往往仍是任务创建时的
+        # PENDING 副本，必须先回查存储，否则会把真实的 waiting 任务误判为
+        # 不可唤醒。
+        task = await self._lifecycle.get_task(task_id, refresh=True)
         if not task or task.status != TaskStatus.WAITING:
             return False
 

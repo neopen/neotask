@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -13,6 +13,7 @@ See LICENSE File For Details.
 import pytest
 import asyncio
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from neotask import TaskPool, TaskPoolConfig
 from neotask.core.engine import EngineConfig
 from neotask.executor import (
@@ -218,6 +219,229 @@ def test_task_pool_thread_executor_runs_off_event_loop():
         assert result["thread"].startswith("neotask-worker")
     finally:
         pool.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_thread_executor_shutdown_keeps_event_loop_responsive():
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocking_task(data):
+        started.set()
+        release.wait(5)
+        return data
+
+    executor = ThreadExecutor(blocking_task, max_workers=1)
+    execution = asyncio.create_task(executor.execute({}))
+    deadline = asyncio.get_running_loop().time() + 2
+    while not started.is_set() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.005)
+    assert started.is_set()
+
+    ticks_at_release = []
+
+    async def release_later():
+        await asyncio.sleep(0.01)
+        ticks_at_release.append(True)
+        release.set()
+
+    safety = threading.Timer(2, release.set)
+    safety.daemon = True
+    safety.start()
+    releaser = asyncio.create_task(release_later())
+    try:
+        await asyncio.wait_for(executor.shutdown(), timeout=3)
+        assert ticks_at_release == [True]
+        assert await execution == {}
+    finally:
+        release.set()
+        safety.cancel()
+        await releaser
+        await executor.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_process_executor_shutdown_keeps_event_loop_responsive(monkeypatch):
+    from neotask.executor.process_executor import ProcessExecutor
+
+    started = threading.Event()
+    release = threading.Event()
+    ticks = []
+
+    class BlockingPool:
+        def shutdown(self, wait):
+            started.set()
+            release.wait(5)
+
+    executor = object.__new__(ProcessExecutor)
+    executor._executor = BlockingPool()
+    executor._shutdown_task = None
+
+    ticks_at_release = []
+
+    async def release_later():
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+            ticks.append(True)
+        ticks_at_release.append(len(ticks))
+        release.set()
+
+    safety = threading.Timer(2, release.set)
+    safety.daemon = True
+    safety.start()
+    releaser = asyncio.create_task(release_later())
+    try:
+        await asyncio.wait_for(executor.shutdown(), timeout=3)
+        assert started.is_set()
+        assert ticks_at_release == [3]
+    finally:
+        release.set()
+        safety.cancel()
+        await releaser
+
+
+@pytest.mark.asyncio
+async def test_thread_executor_shutdown_survives_repeated_cancellation():
+    release = threading.Event()
+    started = threading.Event()
+    shutdown_started = threading.Event()
+
+    def blocking_task(data):
+        started.set()
+        release.wait(5)
+        return data
+
+    class BlockingPool(ThreadPoolExecutor):
+        def shutdown(self, wait=True):
+            shutdown_started.set()
+            release.wait(5)
+            super().shutdown(wait)
+
+    executor = ThreadExecutor(blocking_task, max_workers=1)
+    executor._executor = BlockingPool(max_workers=1)
+    execution = asyncio.create_task(executor.execute({}))
+    deadline = asyncio.get_running_loop().time() + 2
+    while not started.is_set() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.005)
+    assert started.is_set()
+
+    shutdown = asyncio.create_task(executor.shutdown())
+    safety = threading.Timer(2, release.set)
+    safety.daemon = True
+    safety.start()
+    try:
+        while not shutdown_started.is_set():
+            await asyncio.sleep(0.005)
+        shutdown.cancel()
+        await asyncio.sleep(0)
+        shutdown.cancel()
+        assert not shutdown.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+        assert executor._executor is None
+        assert await execution == {}
+        await executor.shutdown()
+    finally:
+        release.set()
+        safety.cancel()
+        await execution
+
+
+@pytest.mark.asyncio
+async def test_process_executor_shutdown_survives_repeated_cancellation():
+    release = threading.Event()
+    shutdown_started = threading.Event()
+
+    class BlockingPool:
+        def shutdown(self, wait):
+            shutdown_started.set()
+            release.wait(5)
+
+    executor = object.__new__(ProcessExecutor)
+    executor._executor = BlockingPool()
+    executor._shutdown_task = None
+    shutdown = asyncio.create_task(executor.shutdown())
+    safety = threading.Timer(2, release.set)
+    safety.daemon = True
+    safety.start()
+    try:
+        while not shutdown_started.is_set():
+            await asyncio.sleep(0.005)
+        shutdown.cancel()
+        await asyncio.sleep(0)
+        shutdown.cancel()
+        assert not shutdown.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+        assert executor._executor is None
+        await executor.shutdown()
+    finally:
+        release.set()
+        safety.cancel()
+
+
+def _echo_for_executor(data):
+    return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "executor_type,pool_name,module_name",
+    [
+        (ThreadExecutor, "ThreadPoolExecutor", "neotask.executor.thread_executor"),
+        (ProcessExecutor, "ProcessPoolExecutor", "neotask.executor.process_executor"),
+    ],
+)
+async def test_execute_waits_for_in_progress_shutdown(
+    executor_type, pool_name, module_name, monkeypatch
+):
+    shutdown_started = threading.Event()
+    release_shutdown = threading.Event()
+
+    class ImmediatePool:
+        def submit(self, func, *args, **kwargs):
+            if getattr(self, "closed", False):
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            future = Future()
+            future.set_result(func(*args, **kwargs))
+            return future
+
+    class ClosingPool(ImmediatePool):
+        closed = False
+
+        def shutdown(self, wait=True):
+            self.closed = True
+            shutdown_started.set()
+            if not release_shutdown.wait(5):
+                raise RuntimeError("timed out waiting to release shutdown")
+
+    executor = executor_type(_echo_for_executor)
+    closing_pool = ClosingPool()
+    replacement_pool = ImmediatePool()
+    executor._executor = closing_pool
+    monkeypatch.setattr(
+        f"{module_name}.{pool_name}", lambda **kwargs: replacement_pool
+    )
+
+    shutdown = asyncio.create_task(executor.shutdown())
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, shutdown_started.wait, 5)
+
+    execution = asyncio.create_task(executor.execute({"value": 1}))
+    await asyncio.sleep(0)
+    waited_for_shutdown = not execution.done()
+    release_shutdown.set()
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(shutdown, execution, return_exceptions=True),
+        timeout=5,
+    )
+
+    assert waited_for_shutdown
+    assert outcomes[0] is None
+    assert outcomes[1] == {"value": 1}
+    assert closing_pool.closed is True
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,9 @@
 """
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
+Licensed under the Apache License, Version 2.0.
+See LICENSE File For Details.
+
+
 @FileName: run_baseline.py
 @Description: v1.2 基准基线 - 单任务提交延迟、批量提交、高并发执行、事件派发与 Checkpoint 写入开销
 @Author: neopen

@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -13,10 +13,11 @@ See LICENSE File For Details.
 import asyncio
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Any, Union
 
-from neotask.common.logger import debug
+from neotask.common.logger import debug, warning
 from neotask.models.schedule import PeriodicTaskDefinition, PeriodicTaskInstance, PeriodicTaskStatus, MissedExecutionPolicy, PeriodicExecutionRecord
 from neotask.scheduler.cron_parser import CronParser
 
@@ -79,6 +80,8 @@ class PeriodicTaskManager:
         # 周期任务表可能被调度循环所在线程与调用方线程同时访问，
         # 使用线程锁保证跨事件循环安全；锁内不做 await。
         self._lock = threading.Lock()
+        self._persistence_locks_guard = threading.Lock()
+        self._persistence_locks: Dict[str, List[Any]] = {}
 
         # 扫描间隔（秒）
         self._scan_interval = 1.0
@@ -171,6 +174,10 @@ class PeriodicTaskManager:
         Returns:
             周期任务ID
         """
+        if interval_seconds is None or interval_seconds <= 0:
+            # 0/负间隔会让 next_run 永远到期，扫描循环退化为热点循环
+            raise ValueError("interval_seconds must be greater than 0")
+
         task_id = task_id or self._generate_task_id()
 
         definition = PeriodicTaskDefinition(
@@ -310,6 +317,11 @@ class PeriodicTaskManager:
             instance = self._tasks[task_id]
             definition = instance.definition
 
+            if "interval_seconds" in kwargs:
+                interval_seconds = kwargs["interval_seconds"]
+                if interval_seconds is None or interval_seconds <= 0:
+                    raise ValueError("interval_seconds must be greater than 0")
+
             # 更新定义字段
             for key, value in kwargs.items():
                 if hasattr(definition, key):
@@ -339,16 +351,20 @@ class PeriodicTaskManager:
             是否成功
         """
         with self._lock:
-            if task_id not in self._tasks:
+            instance = self._tasks.get(task_id)
+            if instance is None:
                 return False
 
-            instance = self._tasks[task_id]
-            instance.status = PeriodicTaskStatus.STOPPED
-            del self._tasks[task_id]
-            self._update_stats()
+        async with self._persistence_guard(task_id):
+            with self._lock:
+                if self._tasks.get(task_id) is not instance:
+                    return False
+                instance.status = PeriodicTaskStatus.STOPPED
+                del self._tasks[task_id]
+                self._update_stats()
 
-        # 持久化删除
-        await self._delete_task(task_id)
+            # 持久化删除
+            await self._delete_task(task_id)
 
         return True
 
@@ -515,7 +531,8 @@ class PeriodicTaskManager:
 
             except asyncio.CancelledError:
                 break
-            except Exception:
+            except Exception as e:
+                warning(f"Periodic scheduler scan failed: {e}")
                 await asyncio.sleep(self._scan_interval)
 
     async def _execute_periodic_task(self, task_id: str, instance: PeriodicTaskInstance) -> None:
@@ -840,15 +857,46 @@ class PeriodicTaskManager:
         for instance in instances:
             await self._save_task(instance)
 
+    @asynccontextmanager
+    async def _persistence_guard(self, task_id: str):
+        """串行化同一周期任务的存储操作，并在无等待者时回收锁。"""
+        with self._persistence_locks_guard:
+            entry = self._persistence_locks.get(task_id)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._persistence_locks[task_id] = entry
+            entry[1] += 1
+
+        acquired = False
+        try:
+            while not entry[0].acquire(blocking=False):
+                await asyncio.sleep(0.001)
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                entry[0].release()
+            with self._persistence_locks_guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._persistence_locks[task_id]
+
     async def _save_task(self, instance: PeriodicTaskInstance) -> None:
         """保存单个周期任务到存储"""
         if not self._storage:
             return
 
-        try:
-            await self._storage.save_task(instance.task_id, self._serialize_instance(instance))
-        except Exception as e:
-            debug(f"Failed to persist periodic task {instance.task_id}: {e}")
+        async with self._persistence_guard(instance.task_id):
+            with self._lock:
+                if self._tasks.get(instance.task_id) is not instance:
+                    return
+
+            try:
+                await self._storage.save_task(
+                    instance.task_id, self._serialize_instance(instance)
+                )
+            except Exception as e:
+                debug(f"Failed to persist periodic task {instance.task_id}: {e}")
 
     async def _delete_task(self, task_id: str) -> None:
         """从存储删除周期任务"""

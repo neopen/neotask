@@ -1,5 +1,5 @@
 """
-Copyright (c) 2025 neopen
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
 Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
@@ -411,6 +411,45 @@ class TestSignalSQLite:
         finally:
             restarted.shutdown()
 
+    def test_signal_from_stale_node_wakes_waiting_task(self, tmp_path):
+        """非执行节点的缓存仍是 PENDING 时，signal 必须先回查存储再唤醒"""
+        db_path = str(tmp_path / "signal-shared.db")
+        started = {"value": False}
+
+        async def gated_handler(data):
+            while not started["value"]:
+                await asyncio.sleep(0.01)
+            return {"approved": await wait_for_signal("approval")}
+
+        pool_a = TaskPool(
+            executor=gated_handler,
+            config=TaskPoolConfig.sqlite(db_path, node_id="node-a"),
+        )
+        pool_b = TaskPool(
+            executor=gated_handler,
+            config=TaskPoolConfig.sqlite(db_path, node_id="node-b"),
+        )
+        try:
+            pool_a.start()
+            pool_b.start()
+            pool_a.pause()
+
+            task_id = pool_b.submit({"job": "shared"})
+            # 在 B 挂起前先让 A 缓存一份 PENDING 副本（模拟非执行节点）
+            assert _wait_until(lambda: _status_of(pool_a, task_id) == "pending")
+
+            started["value"] = True
+            assert _wait_until(lambda: _status_of(pool_b, task_id) == "waiting")
+
+            assert pool_a.signal(task_id, "go") is True
+            assert pool_b.wait_for_result(task_id, timeout=10) == {
+                "approved": "go"
+            }
+        finally:
+            started["value"] = True
+            pool_a.shutdown()
+            pool_b.shutdown()
+
 
 # ========== Redis 重启恢复 ==========
 
@@ -457,6 +496,24 @@ class TestSignalRedis:
 
 
 class TestSignalEngine:
+    async def test_engine_cancel_waiting_task(self):
+        """等待中的任务不在队列、不在运行表，cancel 仍需按状态取消"""
+        engine = TaskEngine(
+            EngineConfig(executor_func=_approval_handler, waiting_scan_interval=0)
+        )
+        await engine.start()
+        try:
+            task_id = await engine.submit({"job": "cancel-waiting"})
+
+            async def _waiting() -> bool:
+                return await engine.get_status(task_id) == "waiting"
+
+            assert await _await_until(_waiting)
+            assert await engine.cancel(task_id) is True
+            assert await engine.get_status(task_id) == "cancelled"
+        finally:
+            await engine.stop()
+
     async def test_engine_signal_and_waiting_stats(self):
         engine = TaskEngine(
             EngineConfig(executor_func=_approval_handler, waiting_scan_interval=0)

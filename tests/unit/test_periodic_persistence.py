@@ -11,7 +11,9 @@ See LICENSE File For Details.
 """
 
 
+import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -185,6 +187,158 @@ class TestManagerRestoreAcrossInstances:
         assert keep in manager2._tasks
         assert drop not in manager2._tasks
         await manager2.stop(graceful=False)
+
+
+
+class TestPeriodicPersistenceRaces:
+    """删除、重建与旧实例保存竞争时，存储必须收敛到最新生命周期。"""
+
+    async def test_delete_wins_over_inflight_save(self):
+        store = MemoryPeriodicStore()
+        manager = PeriodicTaskManager(_mock_pool(), storage=store)
+        task_id = await manager.create_interval(60, {"version": "old"}, task_id="same")
+        instance = manager._tasks[task_id]
+        save_started = asyncio.Event()
+        release_save = asyncio.Event()
+        real_save = store.save_task
+
+        async def blocked_save(task_id, payload):
+            save_started.set()
+            await release_save.wait()
+            await real_save(task_id, payload)
+
+        store.save_task = blocked_save
+        save = asyncio.create_task(manager._save_task(instance))
+        await asyncio.wait_for(save_started.wait(), timeout=1)
+        delete = asyncio.create_task(manager.delete_task(task_id))
+        await asyncio.sleep(0)
+        release_save.set()
+        await asyncio.gather(save, delete)
+
+        assert await store.load_task(task_id) is None
+
+    async def test_replacement_save_cannot_be_overwritten_by_stale_instance(self):
+        store = MemoryPeriodicStore()
+        manager = PeriodicTaskManager(_mock_pool(), storage=store)
+        task_id = await manager.create_interval(60, {"version": "old"}, task_id="same")
+        old_instance = manager._tasks[task_id]
+        save_started = asyncio.Event()
+        release_save = asyncio.Event()
+        real_save = store.save_task
+        save_calls = 0
+
+        async def blocked_save(task_id, payload):
+            nonlocal save_calls
+            save_calls += 1
+            if save_calls == 1:
+                save_started.set()
+                await release_save.wait()
+            await real_save(task_id, payload)
+
+        store.save_task = blocked_save
+        stale_save = asyncio.create_task(manager._save_task(old_instance))
+        await asyncio.wait_for(save_started.wait(), timeout=1)
+        replacement = asyncio.create_task(
+            manager.create_interval(60, {"version": "new"}, task_id=task_id)
+        )
+        await asyncio.sleep(0)
+        release_save.set()
+        await asyncio.gather(stale_save, replacement)
+
+        payload = await store.load_task(task_id)
+        assert payload is not None
+        assert payload["task_data"] == {"version": "new"}
+
+    async def test_recreated_task_survives_delayed_delete(self):
+        store = MemoryPeriodicStore()
+        manager = PeriodicTaskManager(_mock_pool(), storage=store)
+        task_id = await manager.create_interval(60, {"version": "old"}, task_id="same")
+        delete_started = asyncio.Event()
+        release_delete = asyncio.Event()
+        real_delete = store.delete_task
+
+        async def blocked_delete(task_id):
+            delete_started.set()
+            await release_delete.wait()
+            await real_delete(task_id)
+
+        store.delete_task = blocked_delete
+        delete = asyncio.create_task(manager.delete_task(task_id))
+        await asyncio.wait_for(delete_started.wait(), timeout=1)
+        recreate = asyncio.create_task(
+            manager.create_interval(60, {"version": "new"}, task_id=task_id)
+        )
+        await asyncio.sleep(0)
+        release_delete.set()
+        await asyncio.gather(delete, recreate)
+
+        payload = await store.load_task(task_id)
+        assert payload is not None
+        assert payload["task_data"] == {"version": "new"}
+
+    async def test_delete_waiter_does_not_remove_replacement(self):
+        store = MemoryPeriodicStore()
+        manager = PeriodicTaskManager(_mock_pool(), storage=store)
+        task_id = await manager.create_interval(60, {"version": "old"}, task_id="same")
+        old_instance = manager._tasks[task_id]
+        save_started = asyncio.Event()
+        release_save = asyncio.Event()
+        real_save = store.save_task
+
+        async def blocked_save(task_id, payload):
+            save_started.set()
+            await release_save.wait()
+            await real_save(task_id, payload)
+
+        store.save_task = blocked_save
+        save = asyncio.create_task(manager._save_task(old_instance))
+        await asyncio.wait_for(save_started.wait(), timeout=1)
+        delete = asyncio.create_task(manager.delete_task(task_id))
+        replacement = asyncio.create_task(
+            manager.create_interval(60, {"version": "new"}, task_id=task_id)
+        )
+
+        for _ in range(100):
+            with manager._persistence_locks_guard:
+                entry = manager._persistence_locks.get(task_id)
+                waiting = entry is not None and entry[1] == 3
+            if waiting:
+                break
+            await asyncio.sleep(0.001)
+        else:
+            pytest.fail("delete and replacement did not queue behind the save")
+
+        release_save.set()
+        deleted, _ = await asyncio.gather(delete, replacement)
+        await save
+
+        assert deleted is False
+        assert manager._tasks[task_id] is not old_instance
+        payload = await store.load_task(task_id)
+        assert payload is not None
+        assert payload["task_data"] == {"version": "new"}
+
+    async def test_persistence_wait_does_not_occupy_default_executor(self):
+        manager = PeriodicTaskManager(_mock_pool(), storage=MemoryPeriodicStore())
+        loop = asyncio.get_running_loop()
+        executor = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(executor)
+        waiter = None
+        try:
+            async with manager._persistence_guard("same"):
+                async def wait_for_guard():
+                    async with manager._persistence_guard("same"):
+                        pass
+
+                waiter = asyncio.create_task(wait_for_guard())
+                await asyncio.sleep(0.01)
+                result = loop.run_in_executor(None, lambda: 42)
+                assert await asyncio.wait_for(result, timeout=0.5) == 42
+            await waiter
+        finally:
+            if waiter is not None and not waiter.done():
+                await waiter
+            executor.shutdown(wait=True)
 
 
 

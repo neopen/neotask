@@ -13,10 +13,12 @@ See LICENSE File For Details.
 import pytest
 import asyncio
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any
 
+from neotask.api import task_pool as task_pool_module
 from neotask.api.task_pool import TaskPool, TaskPoolConfig
 from neotask.models.task import Task, TaskStatus, TaskPriority
 
@@ -965,6 +967,122 @@ class TestTaskPoolAdversarialRecovery:
             assert "sync API cannot be called" in result["error"]
         finally:
             pool.shutdown()
+
+    def test_start_timeout_stops_background_loop_and_blocks_restart(self):
+        """启动超时后不得留下活着的循环线程，也不得在半初始化实例上再起一套。"""
+        pool = TaskPool(lambda data: data, config=TaskPoolConfig.memory())
+        release = threading.Event()
+
+        class NeverReady:
+            def wait(self, timeout=None):
+                return False
+
+            def set(self):
+                pass
+
+            def clear(self):
+                pass
+
+        async def blocked_ensure_ready():
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+
+        pool._task_repo.ensure_ready = blocked_ensure_ready
+        pool._ready_event = NeverReady()
+        try:
+            with pytest.raises(RuntimeError, match="startup timed out"):
+                pool.start()
+            assert pool._loop_thread is not None
+            pool._loop_thread.join(timeout=2)
+            assert not pool._loop_thread.is_alive()
+            with pytest.raises(RuntimeError, match="previously failed"):
+                pool.start()
+        finally:
+            release.set()
+            loop = pool._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except RuntimeError:
+                    pass
+            if pool._loop_thread is not None:
+                pool._loop_thread.join(timeout=1)
+
+    def test_sync_submit_closes_coroutine_when_loop_closes_racily(self, monkeypatch):
+        """is_closed() 与提交之间关循环时，未提交的协程必须被关闭。"""
+        pool = TaskPool(lambda data: data, config=TaskPoolConfig.memory())
+        loop = asyncio.new_event_loop()
+        pool._loop = loop
+        pool._loop_thread = None
+        real_submit = asyncio.run_coroutine_threadsafe
+
+        def close_then_submit(coro, target_loop):
+            target_loop.close()
+            return real_submit(coro, target_loop)
+
+        monkeypatch.setattr(
+            "neotask.api.task_pool.asyncio.run_coroutine_threadsafe",
+            close_then_submit,
+        )
+
+        async def payload():
+            return 1
+
+        coro = payload()
+        try:
+            with pytest.raises(RuntimeError, match="stopped while submitting"):
+                pool._run_coroutine(coro)
+            assert coro.cr_frame is None
+        finally:
+            if not loop.is_closed():
+                loop.close()
+            pool._executor_service.shutdown(wait=False)
+
+    def test_shutdown_timeout_forces_loop_stop(self, monkeypatch):
+        """组件停止卡住时 shutdown() 必须有界返回并回收循环线程。"""
+        if hasattr(task_pool_module, "SHUTDOWN_CLEANUP_GRACE"):
+            monkeypatch.setattr(task_pool_module, "SHUTDOWN_CLEANUP_GRACE", 0.05)
+        pool = TaskPool(lambda data: data, config=TaskPoolConfig.memory())
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        pool._loop = loop
+        pool._loop_thread = thread
+        pool._running = True
+
+        async def blocked_disable():
+            await asyncio.Event().wait()
+
+        pool._queue_scheduler.disable = blocked_disable
+        errors = []
+
+        def do_shutdown():
+            try:
+                pool.shutdown(graceful=False, timeout=0.01)
+            except BaseException as exc:
+                errors.append(exc)
+
+        shutdown_thread = threading.Thread(target=do_shutdown, daemon=True)
+        started = time.monotonic()
+        shutdown_thread.start()
+        shutdown_thread.join(timeout=2)
+        try:
+            assert not shutdown_thread.is_alive()
+            assert time.monotonic() - started < 2
+            assert errors == []
+            assert pool._loop is None
+            assert pool._loop_thread is None
+            assert not thread.is_alive()
+        finally:
+            if shutdown_thread.is_alive():
+                loop.call_soon_threadsafe(loop.stop)
+                shutdown_thread.join(timeout=1)
+            if thread.is_alive():
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join(timeout=1)
+            if not loop.is_closed():
+                loop.close()
+            pool._executor_service.shutdown(wait=False)
 
 
 if __name__ == "__main__":

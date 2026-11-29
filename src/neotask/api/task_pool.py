@@ -14,7 +14,7 @@ import asyncio
 import inspect
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Callable, Union
 
@@ -48,6 +48,13 @@ from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
 # 检查（storage ping + psutil 采样，后者还会同步阻塞事件循环约 0.1s）代价过高；
 # 窗口内直接返回上次结果，过期才重新检查。
 HEALTH_CHECK_TTL = 5.0
+
+#: 启动等待上限；超时后必须停掉后台循环，否则调用方重试会并行跑两套 worker
+STARTUP_TIMEOUT = 5.0
+#: 启动失败后给取消中的协程一个短窗口，避免 loop.close() 留下 pending task
+STARTUP_ABORT_JOIN_TIMEOUT = 1.0
+#: graceful timeout 用尽后的组件清理宽限，保证 shutdown() 不会无限阻塞
+SHUTDOWN_CLEANUP_GRACE = 10.0
 
 
 class MetricsSubscription:
@@ -251,6 +258,9 @@ class TaskPool:
         # start() 等到组件就绪再返回；启动失败时把异常带回调用方
         self._ready_event = threading.Event()
         self._startup_error: Optional[BaseException] = None
+        self._startup_failed = False
+        self._loop_ready = threading.Event()
+        self._startup_abort = threading.Event()
 
         # 线程安全的执行器
         self._executor_service = ThreadPoolExecutor(max_workers=1, thread_name_prefix="TaskPool")
@@ -526,20 +536,28 @@ class TaskPool:
 
     def _run_coroutine(self, coro):
         """运行协程 - 线程安全版本"""
-        if self._loop is None or self._loop.is_closed():
+        loop = self._loop
+        loop_thread = self._loop_thread
+        if loop is None or loop.is_closed():
             coro.close()
             raise RuntimeError("TaskPool not started. Call start() first.")
 
         # 同步 API 依赖「调用线程阻塞等待事件循环执行」，在任务内部（事件循环
         # 线程）调用会自己等自己，永久死锁。检测到后立即报错并提示异步版本。
-        if threading.current_thread() is self._loop_thread:
+        if threading.current_thread() is loop_thread:
             coro.close()
             raise RuntimeError(
                 "TaskPool sync API cannot be called from inside a task running "
                 "on the pool's event loop; use the *_async method instead."
             )
 
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as exc:
+            # is_closed() 与提交之间仍可能被 shutdown 关循环；未提交的协程不会
+            # 被事件循环回收，必须在这里关闭，避免 "coroutine was never awaited"
+            coro.close()
+            raise RuntimeError("TaskPool stopped while submitting coroutine") from exc
         return future.result()
 
     # ========== 生命周期管理 ==========
@@ -552,12 +570,22 @@ class TaskPool:
     def _start(self) -> None:
         if self._running:
             return
+        if self._startup_failed:
+            raise RuntimeError(
+                "TaskPool startup previously failed; create a new TaskPool instance"
+            )
+        if self._loop_thread is not None and self._loop_thread.is_alive():
+            raise RuntimeError("TaskPool startup is still in progress")
 
         # 创建独立的事件循环线程
         def run_loop():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             self._loop = loop
+            self._loop_ready.set()
+            if self._startup_abort.is_set():
+                loop.close()
+                return
 
             async def start_components():
                 # 启动期完成存储初始化/升级：升级失败在 start() 暴露，
@@ -647,19 +675,41 @@ class TaskPool:
                     self._running = False
                 # 关闭循环，避免每次 start/shutdown 残留一个常驻循环线程
                 try:
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(
+                            asyncio.wait(pending, timeout=STARTUP_ABORT_JOIN_TIMEOUT)
+                        )
                     loop.close()
                 except Exception:
                     pass
 
         self._startup_error = None
         self._ready_event.clear()
+        self._loop_ready.clear()
+        self._startup_abort.clear()
         self._loop_thread = threading.Thread(target=run_loop, daemon=True)
         self._loop_thread.start()
 
         # 等待组件启动完成（含存储建表/补列），失败时把原始异常抛给调用方
-        if not self._ready_event.wait(timeout=5):
+        if not self._ready_event.wait(timeout=STARTUP_TIMEOUT):
+            self._startup_failed = True
+            self._startup_abort.set()
+            # 线程可能还没执行到 self._loop = loop；等它发布循环引用后再停，
+            # 否则超时返回时后台线程仍会继续启动一整套组件
+            self._loop_ready.wait(timeout=STARTUP_ABORT_JOIN_TIMEOUT)
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except RuntimeError:
+                    pass
+            self._loop_thread.join(timeout=STARTUP_ABORT_JOIN_TIMEOUT)
             raise RuntimeError("Failed to start TaskPool: startup timed out")
         if self._startup_error is not None:
+            self._startup_failed = True
             raise self._startup_error
 
         self._running = True
@@ -775,12 +825,19 @@ class TaskPool:
                 )
 
         # 执行关闭
+        loop = self._loop
         try:
-            if self._loop and self._loop.is_running():
+            if loop is not None and loop.is_running():
                 # 尝试在当前循环中执行
-                future = asyncio.run_coroutine_threadsafe(shutdown_components(), self._loop)
+                future = asyncio.run_coroutine_threadsafe(shutdown_components(), loop)
                 try:
-                    future.result()
+                    future.result(timeout=timeout + SHUTDOWN_CLEANUP_GRACE)
+                except FutureTimeoutError:
+                    future.cancel()
+                    error(
+                        "TaskPool shutdown timed out after "
+                        f"{timeout + SHUTDOWN_CLEANUP_GRACE}s; forcing loop stop"
+                    )
                 except Exception as e:
                     error(f"Failed to stop components: {e}")
             else:
@@ -794,7 +851,6 @@ class TaskPool:
                 error(f"Shutdown error: {e}")
 
         # 停止并回收事件循环线程，避免线程泄漏以及重启时残留旧循环
-        loop = self._loop
         thread = self._loop_thread
         self._loop = None
         self._loop_thread = None

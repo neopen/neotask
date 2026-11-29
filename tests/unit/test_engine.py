@@ -14,9 +14,15 @@ See LICENSE File For Details.
 import asyncio
 import time
 
+import pytest
+
 from neotask import save_checkpoint
 from neotask.core.engine import EngineConfig, TaskEngine
-from neotask.storage.memory import MemoryCheckpointRepository
+from neotask.storage.memory import (
+    MemoryCheckpointRepository,
+    MemoryQueueRepository,
+    MemoryTaskRepository,
+)
 
 
 def test_engine_available_from_package_root():
@@ -95,6 +101,136 @@ class TestTaskEngineCheckpointRepo:
         await engine.stop()
 
         assert repo.closed is True
+
+
+class TestTaskEngineStop:
+    async def test_cancelled_stop_can_be_retried_until_cleanup_finishes(self):
+        shutdown_started = asyncio.Event()
+        release_shutdown = asyncio.Event()
+
+        class BlockingExecutor:
+            def __init__(self):
+                self.closed = False
+
+            async def shutdown(self):
+                shutdown_started.set()
+                await release_shutdown.wait()
+                self.closed = True
+
+        engine = TaskEngine(EngineConfig(enable_metrics=False, enable_checkpoint=False))
+        await engine.start()
+        executor = BlockingExecutor()
+        engine._executor = executor
+        stop = asyncio.create_task(engine.stop())
+        await asyncio.wait_for(shutdown_started.wait(), timeout=5)
+
+        stop.cancel()
+        await asyncio.sleep(0)
+        stop.cancel()
+        assert not stop.done()
+        assert engine._initialized is True
+        assert executor.closed is False
+
+        retry = asyncio.create_task(engine.stop())
+        release_shutdown.set()
+        await asyncio.wait_for(retry, timeout=5)
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+        assert executor.closed is True
+        assert engine._initialized is False
+        assert engine.is_running is False
+
+    @pytest.mark.asyncio
+    async def test_stop_during_initialize_waits_for_start(self, monkeypatch):
+        initialize_started = asyncio.Event()
+        release_initialize = asyncio.Event()
+
+        class BlockingRepo(MemoryTaskRepository):
+            async def ensure_ready(self):
+                initialize_started.set()
+                await release_initialize.wait()
+
+        async def init_storage():
+            engine._task_repo = BlockingRepo()
+            engine._queue_repo = MemoryQueueRepository()
+
+        engine = TaskEngine(EngineConfig(
+            enable_metrics=False,
+            enable_checkpoint=False,
+        ))
+        monkeypatch.setattr(engine, "_init_storage", init_storage)
+        start = asyncio.create_task(engine.start())
+        await asyncio.wait_for(initialize_started.wait(), timeout=2)
+        stop = asyncio.create_task(engine.stop())
+        await asyncio.sleep(0)
+        stopped_early = stop.done()
+
+        release_initialize.set()
+        await asyncio.wait_for(asyncio.gather(start, stop), timeout=5)
+        try:
+            assert not stopped_early
+            assert engine._initialized is False
+            assert engine.is_running is False
+        finally:
+            if engine._initialized:
+                await engine.stop()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_start_waits_for_first_start(self, monkeypatch):
+        bus_started = asyncio.Event()
+        release_bus = asyncio.Event()
+        engine = TaskEngine(EngineConfig(
+            enable_metrics=False,
+            enable_checkpoint=False,
+        ))
+        await engine.initialize()
+        original_start = engine._event_bus.start
+
+        async def blocking_start():
+            bus_started.set()
+            await release_bus.wait()
+            await original_start()
+
+        monkeypatch.setattr(engine._event_bus, "start", blocking_start)
+        first = asyncio.create_task(engine.start())
+        await asyncio.wait_for(bus_started.wait(), timeout=2)
+        second = asyncio.create_task(engine.start())
+        await asyncio.sleep(0)
+        returned_early = second.done()
+
+        release_bus.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+        try:
+            assert not returned_early
+            assert engine.is_running is True
+        finally:
+            await engine.stop()
+
+
+class TestTaskEngineRestart:
+    async def test_stop_start_rebuilds_closed_components(self):
+        async def work(data):
+            return data
+
+        engine = TaskEngine(EngineConfig(
+            executor_func=work,
+            enable_metrics=False,
+            enable_checkpoint=False,
+        ))
+        await engine.start()
+        try:
+            first = await engine.submit({"run": 1})
+            assert await engine.wait(first, timeout=5) == {"run": 1}
+        finally:
+            await engine.stop()
+
+        await engine.start()
+        try:
+            assert engine._queue_scheduler._disabled is False
+            second = await engine.submit({"run": 2})
+            assert await engine.wait(second, timeout=5) == {"run": 2}
+        finally:
+            await engine.stop()
 
 
 class TestTaskEngineStats:

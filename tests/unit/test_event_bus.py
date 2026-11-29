@@ -185,6 +185,38 @@ class TestEventBus:
             assert "success_called" in results
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("async_handler", [False, True])
+    async def test_handler_self_cancellation_does_not_stop_bus(
+        self, event_bus, async_handler
+    ):
+        """订阅方主动抛出 CancelledError 不应杀死消费循环"""
+        async with event_bus as bus:
+            received = []
+
+            def cancelled_handler(event: TaskEvent):
+                raise asyncio.CancelledError
+
+            async def async_cancelled_handler(event: TaskEvent):
+                raise asyncio.CancelledError
+
+            async def healthy_handler(event: TaskEvent):
+                received.append(event.task_id)
+
+            bus.subscribe(
+                "test.event",
+                async_cancelled_handler if async_handler else cancelled_handler,
+            )
+            bus.subscribe("test.event", healthy_handler)
+
+            await bus.emit(TaskEvent("test.event", "task_001"))
+            deadline = time.monotonic() + 2
+            while not received and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+
+            assert received == ["task_001"]
+            assert bus.get_stats()["is_running"] is True
+
+    @pytest.mark.asyncio
     async def test_event_with_data(self, event_bus):
         """测试带数据的事件"""
         async with event_bus as bus:

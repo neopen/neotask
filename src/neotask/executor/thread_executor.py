@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Callable, Optional
 
 from neotask.executor.base import TaskExecutor
+from neotask.utils.async_utils import run_uninterruptibly
 
 
 class ThreadExecutor(TaskExecutor):
@@ -41,6 +42,7 @@ class ThreadExecutor(TaskExecutor):
         self._func = func
         self._max_workers = max_workers
         self._executor: Optional[ThreadPoolExecutor] = None
+        self._shutdown_task: Optional[asyncio.Task] = None
 
     def _get_executor(self) -> ThreadPoolExecutor:
         """获取线程池"""
@@ -49,7 +51,13 @@ class ThreadExecutor(TaskExecutor):
                 max_workers=self._max_workers,
                 thread_name_prefix="neotask-worker"
             )
+            self._shutdown_task = None
         return self._executor
+
+    async def _wait_for_shutdown(self) -> None:
+        if self._shutdown_task is not None:
+            await run_uninterruptibly(self._shutdown_task)
+            self._shutdown_task = None
 
     async def execute(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         """执行任务
@@ -66,6 +74,8 @@ class ThreadExecutor(TaskExecutor):
         if inspect.iscoroutinefunction(self._func):
             return await self._func(task_data)
 
+        await self._wait_for_shutdown()
+
         # 同步函数在线程池中执行。
         # run_in_executor 不会自动传递 contextvars，这里显式复制上下文，
         # 使 Worker 绑定的进度上报器（report_progress_sync）在线程内可见。
@@ -78,11 +88,23 @@ class ThreadExecutor(TaskExecutor):
             task_data
         )
 
+    async def _shutdown_executor(self, executor: ThreadPoolExecutor) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, executor.shutdown, True)
+        finally:
+            if self._executor is executor:
+                self._executor = None
+
     async def shutdown(self) -> None:
-        """关闭线程池"""
-        if self._executor:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+        """关闭线程池；等待工作线程时不能阻塞事件循环。"""
+        if self._shutdown_task is None:
+            if self._executor is None:
+                return
+            self._shutdown_task = asyncio.create_task(
+                self._shutdown_executor(self._executor)
+            )
+        await run_uninterruptibly(self._shutdown_task)
 
     def __repr__(self) -> str:
         return f"ThreadExecutor(func={self._func.__name__}, max_workers={self._max_workers})"

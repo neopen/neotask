@@ -15,12 +15,15 @@ from unittest.mock import Mock, AsyncMock
 
 import pytest
 
+from neotask.core.heartbeat import HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
 from neotask.models.task import Task, TaskStatus, TaskPriority
 from neotask.queue.queue_scheduler import QueueScheduler
+from neotask.storage.memory import MemoryTaskRepository
 from neotask.worker.pool import WorkerPool, WorkerStats
+from neotask.worker.reclaimer import ReclaimReason, TaskReclaimer
 
 
 @pytest.fixture
@@ -97,6 +100,327 @@ def mock_lifecycle(mock_task_repo, mock_event_bus):
     lifecycle.get_task_stats = AsyncMock(return_value=Mock(total=0, pending=0, running=0, completed=0, failed=0, cancelled=0))
 
     return lifecycle
+
+
+class TestReclaimEnqueueFailure:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("heartbeat", [False, True])
+    async def test_enqueue_exception_restores_running_for_next_scan(self, heartbeat):
+        repo = MemoryTaskRepository()
+        task = Task(task_id="reclaim-1", data={})
+        task.start("dead-node")
+        task.update_progress(0.4, "before reclaim")
+        await repo.save(task)
+
+        queue = Mock(spec=QueueScheduler)
+        queue.push = AsyncMock(side_effect=RuntimeError("storage unavailable"))
+
+        if heartbeat:
+            manager = HeartbeatManager(
+                "local", "redis://unused", repo, queue_scheduler=queue
+            )
+            result = await manager._reclaim_single_task(task.clone())
+        else:
+            manager = TaskReclaimer(repo, queue)
+            reclaim = await manager._reclaim_single_task(
+                task.clone(), ReclaimReason.ORPHAN
+            )
+            result = reclaim.success
+
+        assert result is False
+        stored = await repo.get(task.task_id)
+        assert stored.status == TaskStatus.RUNNING
+        assert stored.node_id == "dead-node"
+        assert stored.retry_count == 0
+        assert stored.progress == 0.4
+        assert stored.progress_message == "before reclaim"
+
+
+class TestReclaimCancellation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("heartbeat", [False, True])
+    async def test_cancellation_waits_until_requeue_finishes(self, heartbeat):
+        repo = MemoryTaskRepository()
+        task = Task(task_id="reclaim-cancel", data={})
+        task.start("dead-node")
+        await repo.save(task)
+        push_started = asyncio.Event()
+        release_push = asyncio.Event()
+
+        queue = Mock(spec=QueueScheduler)
+
+        async def push(*args, **kwargs):
+            push_started.set()
+            await release_push.wait()
+            return True
+
+        queue.push = AsyncMock(side_effect=push)
+        if heartbeat:
+            manager = HeartbeatManager(
+                "local", "redis://unused", repo, queue_scheduler=queue
+            )
+            operation = manager._reclaim_single_task(task.clone())
+        else:
+            manager = TaskReclaimer(repo, queue)
+            operation = manager._reclaim_single_task(
+                task.clone(), ReclaimReason.ORPHAN
+            )
+
+        pending = asyncio.create_task(operation)
+        await push_started.wait()
+        pending.cancel()
+        await asyncio.sleep(0)
+        assert not pending.done()
+        release_push.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        stored = await repo.get(task.task_id)
+        assert stored.status == TaskStatus.PENDING
+        queue.push.assert_awaited_once()
+
+
+class TestHeartbeatStop:
+    @pytest.mark.asyncio
+    async def test_stop_waits_for_cancelled_monitor_before_closing_client(self):
+        monitor_started = asyncio.Event()
+        release_monitor = asyncio.Event()
+        monitor_finished = asyncio.Event()
+        client_closed = asyncio.Event()
+
+        class FakeClient:
+            async def close(self):
+                client_closed.set()
+
+        manager = HeartbeatManager("local", "redis://unused", MemoryTaskRepository())
+        manager._client = FakeClient()
+        manager._running = True
+
+        async def unregister_node():
+            pass
+
+        async def finish_monitor():
+            await release_monitor.wait()
+            monitor_finished.set()
+
+        async def monitor():
+            monitor_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                from neotask.utils.async_utils import run_uninterruptibly
+
+                await run_uninterruptibly(finish_monitor())
+                raise
+
+        manager._unregister_node = unregister_node
+        manager._monitor_task = asyncio.create_task(monitor())
+        await monitor_started.wait()
+        stop = asyncio.create_task(manager.stop())
+        await asyncio.sleep(0)
+
+        assert not stop.done()
+        assert not monitor_finished.is_set()
+        assert not client_closed.is_set()
+        release_monitor.set()
+        await asyncio.wait_for(stop, timeout=2)
+        assert monitor_finished.is_set()
+        assert client_closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_restart_during_stop_keeps_new_tasks(self, monkeypatch):
+        monitor_started = asyncio.Event()
+        release_monitor = asyncio.Event()
+        restarted_monitor = asyncio.Event()
+
+        class FakeClient:
+            def __init__(self):
+                self.close_count = 0
+
+            async def close(self):
+                self.close_count += 1
+
+        client = FakeClient()
+        manager = HeartbeatManager("local", "redis://unused", MemoryTaskRepository())
+        manager._client = client
+        monitor_runs = 0
+
+        async def get_client():
+            return client
+
+        async def register_node():
+            return None
+
+        async def unregister_node():
+            return None
+
+        async def heartbeat_loop():
+            await asyncio.Event().wait()
+
+        async def monitor_loop():
+            nonlocal monitor_runs
+            monitor_runs += 1
+            if monitor_runs == 1:
+                monitor_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await release_monitor.wait()
+                    raise
+            restarted_monitor.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(manager, "_get_client", get_client)
+        monkeypatch.setattr(manager, "_register_node", register_node)
+        monkeypatch.setattr(manager, "_unregister_node", unregister_node)
+        monkeypatch.setattr(manager, "_heartbeat_loop", heartbeat_loop)
+        monkeypatch.setattr(manager, "_monitor_loop", monitor_loop)
+
+        await manager.start()
+        stop = asyncio.create_task(manager.stop())
+        await asyncio.wait_for(monitor_started.wait(), timeout=2)
+        await asyncio.sleep(0)
+
+        restart = asyncio.create_task(manager.start())
+        await asyncio.sleep(0)
+        restarted_early = restart.done()
+        release_monitor.set()
+        await asyncio.wait_for(asyncio.gather(stop, restart), timeout=2)
+
+        try:
+            assert not restarted_early
+            assert manager._running is True
+            assert manager._heartbeat_task is not None
+            assert manager._monitor_task is not None
+            assert not manager._heartbeat_task.done()
+            assert not manager._monitor_task.done()
+            assert restarted_monitor.is_set()
+            assert client.close_count == 1
+        finally:
+            release_monitor.set()
+            await manager.stop()
+
+
+class TestWorkerPoolStopBoundary:
+    @pytest.mark.asyncio
+    async def test_graceful_timeout_waits_for_cancelled_task_cleanup(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle,
+    ):
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def stubborn_task():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleanup_started.set()
+                await release_cleanup.wait()
+
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            enable_prefetch=False,
+        )
+        execution = asyncio.create_task(stubborn_task())
+        pool._running_tasks["stubborn"] = execution
+        stop = asyncio.create_task(pool.stop(graceful=True, timeout=0.01))
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+        await asyncio.sleep(0)
+        returned_early = stop.done()
+
+        release_cleanup.set()
+        await asyncio.wait_for(stop, timeout=2)
+        await asyncio.wait_for(execution, timeout=2)
+        assert not returned_early
+        assert pool._running_tasks == {}
+
+    @pytest.mark.asyncio
+    async def test_cancelled_stop_can_be_retried_until_workers_finish(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle,
+    ):
+        release_execution = asyncio.Event()
+
+        async def running_task():
+            await release_execution.wait()
+
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            enable_prefetch=False,
+        )
+        pool._running = True
+        execution = asyncio.create_task(running_task())
+        pool._running_tasks["running"] = execution
+        stop = asyncio.create_task(pool.stop(graceful=True, timeout=5))
+        await asyncio.sleep(0)
+        stop.cancel()
+        await asyncio.sleep(0)
+        cancelled_early = stop.done()
+
+        retry = asyncio.create_task(pool.stop())
+        release_execution.set()
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(stop, retry, execution, return_exceptions=True),
+            timeout=2,
+        )
+
+        assert not cancelled_early
+        assert isinstance(outcomes[0], asyncio.CancelledError)
+        assert outcomes[1] is None
+        assert outcomes[2] is None
+        assert pool._running is False
+        assert pool._running_tasks == {}
+
+    @pytest.mark.asyncio
+    async def test_start_during_stop_waits_for_cleanup(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle,
+    ):
+        release_execution = asyncio.Event()
+
+        async def running_task():
+            await release_execution.wait()
+
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            enable_prefetch=False,
+        )
+        async def wait_for_queue(timeout):
+            await asyncio.sleep(0.001)
+
+        pool._wait_for_queue = wait_for_queue
+        pool._running = True
+        execution = asyncio.create_task(running_task())
+        pool._running_tasks["running"] = execution
+        stop = asyncio.create_task(pool.stop())
+        await asyncio.sleep(0)
+        start = asyncio.create_task(pool.start())
+        await asyncio.sleep(0)
+        started_early = start.done()
+
+        release_execution.set()
+        await asyncio.wait_for(asyncio.gather(stop, start, execution), timeout=2)
+        try:
+            assert not started_early
+            assert pool._running is True
+            assert len(pool._workers) == 1
+        finally:
+            await pool.stop()
 
 
 class TestWorkerPool:
@@ -190,6 +514,48 @@ class TestWorkerPool:
         assert "task_to_cancel" not in pool._running_tasks
 
         await pool.stop()
+
+    @pytest.mark.asyncio
+    async def test_cancel_terminal_state_precedes_executor_cancellation(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle
+    ):
+        """执行器吞掉 CancelledError 时也不能把已取消任务改成成功"""
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            enable_prefetch=False,
+        )
+        started = asyncio.Event()
+        order = []
+
+        async def suppress_cancellation():
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                order.append("suppressed")
+                return {"result": "late success"}
+
+        async def cancel_task(task_id):
+            order.append("persisted_cancel")
+            return True
+
+        mock_lifecycle.cancel_task.side_effect = cancel_task
+        exec_task = asyncio.create_task(suppress_cancellation())
+        pool._running_tasks["task_1"] = exec_task
+        await started.wait()
+
+        assert await pool.cancel_task("task_1") is True
+        await exec_task
+
+        assert order == ["persisted_cancel", "suppressed"]
+        assert exec_task.cancelled() is False
+        mock_lifecycle.cancel_task.assert_awaited_once_with("task_1")
 
     @pytest.mark.asyncio
     async def test_get_stats(self, mock_executor, mock_task_repo, mock_queue_scheduler,

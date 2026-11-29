@@ -51,6 +51,7 @@ from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import TaskRepository
+from neotask.utils.async_utils import run_uninterruptibly
 from neotask.worker.prefetcher import TaskPrefetcher, PrefetchConfig, PrefetchStrategy
 
 # 任务失败重试会立即重新入队，而上一轮执行者此时可能仍在收尾、尚未释放任务
@@ -119,6 +120,7 @@ class WorkerPool:
         # 就会绑定当前线程的事件循环，在无循环的调用方线程里构造会抛 RuntimeError。
         self._semaphore: asyncio.Semaphore = cast(asyncio.Semaphore, None)
         self._running = False
+        self._stop_task: Optional[asyncio.Task] = None
         # Worker 统计可能被调用方循环读取，使用线程锁
         self._lock = threading.Lock()
 
@@ -139,10 +141,18 @@ class WorkerPool:
                 enable_batch_pop=True,
                 strategy=PrefetchStrategy.HYBRID
             )
-            self._prefetcher = TaskPrefetcher(queue_scheduler, prefetch_config)
+            self._prefetcher = TaskPrefetcher(
+                queue_scheduler,
+                prefetch_config,
+                priority_resolver=self._resolve_task_priority,
+            )
 
     async def start(self) -> None:
         """启动worker池"""
+        if self._stop_task is not None:
+            await run_uninterruptibly(self._stop_task)
+            self._stop_task = None
+
         if self._running:
             return
 
@@ -171,6 +181,13 @@ class WorkerPool:
             graceful: 是否优雅停止（等待当前任务完成）
             timeout: 优雅停止超时时间
         """
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(
+                self._stop(graceful=graceful, timeout=timeout)
+            )
+        await run_uninterruptibly(self._stop_task)
+
+    async def _stop(self, graceful: bool, timeout: float) -> None:
         # 1. 先停预取循环（不再把共享队列里的任务搬进本地队列），但保持 worker
         #    运行，让它们把本地队列里已预取的任务消费掉。
         #    如果先置 _running=False，worker 会立刻退出，本地残留任务只能等
@@ -241,6 +258,10 @@ class WorkerPool:
                 TaskStatus.PENDING,
                 TaskStatus.RUNNING,
             ):
+                return False
+            # 先落库取消终态，再中断执行。执行器若捕获/吞掉 CancelledError
+            # 并继续返回，完成路径也会因终态检查而失败，不会把已取消任务改成成功。
+            if not await self._lifecycle.cancel_task(task_id):
                 return False
             # 兜底挂接回调：运行表也可能由外部直接登记（如测试/自定义调度），
             # 不能只依赖 worker 轮询清理（空队列退避最长 0.5s 才清理一次）

@@ -11,7 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
-from unittest.mock import patch, AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -45,9 +45,11 @@ class TestRedisFailover:
         repo = RedisQueueRepository("redis://127.0.0.1:6379")
 
         # 模拟第一次操作失败
+        client = Mock()
+        client.register_script.return_value = AsyncMock()
         with patch.object(repo, '_get_client', side_effect=[
             Exception("Connection lost"),  # 第一次失败
-            AsyncMock()  # 第二次成功
+            client  # 第二次成功
         ]):
             try:
                 await repo.push("test_task", 5)

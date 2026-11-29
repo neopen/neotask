@@ -246,6 +246,8 @@ class TaskPool:
         # 运行状态
         self._running = False
         self._started = False
+        self._shutting_down = False
+        self._lifecycle_lock = threading.RLock()
         # start() 等到组件就绪再返回；启动失败时把异常带回调用方
         self._ready_event = threading.Event()
         self._startup_error: Optional[BaseException] = None
@@ -518,6 +520,8 @@ class TaskPool:
     def _ensure_running(self):
         """确保服务正在运行"""
         if not self._running:
+            if self._shutting_down:
+                raise RuntimeError("TaskPool is shutting down")
             self.start()
 
     def _run_coroutine(self, coro):
@@ -542,6 +546,10 @@ class TaskPool:
 
     def start(self) -> None:
         """启动任务池"""
+        with self._lifecycle_lock:
+            self._start()
+
+    def _start(self) -> None:
         if self._running:
             return
 
@@ -564,6 +572,11 @@ class TaskPool:
                 self._lifecycle.start_progress_flusher()
                 await self._event_bus.start()
                 await self._queue_scheduler.start()
+                if self._config.storage_type == StorageType.SQLITE:
+                    await self._lifecycle.restore_abandoned_running_tasks(
+                        self._queue_scheduler.push,
+                        contains=self._queue_scheduler.contains,
+                    )
                 # 从任务表重建未入队的 PENDING 任务。
                 # 进程崩溃时预取器已从队列弹出、但尚未执行的任务会从队列中
                 # 消失而只留在任务表里；停机前「已创建未入队」的任务同样如此。
@@ -654,9 +667,16 @@ class TaskPool:
 
     def shutdown(self, graceful: bool = True, timeout: float = 30) -> None:
         """关闭任务池"""
-        if not self._running:
-            return
+        with self._lifecycle_lock:
+            if not self._running:
+                return
+            self._shutting_down = True
+            try:
+                self._shutdown(graceful, timeout)
+            finally:
+                self._shutting_down = False
 
+    def _shutdown(self, graceful: bool, timeout: float) -> None:
         self._started = False
         self._running = False
         info("Shutting down TaskPool...")
@@ -704,6 +724,7 @@ class TaskPool:
             # 停止核心组件
             await self._supervisor.stop()
             await self._worker_pool.stop(graceful, timeout)
+            await self._executor.shutdown()
             await self._queue_scheduler.stop()
 
             if self._reporter_manager:
@@ -759,7 +780,7 @@ class TaskPool:
                 # 尝试在当前循环中执行
                 future = asyncio.run_coroutine_threadsafe(shutdown_components(), self._loop)
                 try:
-                    future.result(timeout=timeout + 5)
+                    future.result()
                 except Exception as e:
                     error(f"Failed to stop components: {e}")
             else:
@@ -1203,6 +1224,9 @@ class TaskPool:
         """删除任务（异步）"""
         self._forget_unenqueued(task_id)
         self._worker_pool.forget_pending_retry(task_id)
+        # 失败重试可能仍在延迟队列中；只删任务行会留下幽灵副本，继续占用
+        # 容量并在到期后弹出已经不存在的任务。
+        await self._queue_scheduler.remove(task_id)
         # 刷新后再修正计数，避免按陈旧状态减错计数器
         task = await self._lifecycle.get_task(task_id, refresh=True)
         deleted = await self._lifecycle.delete_task(task_id)

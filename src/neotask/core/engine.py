@@ -33,6 +33,7 @@ from neotask.models.task import TaskPriority, TaskStatus
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import TaskRepository, QueueRepository
 from neotask.storage.factory import StorageFactory
+from neotask.utils.async_utils import run_uninterruptibly
 from neotask.worker.pool import WorkerPool
 from neotask.worker.supervisor import WorkerSupervisor
 
@@ -152,12 +153,20 @@ class TaskEngine:
         self._task_repo: Optional[TaskRepository] = None
         self._queue_repo: Optional[QueueRepository] = None
         self._checkpoint_repo = checkpoint_repo
+        self._owns_checkpoint_repo = False
         self._executor: Optional[TaskExecutor] = None
         self._event_bus: Optional[EventBus] = None
         self._metrics: Optional[MetricsCollector] = None
 
         self._background_tasks: List[asyncio.Task] = []
         self._waiting_scan_task: Optional[asyncio.Task] = None
+        self._stop_task: Optional[asyncio.Task] = None
+        self._lifecycle_lock: Optional[asyncio.Lock] = None
+
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        if self._lifecycle_lock is None:
+            self._lifecycle_lock = asyncio.Lock()
+        return self._lifecycle_lock
 
     def configure(self, config: EngineConfig) -> "TaskEngine":
         """配置引擎（支持链式调用）"""
@@ -167,6 +176,10 @@ class TaskEngine:
 
     async def initialize(self) -> None:
         """初始化引擎组件"""
+        async with self._get_lifecycle_lock():
+            await self._initialize()
+
+    async def _initialize(self) -> None:
         if self._initialized:
             return
 
@@ -268,6 +281,7 @@ class TaskEngine:
         self._task_repo, self._queue_repo = StorageFactory.create(storage_config)
         if self._checkpoint_repo is None and self.config.enable_checkpoint:
             self._checkpoint_repo = StorageFactory.create_checkpoint_repo(storage_config)
+            self._owns_checkpoint_repo = True
 
     async def _init_executor(self) -> None:
         """初始化执行器"""
@@ -286,46 +300,48 @@ class TaskEngine:
 
     async def start(self) -> None:
         """启动引擎"""
-        if not self._initialized:
-            await self.initialize()
+        async with self._get_lifecycle_lock():
+            if self._stop_task is not None:
+                await run_uninterruptibly(self._stop_task)
+                self._stop_task = None
 
-        if self._running:
-            return
+            if not self._initialized:
+                await self._initialize()
 
-        self._running = True
+            if self._running:
+                return
 
-        # 启动进度写回任务
-        self._lifecycle_manager.start_progress_flusher()
+            self._lifecycle_manager.start_progress_flusher()
 
-        # 启动事件总线
-        await self._event_bus.start()
+            await self._event_bus.start()
+            await self._queue_scheduler.start()
 
-        # 启动队列调度器
-        await self._queue_scheduler.start()
+            if self.config.storage_type == StorageType.SQLITE:
+                assert self._lifecycle_manager is not None
+                assert self._queue_scheduler is not None
+                await self._lifecycle_manager.restore_abandoned_running_tasks(
+                    self._queue_scheduler.push,
+                    contains=self._queue_scheduler.contains,
+                )
 
-        # 队列未持久化时，从任务表重建待执行任务
-        if not getattr(self._queue_repo, "is_persistent", True):
-            await self._lifecycle_manager.restore_pending_tasks(
-                self._queue_scheduler.push
-            )
+            if not getattr(self._queue_repo, "is_persistent", True):
+                await self._lifecycle_manager.restore_pending_tasks(
+                    self._queue_scheduler.push
+                )
 
-        # 启动Worker池
-        await self._worker_pool.start()
+            await self._worker_pool.start()
+            await self._worker_supervisor.start()
 
-        # 启动监督者
-        await self._worker_supervisor.start()
+            if self._metrics:
+                await self._metrics.start()
 
-        # 启动监控
-        if self._metrics:
-            await self._metrics.start()
+            if self.config.waiting_scan_interval > 0:
+                self._waiting_scan_task = asyncio.create_task(
+                    self._waiting_timeout_loop()
+                )
 
-        # 启动等待超时扫描
-        if self.config.waiting_scan_interval > 0:
-            self._waiting_scan_task = asyncio.create_task(
-                self._waiting_timeout_loop()
-            )
-
-        info("TaskEngine started successfully")
+            self._running = True
+            info("TaskEngine started successfully")
 
     async def stop(self, graceful: bool = True, timeout: float = 30) -> None:
         """停止引擎
@@ -334,9 +350,16 @@ class TaskEngine:
             graceful: 是否优雅停止（等待当前任务完成）
             timeout: 优雅停止超时时间
         """
-        if not self._running:
-            return
+        async with self._get_lifecycle_lock():
+            if self._stop_task is None:
+                if not self._running:
+                    return
+                self._stop_task = asyncio.create_task(
+                    self._stop(graceful=graceful, timeout=timeout)
+                )
+            await run_uninterruptibly(self._stop_task)
 
+    async def _stop(self, graceful: bool, timeout: float) -> None:
         self._running = False
         info("Stopping TaskEngine...")
 
@@ -349,6 +372,10 @@ class TaskEngine:
 
         # 停止Worker池
         await self._worker_pool.stop(graceful=graceful, timeout=timeout)
+        assert self._executor is not None
+        assert self._queue_scheduler is not None
+        await self._executor.shutdown()
+        await self._queue_scheduler.stop()
 
         # 停止监督者
         await self._worker_supervisor.stop()
@@ -379,11 +406,16 @@ class TaskEngine:
             await self._queue_repo.close()
         if self._checkpoint_repo is not None and hasattr(self._checkpoint_repo, 'close'):
             await self._checkpoint_repo.close()
+        if self._owns_checkpoint_repo:
+            self._checkpoint_repo = None
+            self._owns_checkpoint_repo = False
 
         # 取消后台任务
         for task in self._background_tasks:
             if not task.done():
                 task.cancel()
+        self._background_tasks.clear()
+        self._initialized = False
 
         info("TaskEngine stopped successfully")
 

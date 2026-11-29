@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import threading
 import time
 from typing import Dict, Any
 
@@ -102,6 +103,108 @@ class TestTaskPoolInit:
             assert task_id is not None
         # 退出后应该关闭
         assert not pool._running
+
+
+class TestTaskPoolShutdown:
+    def test_concurrent_shutdown_waits_for_cleanup(self):
+        pool = TaskPool(executor=echo_executor)
+        pool.start()
+        stop_started = threading.Event()
+        release_stop = threading.Event()
+        second_done = threading.Event()
+        errors = []
+        original_stop = pool._worker_pool.stop
+
+        async def blocking_stop(graceful=True, timeout=30):
+            stop_started.set()
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, release_stop.wait, 5)
+            await original_stop(graceful, timeout)
+
+        pool._worker_pool.stop = blocking_stop
+
+        def shutdown():
+            try:
+                pool.shutdown(timeout=5)
+            except BaseException as exc:
+                errors.append(exc)
+
+        first = threading.Thread(target=shutdown)
+        second = threading.Thread(target=lambda: (shutdown(), second_done.set()))
+        first.start()
+        try:
+            assert stop_started.wait(2)
+            second.start()
+            returned_early = second_done.wait(0.05)
+        finally:
+            release_stop.set()
+            first.join(5)
+            if second.ident is not None:
+                second.join(5)
+
+        assert not first.is_alive()
+        assert not second.is_alive()
+        assert errors == []
+        assert not returned_early
+        assert pool._running is False
+
+    def test_shutdown_does_not_stop_loop_before_cleanup_finishes(self, monkeypatch):
+        pool = TaskPool(executor=echo_executor)
+        pool.start()
+        cleanup_started = threading.Event()
+        cleanup_finished = threading.Event()
+        release_cleanup = threading.Event()
+        shutdown_done = threading.Event()
+        errors = []
+        original_stop = pool._worker_pool.stop
+        real_submit = asyncio.run_coroutine_threadsafe
+
+        async def blocking_stop(graceful=True, timeout=30):
+            cleanup_started.set()
+            loop = asyncio.get_running_loop()
+            try:
+                await loop.run_in_executor(None, release_cleanup.wait, 5)
+                await original_stop(graceful, timeout)
+            finally:
+                cleanup_finished.set()
+
+        class TimeoutFuture:
+            def __init__(self, future):
+                self._future = future
+
+            def result(self, timeout=None):
+                if timeout is not None:
+                    raise asyncio.TimeoutError
+                return self._future.result()
+
+        def submit(coro, loop):
+            return TimeoutFuture(real_submit(coro, loop))
+
+        pool._worker_pool.stop = blocking_stop
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+
+        def shutdown():
+            try:
+                pool.shutdown(timeout=0)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                shutdown_done.set()
+
+        thread = threading.Thread(target=shutdown)
+        thread.start()
+        try:
+            assert cleanup_started.wait(2)
+            returned_early = shutdown_done.wait(0.05)
+        finally:
+            release_cleanup.set()
+            thread.join(5)
+
+        assert not thread.is_alive()
+        assert errors == []
+        assert not returned_early
+        assert cleanup_finished.is_set()
+        assert pool._running is False
 
 
 class TestTaskPoolSubmit:

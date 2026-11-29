@@ -21,6 +21,7 @@ except ImportError:
     HAS_CLOUDPICKLE = False
 
 from neotask.executor.base import TaskExecutor
+from neotask.utils.async_utils import run_uninterruptibly
 
 
 class ProcessExecutor(TaskExecutor):
@@ -59,6 +60,7 @@ class ProcessExecutor(TaskExecutor):
         self._func = func
         self._max_workers = max_workers
         self._executor: Optional[ProcessPoolExecutor] = None
+        self._shutdown_task: Optional[asyncio.Task] = None
         self._use_cloudpickle = use_cloudpickle and HAS_CLOUDPICKLE
 
         if self._use_cloudpickle:
@@ -78,7 +80,13 @@ class ProcessExecutor(TaskExecutor):
             self._executor = ProcessPoolExecutor(
                 max_workers=self._max_workers
             )
+            self._shutdown_task = None
         return self._executor
+
+    async def _wait_for_shutdown(self) -> None:
+        if self._shutdown_task is not None:
+            await run_uninterruptibly(self._shutdown_task)
+            self._shutdown_task = None
 
     async def execute(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         """执行任务
@@ -103,6 +111,8 @@ class ProcessExecutor(TaskExecutor):
             fallback = ThreadExecutor(func, max_workers=1)
             return await fallback.execute(task_data)
 
+        await self._wait_for_shutdown()
+
         # 同步函数在进程池中执行
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(
@@ -120,11 +130,23 @@ class ProcessExecutor(TaskExecutor):
         except (pickle.PicklingError, TypeError, AttributeError):
             return False
 
+    async def _shutdown_executor(self, executor: ProcessPoolExecutor) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, executor.shutdown, True)
+        finally:
+            if self._executor is executor:
+                self._executor = None
+
     async def shutdown(self) -> None:
-        """关闭进程池"""
-        if self._executor:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+        """关闭进程池；等待子进程时不能阻塞事件循环。"""
+        if self._shutdown_task is None:
+            if self._executor is None:
+                return
+            self._shutdown_task = asyncio.create_task(
+                self._shutdown_executor(self._executor)
+            )
+        await run_uninterruptibly(self._shutdown_task)
 
     def __repr__(self) -> str:
         return f"ProcessExecutor(func={self._func.__name__}, max_workers={self._max_workers})"

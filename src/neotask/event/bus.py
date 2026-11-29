@@ -327,6 +327,9 @@ class EventBus:
         start = time.perf_counter()
         try:
             handler(event)
+        except asyncio.CancelledError:
+            # 同步回调没有可被外部取消的 await 点，这里的取消只能来自回调自身。
+            pass
         except Exception:
             pass
         finally:
@@ -369,12 +372,16 @@ class EventBus:
                 self._invoke_sync_handler(handler, event)
 
         if len(async_handlers) == 1:
-            # 单订阅方是常态（进度事件、池内部计数器）：直接 await，
-            # 省掉 gather 为单个协程创建 Task 与调度回调的开销。
-            await self._invoke_handler(async_handlers[0], event)
+            # 回调自身抛出的 CancelledError 只能取消它的独立 Task，
+            # 不能冒泡成消费协程取消并杀死整个事件线程。
+            await asyncio.gather(
+                self._invoke_handler(async_handlers[0], event),
+                return_exceptions=True,
+            )
         elif async_handlers:
             await asyncio.gather(
-                *(self._invoke_handler(handler, event) for handler in async_handlers)
+                *(self._invoke_handler(handler, event) for handler in async_handlers),
+                return_exceptions=True,
             )
 
     async def start(self) -> None:

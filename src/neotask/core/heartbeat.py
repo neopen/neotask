@@ -37,6 +37,7 @@ from neotask.models.config import HeartbeatConfig
 from neotask.models.task import Task, TaskStatus
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import TaskRepository
+from neotask.utils.async_utils import run_uninterruptibly
 
 
 class HeartbeatManager:
@@ -77,6 +78,7 @@ class HeartbeatManager:
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._monitor_task: Optional[asyncio.Task] = None
         self._client: Optional[Any] = None
+        self._lifecycle_lock: Optional[asyncio.Lock] = None
 
         # 统计
         self._reclaimed_nodes: Set[str] = set()
@@ -94,38 +96,62 @@ class HeartbeatManager:
         """节点注册信息的键名"""
         return f"{self.NODE_KEY_PREFIX}{node_id}"
 
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        if self._lifecycle_lock is None:
+            self._lifecycle_lock = asyncio.Lock()
+        return self._lifecycle_lock
+
     async def start(self) -> None:
         """启动心跳管理器"""
-        if self._running:
-            return
+        async with self._get_lifecycle_lock():
+            if self._running:
+                return
 
-        self._running = True
-        await self._get_client()  # 确保客户端初始化
+            self._running = True
+            try:
+                await self._get_client()  # 确保客户端初始化
+                await self._register_node()
+            except BaseException:
+                self._running = False
+                raise
 
-        # 注册节点
-        await self._register_node()
-
-        # 启动心跳上报
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-
-        # 启动节点监控
-        self._monitor_task = asyncio.create_task(self._monitor_loop())
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+            self._monitor_task = asyncio.create_task(self._monitor_loop())
 
     async def stop(self) -> None:
         """停止心跳管理器"""
-        self._running = False
+        async with self._get_lifecycle_lock():
+            if (
+                not self._running
+                and self._heartbeat_task is None
+                and self._monitor_task is None
+                and self._client is None
+            ):
+                return
 
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
-        if self._monitor_task:
-            self._monitor_task.cancel()
+            self._running = False
 
-        # 注销节点
-        await self._unregister_node()
+            if self._heartbeat_task:
+                self._heartbeat_task.cancel()
+            if self._monitor_task:
+                self._monitor_task.cancel()
+            tasks = [
+                task
+                for task in (self._heartbeat_task, self._monitor_task)
+                if task is not None
+            ]
+            if tasks:
+                await run_uninterruptibly(
+                    asyncio.gather(*tasks, return_exceptions=True)
+                )
+            self._heartbeat_task = None
+            self._monitor_task = None
 
-        if self._client:
-            await self._client.close()
-            self._client = None
+            await self._unregister_node()
+
+            if self._client:
+                await self._client.close()
+                self._client = None
 
     async def _register_node(self) -> None:
         """注册节点"""
@@ -248,23 +274,50 @@ class HeartbeatManager:
 
     async def _reclaim_single_task(self, task: Task) -> bool:
         """回收单个任务"""
-        if self._queue_scheduler is None:
+        queue_scheduler = self._queue_scheduler
+        if queue_scheduler is None:
             warning(
                 f"Cannot reclaim task {task.task_id}: "
                 "no queue scheduler configured"
             )
             return False
 
-        try:
+        async def _transition_and_requeue() -> bool:
             dead_node_id = task.node_id
+            original_started_at = task.started_at
+            original_error = task.error
             task.status = TaskStatus.PENDING
             task.node_id = ""
             task.started_at = None
             task.error = f"Reclaimed from dead node {dead_node_id}"
-            await self._task_repo.save(task)
+            if not await self._task_repo.save_fields_if_status(
+                    task,
+                    ("status", "node_id", "started_at", "error"),
+                    TaskStatus.RUNNING,
+            ):
+                return False
 
-            # 重新入队
-            queued = await self._queue_scheduler.push(task.task_id, task.priority.value)
+            try:
+                queued = await queue_scheduler.push(
+                    task.task_id, task.priority.value
+                )
+            except BaseException:
+                task.status = TaskStatus.RUNNING
+                task.node_id = dead_node_id
+                task.started_at = original_started_at
+                task.error = original_error
+                try:
+                    await self._task_repo.save_fields_if_status(
+                        task,
+                        ("status", "node_id", "started_at", "error"),
+                        TaskStatus.PENDING,
+                    )
+                except Exception as rollback_error:
+                    warning(
+                        f"Failed to restore task {task.task_id} after requeue "
+                        f"error: {rollback_error}"
+                    )
+                raise
             if not queued:
                 warning(
                     f"Reclaimed task {task.task_id} could not be requeued "
@@ -272,12 +325,19 @@ class HeartbeatManager:
                 )
                 task.status = TaskStatus.FAILED
                 task.error = "Reclaimed from dead node but requeue failed (queue full/disabled)"
-                await self._task_repo.save(task)
+                if not await self._task_repo.save_fields_if_status(
+                        task,
+                        ("status", "error"),
+                        TaskStatus.PENDING,
+                ):
+                    return False
                 return False
 
             debug(f"Reclaimed task {task.task_id} from dead node {dead_node_id}")
             return True
 
+        try:
+            return await run_uninterruptibly(_transition_and_requeue())
         except Exception as e:
             warning(f"Failed to reclaim task {task.task_id}: {e}")
             return False

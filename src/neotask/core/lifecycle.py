@@ -12,7 +12,9 @@ See LICENSE File For Details.
 
 import asyncio
 import copy
+import os
 import random
+import socket
 import threading
 import time
 
@@ -36,6 +38,7 @@ from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.models.task import Task, TaskPriority, TaskStats, TaskStatus
 from neotask.storage.base import CheckpointRepository, TaskRepository
+from neotask.utils.async_utils import run_uninterruptibly
 
 
 #: 进度落库硬性最小间隔（秒）。同一任务两次进度写入间隔小于该值时跳过存储
@@ -739,6 +742,113 @@ class TaskLifecycleManager:
             info(f"Restored {restored} pending task(s) into queue")
         return restored
 
+    @staticmethod
+    def _is_abandoned_local_node(node_id: str) -> bool:
+        hostname, separator, pid_text = (node_id or "").rpartition("-")
+        if not separator or hostname != socket.gethostname() or not pid_text.isdigit():
+            return False
+        pid = int(pid_text)
+        if pid <= 0:
+            return False
+
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() != 5
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value != 259
+            finally:
+                kernel32.CloseHandle(handle)
+
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
+
+    async def restore_abandoned_running_tasks(
+            self,
+            push: Callable[[str, int], Awaitable[bool]],
+            contains: Optional[Callable[[str], Awaitable[bool]]] = None,
+            limit: int = 1000,
+    ) -> int:
+        """只恢复可确认已退出的本机节点任务，未知节点一律保持 RUNNING"""
+        restored = 0
+        offset = 0
+        while restored < limit:
+            tasks = await self._task_repo.list_by_status(
+                TaskStatus.RUNNING, limit=limit, offset=offset
+            )
+            if not tasks:
+                break
+            recovered_this_page = 0
+            for task in tasks:
+                if not self._is_abandoned_local_node(task.node_id):
+                    continue
+                async def _restore_task(task: Task = task) -> bool:
+                    original_node_id = task.node_id
+                    original_started_at = task.started_at
+                    original_error = task.error
+                    task.status = TaskStatus.PENDING
+                    task.node_id = ""
+                    task.started_at = None
+                    task.error = "Recovered after executor process exited"
+                    if not await self._task_repo.save_fields_if_status(
+                            task,
+                            ("status", "node_id", "started_at", "error"),
+                            TaskStatus.RUNNING,
+                    ):
+                        return False
+                    try:
+                        already_queued = (
+                            contains is not None and await contains(task.task_id)
+                        )
+                        if already_queued or await push(task.task_id, task.priority.value):
+                            return True
+                        raise RuntimeError("queue full or disabled")
+                    except BaseException as exc:
+                        if isinstance(exc, Exception):
+                            warning(
+                                f"Failed to requeue abandoned task {task.task_id}: {exc}"
+                            )
+                        task.status = TaskStatus.RUNNING
+                        task.node_id = original_node_id
+                        task.started_at = original_started_at
+                        task.error = original_error
+                        await self._task_repo.save_fields_if_status(
+                            task,
+                            ("status", "node_id", "started_at", "error"),
+                            TaskStatus.PENDING,
+                        )
+                        raise
+
+                try:
+                    recovered = await run_uninterruptibly(_restore_task())
+                except Exception:
+                    continue
+                if recovered:
+                    restored += 1
+                    recovered_this_page += 1
+                    if restored >= limit:
+                        break
+            offset = 0 if recovered_this_page else offset + len(tasks)
+
+        if restored:
+            info(f"Restored {restored} abandoned running task(s) into queue")
+        return restored
 
     async def start_task(self, task_id: str, node_id: str) -> bool:
         """开始执行任务

@@ -27,6 +27,7 @@ from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.lock.base import TaskLock
 from neotask.lock.scanner import LockScanner, LockScannerConfig
 from neotask.event.bus import EventBus, TaskEvent
+from neotask.utils.async_utils import run_uninterruptibly
 
 
 class ReclaimReason(Enum):
@@ -363,28 +364,71 @@ class TaskReclaimer:
         try:
             # 检查重试次数
             retry_count = getattr(task, 'retry_count', 0)
+            original_node_id = task.node_id
+            original_error = task.error
 
             if self._config.enable_auto_requeue and retry_count < self._config.max_retries:
                 # 重试：更新重试计数，重新入队
                 new_retry_count = retry_count + 1
 
-                # 更新任务
-                task.status = TaskStatus.PENDING
-                task.retry_count = new_retry_count
-                task.error = f"Reclaimed due to {reason.value}"
-                task.node_id = ""
-                await self._task_repo.save(task)
+                # 更新任务；读取快照后任务可能已被其它执行者完成，必须 CAS，
+                # 否则会把 SUCCESS 静默覆盖回 PENDING。
+                async def _transition_and_requeue() -> Optional[bool]:
+                    task.status = TaskStatus.PENDING
+                    task.retry_count = new_retry_count
+                    task.error = f"Reclaimed due to {reason.value}"
+                    task.node_id = ""
+                    if not await self._task_repo.save_fields_if_status(
+                            task,
+                            ("status", "retry_count", "error", "node_id"),
+                            TaskStatus.RUNNING,
+                    ):
+                        return None
 
-                # 重新入队（带延迟）
-                delay = self._config.retry_delay * new_retry_count
-                requeued = await self._queue.push(task.task_id, task.priority.value, delay=delay)
+                    delay = self._config.retry_delay * new_retry_count
+                    try:
+                        requeued = await self._queue.push(
+                            task.task_id, task.priority.value, delay=delay
+                        )
+                    except BaseException:
+                        task.status = TaskStatus.RUNNING
+                        task.retry_count = retry_count
+                        task.node_id = original_node_id
+                        task.error = original_error
+                        try:
+                            await self._task_repo.save_fields_if_status(
+                                task,
+                                ("status", "retry_count", "node_id", "error"),
+                                TaskStatus.PENDING,
+                            )
+                        except Exception as rollback_error:
+                            warning(
+                                f"Failed to restore task {task.task_id} after requeue "
+                                f"error: {rollback_error}"
+                            )
+                        raise
 
+                    if not requeued:
+                        task.status = TaskStatus.FAILED
+                        task.error = f"Reclaim requeue failed (queue full/disabled) after {reason.value}"
+                        task.completed_at = datetime.now()
+                        if not await self._task_repo.save_fields_if_status(
+                                task,
+                                ("status", "error", "completed_at"),
+                                TaskStatus.PENDING,
+                        ):
+                            return None
+                    return requeued
+
+                requeued = await run_uninterruptibly(_transition_and_requeue())
+                if requeued is None:
+                    return ReclaimResult(
+                        task_id=task.task_id,
+                        reason=reason,
+                        success=False,
+                        message="Task status changed before reclaim",
+                    )
                 if not requeued:
-                    # 队列拒绝入队，标记失败并投递死信
-                    task.status = TaskStatus.FAILED
-                    task.error = f"Reclaim requeue failed (queue full/disabled) after {reason.value}"
-                    task.completed_at = datetime.now()
-                    await self._task_repo.save(task)
                     await self._send_to_dead_letter(task, reason)
 
                     if self._lock:
@@ -432,7 +476,17 @@ class TaskReclaimer:
                 task.status = TaskStatus.FAILED
                 task.error = f"Task failed after {retry_count} retries: reclaimed due to {reason.value}"
                 task.completed_at = datetime.now()
-                await self._task_repo.save(task)
+                if not await self._task_repo.save_fields_if_status(
+                        task,
+                        ("status", "error", "completed_at"),
+                        TaskStatus.RUNNING,
+                ):
+                    return ReclaimResult(
+                        task_id=task.task_id,
+                        reason=reason,
+                        success=False,
+                        message="Task status changed before reclaim failure was recorded",
+                    )
 
                 # 投递死信队列
                 await self._send_to_dead_letter(task, reason)

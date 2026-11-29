@@ -18,6 +18,122 @@ from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.worker.prefetcher import PrefetchConfig, PrefetchStrategy, TaskPrefetcher
 
 
+class TestPrefetcherCancellationRecovery:
+    @pytest.mark.asyncio
+    async def test_second_cancellation_does_not_interrupt_requeue(self):
+        pop_started = asyncio.Event()
+        release_pop = asyncio.Event()
+        requeue_started = asyncio.Event()
+        release_requeue = asyncio.Event()
+        requeued = []
+
+        class BlockingQueue:
+            async def pop(self, count):
+                pop_started.set()
+                await release_pop.wait()
+                return ["task_1", "task_2"]
+
+            async def re_enqueue(self, task_id, priority):
+                requeue_started.set()
+                await release_requeue.wait()
+                requeued.append(task_id)
+                return True
+
+        prefetcher = TaskPrefetcher(
+            BlockingQueue(),
+            PrefetchConfig(prefetch_size=2, local_queue_size=10),
+        )
+        prefetcher._local_queue = asyncio.Queue()
+        prefetcher._demand_event = asyncio.Event()
+        prefetch = asyncio.create_task(prefetcher._do_prefetch())
+        await pop_started.wait()
+
+        prefetch.cancel()
+        release_pop.set()
+        await requeue_started.wait()
+        prefetch.cancel()
+        release_requeue.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await prefetch
+        assert requeued == ["task_1", "task_2"]
+        assert await prefetcher.size() == 0
+
+
+    @pytest.mark.asyncio
+    async def test_second_cancellation_during_pop_still_returns_tasks(self):
+        pop_started = asyncio.Event()
+        release_pop = asyncio.Event()
+        requeued = []
+
+        class BlockingQueue:
+            async def pop(self, count):
+                pop_started.set()
+                await release_pop.wait()
+                return ["task_1", "task_2"]
+
+            async def re_enqueue(self, task_id, priority):
+                requeued.append(task_id)
+                return True
+
+        prefetcher = TaskPrefetcher(
+            BlockingQueue(),
+            PrefetchConfig(prefetch_size=2, local_queue_size=10),
+        )
+        prefetcher._local_queue = asyncio.Queue()
+        prefetcher._demand_event = asyncio.Event()
+        prefetch = asyncio.create_task(prefetcher._do_prefetch())
+        await pop_started.wait()
+
+        prefetch.cancel()
+        await asyncio.sleep(0)
+        prefetch.cancel()
+        release_pop.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await prefetch
+        assert requeued == ["task_1", "task_2"]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_prefetch_requeues_with_original_priorities(self):
+        pop_started = asyncio.Event()
+        release_pop = asyncio.Event()
+        requeued = []
+        resolved = []
+
+        class BlockingQueue:
+            async def pop(self, count):
+                pop_started.set()
+                await release_pop.wait()
+                return ["critical", "high"]
+
+            async def re_enqueue(self, task_id, priority):
+                requeued.append((task_id, priority))
+                return True
+
+        async def resolve_priority(task_id):
+            resolved.append(task_id)
+            return 0 if task_id == "critical" else 1
+
+        prefetcher = TaskPrefetcher(
+            BlockingQueue(),
+            PrefetchConfig(prefetch_size=2, local_queue_size=10),
+            priority_resolver=resolve_priority,
+        )
+        prefetcher._local_queue = asyncio.Queue()
+        prefetcher._demand_event = asyncio.Event()
+        prefetch = asyncio.create_task(prefetcher._do_prefetch())
+        await pop_started.wait()
+
+        prefetch.cancel()
+        release_pop.set()
+        with pytest.raises(asyncio.CancelledError):
+            await prefetch
+
+        assert resolved == ["critical", "high"]
+        assert requeued == [("critical", 0), ("high", 1)]
+
+
 class TestPrefetcherDrain:
     """预取器停机回灌测试
 

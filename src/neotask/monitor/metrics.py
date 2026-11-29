@@ -425,6 +425,8 @@ class MetricsCollector:
 
         with self._lock:
             self._metrics.total_retried += 1
+            self._metrics.running = max(0, self._metrics.running - 1)
+            self._metrics.pending += 1
 
     async def record_task_scheduled(self, task_id: str) -> None:
         """记录任务被调度（延迟任务）

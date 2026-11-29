@@ -111,6 +111,24 @@ class TestMetricsCollector:
         assert summary["total_retried"] == 2
 
     @pytest.mark.asyncio
+    async def test_retry_moves_running_gauge_to_pending(self, metrics_collector):
+        """失败重试后 running 必须清零，直到下一次真正开始执行"""
+        await metrics_collector.record_task_submit("task_retry")
+        await metrics_collector.record_task_start("task_retry")
+        await metrics_collector.record_task_retry("task_retry", 1)
+
+        summary = metrics_collector.get_summary()
+        assert summary["running"] == 0
+        assert summary["pending"] == 1
+
+        await metrics_collector.record_task_start("task_retry")
+        await metrics_collector.record_task_complete("task_retry")
+        summary = metrics_collector.get_summary()
+        assert summary["running"] == 0
+        assert summary["pending"] == 0
+        assert summary["total_completed"] == 1
+
+    @pytest.mark.asyncio
     async def test_record_task_scheduled(self, metrics_collector):
         """测试记录任务调度"""
         await metrics_collector.record_task_scheduled("task_001")

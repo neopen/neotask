@@ -464,218 +464,230 @@ class WorkerPool:
         - 执行前获取分布式锁
         - 启动看门狗自动续期
         - 执行完成后释放锁
+
+        ``_worker_stats.active_tasks`` 由调度循环自增，因此这里的锁与统计回收
+        统一放在最外层 ``finally``：任务不存在、状态非 PENDING、锁被他人持有、
+        ``start_task`` 失败等任一提前返回，以及任一 await 点被取消，都必须走
+        同一份收尾。否则 ``active_tasks`` 只增不减、``is_busy`` 永久为真，
+        supervisor 会把空闲 worker 判成挂起并反复重启，分布式锁与看门狗协程
+        也会持续续期到远超 TTL 的时间，让该任务在其它节点永久无法认领。
         """
         async with self._semaphore:
-            if is_debug_enabled():
-                debug(f"Worker {worker_id} executing task {task_id}")
-            # 任务已开始执行，不再属于「等待重试」
-            self.forget_pending_retry(task_id)
-
-            # 获取任务
-            task = await self._lifecycle.get_task(task_id)
-            if not task:
-                warning(f"Task {task_id} not found")
-                return
-
-            # 检查任务状态 - 只有 PENDING 的任务才能执行
-            if task.status != TaskStatus.PENDING:
-                # 队列跨实例共享：本实例缓存可能是上次挂起时的 WAITING 副本，
-                # 而其它实例已 signal 成 PENDING，回查存储后再判定是否执行
-                fresh = await self._lifecycle.get_task(task_id, refresh=True)
-                if fresh is not None:
-                    task = fresh
-                if task.status != TaskStatus.PENDING:
-                    warning(f"Task {task_id} status is {task.status}, not PENDING, skipping")
-                    return
-
-            # ========== 获取分布式锁（防止重复执行）==========
             lock_key = f"task:{task_id}"
             lock_acquired = False
             watchdog = None
+            try:
+                if is_debug_enabled():
+                    debug(f"Worker {worker_id} executing task {task_id}")
+                # 任务已开始执行，不再属于「等待重试」
+                self.forget_pending_retry(task_id)
 
-            # 检查是否有锁管理器（Redis 模式下存在）
-            if self._lock_manager:
-                try:
-                    lock_acquired = await self._lock_manager.acquire(lock_key, ttl=30)
-                    if not lock_acquired:
-                        # 失败重试副本可能被上一轮执行者持锁期间抢先出队：
-                        # 短暂等待其释放锁，避免直接丢弃这份重试副本。
-                        for _ in range(LOCK_CONTENTION_RETRIES):
-                            await asyncio.sleep(LOCK_CONTENTION_RETRY_INTERVAL)
-                            lock_acquired = await self._lock_manager.acquire(
-                                lock_key, ttl=30
+                # 获取任务
+                task = await self._lifecycle.get_task(task_id)
+                if not task:
+                    warning(f"Task {task_id} not found")
+                    return
+
+                # 检查任务状态 - 只有 PENDING 的任务才能执行
+                if task.status != TaskStatus.PENDING:
+                    # 队列跨实例共享：本实例缓存可能是上次挂起时的 WAITING 副本，
+                    # 而其它实例已 signal 成 PENDING，回查存储后再判定是否执行
+                    fresh = await self._lifecycle.get_task(task_id, refresh=True)
+                    if fresh is not None:
+                        task = fresh
+                    if task.status != TaskStatus.PENDING:
+                        warning(f"Task {task_id} status is {task.status}, not PENDING, skipping")
+                        return
+
+                # ========== 获取分布式锁（防止重复执行）==========
+
+                # 检查是否有锁管理器（Redis 模式下存在）
+                if self._lock_manager:
+                    try:
+                        lock_acquired = await self._lock_manager.acquire(lock_key, ttl=30)
+                        if not lock_acquired:
+                            # 失败重试副本可能被上一轮执行者持锁期间抢先出队：
+                            # 短暂等待其释放锁，避免直接丢弃这份重试副本。
+                            for _ in range(LOCK_CONTENTION_RETRIES):
+                                await asyncio.sleep(LOCK_CONTENTION_RETRY_INTERVAL)
+                                lock_acquired = await self._lock_manager.acquire(
+                                    lock_key, ttl=30
+                                )
+                                if lock_acquired:
+                                    break
+                        if not lock_acquired:
+                            # 仍被其它执行者持有：任务已出队但未开始，必须放回
+                            # 队列，否则它会永远停留在 PENDING 且无人执行。
+                            warning(
+                                f"Task {task_id} lock held by another executor; "
+                                "re-queueing with delay"
                             )
-                            if lock_acquired:
-                                break
-                    if not lock_acquired:
-                        # 仍被其它执行者持有：任务已出队但未开始，必须放回
-                        # 队列，否则它会永远停留在 PENDING 且无人执行。
-                        warning(
-                            f"Task {task_id} lock held by another executor; "
-                            "re-queueing with delay"
+                            await self._requeue_unstarted_task(
+                                task_id, delay=LOCK_CONTENTION_REQUEUE_DELAY
+                            )
+                            return
+
+                        from neotask.lock.watchdog import WatchDog
+                        watchdog = WatchDog(self._lock_manager, interval_ratio=0.3)
+                        await watchdog.start(lock_key, ttl=30)
+                    except Exception as e:
+                        error(
+                            f"Failed to acquire lock for task {task_id}: {e}; re-queueing"
                         )
-                        await self._requeue_unstarted_task(
-                            task_id, delay=LOCK_CONTENTION_REQUEUE_DELAY
+                        # 锁后端暂时不可用时任务已出队，必须放回队列，否则它会一直
+                        # 停在 PENDING 且无人执行。先尽力释放，避免半成功获取的锁
+                        # 残留到 TTL 结束、让重新入队的副本再次拿不到锁。
+                        try:
+                            await self._lock_manager.release(lock_key)
+                        except Exception as release_err:
+                            debug(
+                                f"Failed to release lock {lock_key} after acquire error: "
+                                f"{release_err}"
+                            )
+                        await self._requeue_unstarted_task(task_id, delay=0.5)
+                        return
+                else:
+                    # 无锁管理器（内存模式），不需要锁
+                    lock_acquired = True
+                # ========== 锁获取完成 ==========
+
+                # 开始执行 - 更新状态为 RUNNING。只有获取锁成功后，才调用 start_task
+                if not lock_acquired:
+                    return
+
+                try:
+                    success = await self._lifecycle.start_task(task_id, self._node_id)
+                except Exception as exc:
+                    # 存储暂时不可写（如 SQLite 跨进程写锁竞争）：任务已出队但尚未开始，
+                    # 必须放回队列，否则该任务会永久停留在 PENDING 状态而无人执行。
+                    error(f"Failed to start task {task_id}: {exc}; re-queueing")
+                    await self._requeue_unstarted_task(task_id)
+                    return
+                if not success:
+                    error(f"Failed to start task {task_id}")
+                    return
+
+                # 获取当前重试次数
+                current_retry = task.retry_count
+
+                recorder = BusinessFailure()
+                cost_recorder = CostRecorder()
+                try:
+                    result = await self._execute_with_progress(task, recorder, cost_recorder)
+
+                    if recorder.triggered:
+                        # 业务级失败：按登记原因收尾，不进入自动重试链路
+                        await self._fail_business(
+                            task_id, recorder, worker_id, cost_recorder.payload() or None
                         )
                         return
 
-                    from neotask.lock.watchdog import WatchDog
-                    watchdog = WatchDog(self._lock_manager, interval_ratio=0.3)
-                    await watchdog.start(lock_key, ttl=30)
+                    # 标记完成（强制关闭时存储连接可能已断开，降级为告警而非未捕获异常）
+                    try:
+                        await self._lifecycle.complete_task(
+                            task_id, result, cost=cost_recorder.payload() or None
+                        )
+                    except Exception as save_err:
+                        warning(
+                            f"Failed to persist completion for task {task_id} "
+                            f"(storage closing?): {save_err}"
+                        )
+                        # 单条结果无法落库（如结果不可 JSON 序列化）时不能让任务
+                        # 永远停在 RUNNING：尽力改为 FAILED 并带上原因，唤醒等待方。
+                        try:
+                            await self._lifecycle.fail_task(
+                                task_id, f"Failed to persist task result: {save_err}"
+                            )
+                        except Exception as fail_err:
+                            debug(
+                                f"Failed to mark task {task_id} as FAILED after "
+                                f"completion persistence error: {fail_err}"
+                            )
+
+                    # 更新统计
+                    self._worker_stats[worker_id].completed_tasks += 1
+                    if is_debug_enabled():
+                        debug(f"Worker {worker_id} completed task {task_id}")
+
+                except asyncio.CancelledError:
+                    if is_debug_enabled():
+                        debug(f"Task {task_id} was cancelled")
+                    if cost_recorder.reported:
+                        try:
+                            await self._lifecycle.apply_cost(
+                                task_id, cost_recorder.payload()
+                            )
+                        except Exception as cost_err:
+                            debug(f"Failed to persist cost for cancelled task {task_id}: {cost_err}")
+                    # 停机宽限期后可能对同一任务二次 cancel，收尾必须跑完，
+                    # 否则任务停留在 RUNNING，只能等 ttl 兜底
+                    await run_uninterruptibly(self._lifecycle.cancel_task(task_id))
+                    return
+
+                except TaskSuspended as suspended:
+                    # 任务已持久化为 WAITING：不完成 future、不走重试，释放槽位后
+                    # 由 signal 唤醒重新入队；finally 负责释放锁与 worker 统计。
+                    if is_debug_enabled():
+                        debug(
+                            f"Task {task_id} suspended waiting for signal "
+                            f"'{suspended.signal}'"
+                        )
+                    return
+
+                except asyncio.TimeoutError:
+                    err = f"Task execution timeout after {self._task_timeout}s"
+                    error(f"Task {task_id} timeout: {err}")
+                    await self._handle_task_failure(
+                        task_id, err, current_retry, worker_id,
+                        cost_recorder.payload() or None,
+                    )
+
                 except Exception as e:
-                    error(
-                        f"Failed to acquire lock for task {task_id}: {e}; re-queueing"
+                    err = str(e)
+                    error(f"Task {task_id} failed: {err}")
+                    await self._handle_task_failure(
+                        task_id, err, current_retry, worker_id,
+                        cost_recorder.payload() or None,
                     )
-                    # 锁后端暂时不可用时任务已出队，必须放回队列，否则它会一直
-                    # 停在 PENDING 且无人执行。先尽力释放，避免半成功获取的锁
-                    # 残留到 TTL 结束、让重新入队的副本再次拿不到锁。
-                    try:
-                        await self._lock_manager.release(lock_key)
-                    except Exception as release_err:
-                        debug(
-                            f"Failed to release lock {lock_key} after acquire error: "
-                            f"{release_err}"
-                        )
-                    await self._requeue_unstarted_task(task_id, delay=0.5)
-                    return
-            else:
-                # 无锁管理器（内存模式），不需要锁
-                lock_acquired = True
-            # ========== 锁获取完成 ==========
 
-            # 开始执行 - 更新状态为 RUNNING。只有获取锁成功后，才调用 start_task
-            if not lock_acquired:
-                return
-
-            try:
-                success = await self._lifecycle.start_task(task_id, self._node_id)
-            except Exception as exc:
-                # 存储暂时不可写（如 SQLite 跨进程写锁竞争）：任务已出队但尚未开始，
-                # 必须放回队列，否则该任务会永久停留在 PENDING 状态而无人执行。
-                error(f"Failed to start task {task_id}: {exc}; re-queueing")
-                await self._requeue_unstarted_task(task_id)
-                if self._lock_manager:
-                    if watchdog:
-                        await watchdog.stop(lock_key)
-                    await self._lock_manager.release(lock_key)
-                return
-            if not success:
-                error(f"Failed to start task {task_id}")
-                # 释放锁
-                if self._lock_manager:
-                    if watchdog:
-                        await watchdog.stop(lock_key)
-                    await self._lock_manager.release(lock_key)
-                return
-
-            # 获取当前重试次数
-            current_retry = task.retry_count
-
-            recorder = BusinessFailure()
-            cost_recorder = CostRecorder()
-            try:
-                result = await self._execute_with_progress(task, recorder, cost_recorder)
-
-                if recorder.triggered:
-                    # 业务级失败：按登记原因收尾，不进入自动重试链路
-                    await self._fail_business(
-                        task_id, recorder, worker_id, cost_recorder.payload() or None
+                except BaseException as e:
+                    # 执行器抛出 SystemExit/KeyboardInterrupt 等 BaseException 时，
+                    # 若继续向上抛会经 worker 任务进入事件循环，直接杀死整个
+                    # TaskPool 的事件循环线程，导致所有同步 API 永久阻塞。
+                    # 这里统一折算为任务失败，让线程池保持可用。
+                    err = f"{type(e).__name__}: {e}"
+                    error(f"Task {task_id} aborted by {err}")
+                    await self._handle_task_failure(
+                        task_id, err, current_retry, worker_id,
+                        cost_recorder.payload() or None,
                     )
-                    return
-
-                # 标记完成（强制关闭时存储连接可能已断开，降级为告警而非未捕获异常）
-                try:
-                    await self._lifecycle.complete_task(
-                        task_id, result, cost=cost_recorder.payload() or None
-                    )
-                except Exception as save_err:
-                    warning(
-                        f"Failed to persist completion for task {task_id} "
-                        f"(storage closing?): {save_err}"
-                    )
-                    # 单条结果无法落库（如结果不可 JSON 序列化）时不能让任务
-                    # 永远停在 RUNNING：尽力改为 FAILED 并带上原因，唤醒等待方。
-                    try:
-                        await self._lifecycle.fail_task(
-                            task_id, f"Failed to persist task result: {save_err}"
-                        )
-                    except Exception as fail_err:
-                        debug(
-                            f"Failed to mark task {task_id} as FAILED after "
-                            f"completion persistence error: {fail_err}"
-                        )
-
-                # 更新统计
-                self._worker_stats[worker_id].completed_tasks += 1
-                if is_debug_enabled():
-                    debug(f"Worker {worker_id} completed task {task_id}")
-
-            except asyncio.CancelledError:
-                if is_debug_enabled():
-                    debug(f"Task {task_id} was cancelled")
-                if cost_recorder.reported:
-                    try:
-                        await self._lifecycle.apply_cost(
-                            task_id, cost_recorder.payload()
-                        )
-                    except Exception as cost_err:
-                        debug(f"Failed to persist cost for cancelled task {task_id}: {cost_err}")
-                await self._lifecycle.cancel_task(task_id)
-                return
-
-            except TaskSuspended as suspended:
-                # 任务已持久化为 WAITING：不完成 future、不走重试，释放槽位后
-                # 由 signal 唤醒重新入队；finally 负责释放锁与 worker 统计。
-                if is_debug_enabled():
-                    debug(
-                        f"Task {task_id} suspended waiting for signal "
-                        f"'{suspended.signal}'"
-                    )
-                return
-
-            except asyncio.TimeoutError:
-                err = f"Task execution timeout after {self._task_timeout}s"
-                error(f"Task {task_id} timeout: {err}")
-                await self._handle_task_failure(
-                    task_id, err, current_retry, worker_id,
-                    cost_recorder.payload() or None,
-                )
-
-            except Exception as e:
-                err = str(e)
-                error(f"Task {task_id} failed: {err}")
-                await self._handle_task_failure(
-                    task_id, err, current_retry, worker_id,
-                    cost_recorder.payload() or None,
-                )
-
-            except BaseException as e:
-                # 执行器抛出 SystemExit/KeyboardInterrupt 等 BaseException 时，
-                # 若继续向上抛会经 worker 任务进入事件循环，直接杀死整个
-                # TaskPool 的事件循环线程，导致所有同步 API 永久阻塞。
-                # 这里统一折算为任务失败，让线程池保持可用。
-                err = f"{type(e).__name__}: {e}"
-                error(f"Task {task_id} aborted by {err}")
-                await self._handle_task_failure(
-                    task_id, err, current_retry, worker_id,
-                    cost_recorder.payload() or None,
-                )
 
             finally:
-                # ========== 停止看门狗并释放锁 ==========
-                if watchdog:
-                    await watchdog.stop(lock_key)
-                if lock_acquired and self._lock_manager:
-                    await self._lock_manager.release(lock_key)
-                # ========== 锁释放完成 ==========
-
-                # 更新worker统计
+                # 统计回收是同步的，先做，保证不会被后续 await 期间的取消打断
                 with self._lock:
-                    self._worker_stats[worker_id].active_tasks = max(
-                        0, self._worker_stats[worker_id].active_tasks - 1
-                    )
-                    self._worker_stats[worker_id].is_busy = self._worker_stats[worker_id].active_tasks > 0
-                    self._worker_stats[worker_id].last_active = datetime.now()
+                    stats = self._worker_stats[worker_id]
+                    stats.active_tasks = max(0, stats.active_tasks - 1)
+                    stats.is_busy = stats.active_tasks > 0
+                    stats.last_active = datetime.now()
+
+                # 看门狗与分布式锁必须成对回收：收尾期间被取消也不能半途放弃，
+                # 否则锁会一直续期到 TTL 之后，任务被其它节点永久判为「执行中」
+                cancelled = False
+                if self._lock_manager:
+                    if watchdog is not None:
+                        try:
+                            await run_uninterruptibly(watchdog.stop(lock_key))
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    if lock_acquired:
+                        try:
+                            await run_uninterruptibly(
+                                self._lock_manager.release(lock_key)
+                            )
+                        except asyncio.CancelledError:
+                            cancelled = True
+                if cancelled:
+                    raise asyncio.CancelledError()
 
     async def _fail_business(
             self,
@@ -854,9 +866,17 @@ class WorkerPool:
                 # 队列已满/禁用，无法重试，直接失败并投递死信
                 err = f"{error_msg} (retry requeue failed: queue rejected task)"
                 error(f"Task {task_id} cannot be requeued: {err}")
-                await self._lifecycle.fail_task(
+                failed = await self._lifecycle.fail_task(
                     task_id, err, allow_pending=True, cost=cost
                 )
+                if not failed:
+                    # CAS 失败说明任务已被其它执行者终结（成功或已投递死信），
+                    # 这里再计数并投递会产生重复死信与统计漂移
+                    warning(
+                        f"Task {task_id} already finalized by another executor, "
+                        "skip dead letter"
+                    )
+                    return
                 self._worker_stats[worker_id].failed_tasks += 1
                 # 死信保存的是落库后的快照（状态转换已改为影子对象写入）
                 failed_task = await self._lifecycle.get_task(task_id) or task
@@ -885,7 +905,13 @@ class WorkerPool:
         else:
             # 超过最大重试次数，标记为失败
             debug(f"Task {task_id} exceeded max retries ({self._max_retries}), marking as FAILED")
-            await self._lifecycle.fail_task(task_id, error_msg, cost=cost)
+            failed = await self._lifecycle.fail_task(task_id, error_msg, cost=cost)
+            if not failed:
+                warning(
+                    f"Task {task_id} already finalized by another executor, "
+                    "skip dead letter"
+                )
+                return
             self._worker_stats[worker_id].failed_tasks += 1
             failed_task = await self._lifecycle.get_task(task_id) or task
             await self._send_to_dead_letter(

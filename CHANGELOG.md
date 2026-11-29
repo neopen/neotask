@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.3.2](https://github.com/neopen/neotask/compare/v1.3.1...v1.3.2) (2026-11-29)
+
+
+### 🐛 Bug Fixes (问题修复)
+
+* 收敛 1.3.2 生命周期与存储并发边界 ([#60](https://github.com/neopen/neotask/issues/60)) ([7aa0672](https://github.com/neopen/neotask/commit/7aa067245f9edf4bbf363a78c355f8d4c1f1a840))
+
 ## [1.3.1](https://github.com/neopen/neotask/compare/v1.3.0...v1.3.1) (2026-11-27)
 
 

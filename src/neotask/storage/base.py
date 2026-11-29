@@ -584,6 +584,18 @@ class QueueRepository(ABC):
             await self.push(task_id, priority)
         return len(items)
 
+    async def push_with_capacity(
+            self, task_id: str, priority: int, delay: float, max_size: int
+    ) -> Optional[bool]:
+        """原子地按容量入队；None 表示后端不支持该能力。"""
+        return None
+
+    async def push_batch_with_capacity(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> Optional[List[bool]]:
+        """原子地按容量批量入队；None 表示后端不支持该能力。"""
+        return None
+
     @abstractmethod
     async def pop(self, count: int = 1) -> List[str]:
         """Pop highest priority tasks from queue."""

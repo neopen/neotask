@@ -117,6 +117,21 @@ class LoopBoundPipeline:
 
         return _enqueue
 
+    def _enqueue_script(
+            self,
+            source: str,
+            keys=None,
+            args=None,
+    ):
+        self._commands.append(
+            (
+                "__script__",
+                (),
+                {"source": source, "keys": keys or [], "args": args or []},
+            )
+        )
+        return self
+
     def reset(self) -> "LoopBoundPipeline":
         """清空已排队的命令（与 redis-py Pipeline.reset 语义一致）。"""
         self._commands.clear()
@@ -133,7 +148,12 @@ class LoopBoundPipeline:
         async def _factory(client: Any) -> Any:
             pipe = client.pipeline(transaction=transaction, shard_hint=shard_hint)
             for name, args, kwargs in commands:
-                getattr(pipe, name)(*args, **kwargs)
+                if name == "__script__":
+                    script = client.register_script(kwargs["source"])
+                    pipe.scripts.add(script)
+                    pipe.evalsha(script.sha, len(kwargs["keys"]), *kwargs["keys"], *kwargs["args"])
+                else:
+                    getattr(pipe, name)(*args, **kwargs)
             return await pipe.execute(raise_on_error=raise_on_error)
 
         return await self._owner._execute(_factory)
@@ -149,14 +169,24 @@ class LoopBoundScript:
         self._owner = owner
         self._script = script
 
-    async def __call__(self, keys: Optional[List[str]] = None, args: Optional[List[Any]] = None):
+    def __call__(
+            self,
+            keys: Optional[List[str]] = None,
+            args: Optional[List[Any]] = None,
+            client=None,
+    ):
+        if isinstance(client, LoopBoundPipeline):
+            return client._enqueue_script(self._script, keys, args)
+        if client is not None:
+            raise TypeError("script client must be a LoopBoundPipeline")
+
         script_source = self._script
 
-        async def _factory(client: Any) -> Any:
-            script = client.register_script(script_source)
+        async def _factory(real_client: Any) -> Any:
+            script = real_client.register_script(script_source)
             return await script(keys=keys or [], args=args or [])
 
-        return await self._owner._execute(_factory)
+        return self._owner._execute(_factory)
 
 
 class LoopBoundRedisClient:

@@ -84,17 +84,15 @@ class MemoryTaskRepository(TaskRepository):
     async def save_fields_if_status(
             self, task: Task, fields: Iterable[str], expected
     ) -> bool:
-        """状态 CAS：在锁内比较当前状态，命中才整体替换副本
-
-        内存后端始终保存完整任务，``fields`` 不参与写入；比较与替换同处一把锁，
-        多个实例共享同一个仓储对象时也只会有一个转换成功。
-        """
+        """状态 CAS：在锁内比较当前状态，只合并请求字段"""
         expected_value = self._status_value(expected)
         with self._lock:
             stored = self._tasks.get(task.task_id)
             if stored is None or stored.status.value != expected_value:
                 return False
-            self._tasks[task.task_id] = task.clone()
+            for field in fields:
+                setattr(stored, field, getattr(task, field))
+            self._tasks[task.task_id] = stored.clone()
             return True
 
     async def get(self, task_id: str) -> Optional[Task]:
@@ -394,6 +392,10 @@ class MemoryQueueRepository(QueueRepository):
 
     def _enqueue_locked(self, task_id: str, priority: int) -> None:
         """在已持锁状态下入队一个任务（内部辅助）"""
+        if task_id in self._present:
+            self._present.discard(task_id)
+            self._removed.add(task_id)
+            self._tombstones += 1
         # 重新入队一个曾被移除的 id：先压缩掉旧墓碑，避免「墓碑 + 新条目」
         # 同时命中，导致同一个任务被弹出两次。
         if task_id in self._removed:
@@ -440,12 +442,8 @@ class MemoryQueueRepository(QueueRepository):
             return 0
 
         with self._lock:
-            if any(task_id in self._removed for task_id, _ in items):
-                self._compact_locked()
             for task_id, priority in items:
-                self._sequence += 1
-                heapq.heappush(self._heap, (priority, self._sequence, task_id))
-                self._present.add(task_id)
+                self._enqueue_locked(task_id, priority)
         return len(items)
 
     async def pop(self, count: int = 1) -> List[str]:

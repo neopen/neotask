@@ -136,12 +136,15 @@ class TestRepositoryBatch:
         try:
             client = redis_lib.Redis.from_url(redis_url, decode_responses=True)
             client.ping()
-            client.flushdb()
         except Exception as exc:  # noqa: BLE001
             pytest.skip(f"redis unavailable: {exc}")
 
         task_repo = RedisTaskRepository(redis_url)
         queue_repo = RedisQueueRepository(redis_url)
+        await queue_repo.remove("r-fast")
+        await queue_repo.remove("r-full")
+        await task_repo.delete("r-fast")
+        await task_repo.delete("r-full")
 
         task = Task(task_id="r-fast", data={"i": 1}, priority=TaskPriority.HIGH)
         assert await task_repo.save_if_absent_and_enqueue(task, 100) is True

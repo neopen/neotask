@@ -35,9 +35,6 @@ from neotask.utils import sqlite_compat
 #: 合并成一条原子语句，避免两个进程 SELECT 到同一批任务后重复执行。
 _HAS_DELETE_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
 
-#: 批量写入的分块大小（避免 IN 子句参数个数超出 SQLite 上限）
-_BATCH_CHUNK = 500
-
 #: tasks 表允许按字段更新的列
 _TASK_COLUMNS = {
     "data", "status", "priority", "node_id", "retry_count", "ttl",
@@ -442,48 +439,35 @@ class SQLiteTaskRepository(TaskRepository):
         return outcome
 
     async def save_batch(self, tasks: List[Task]) -> List[str]:
-        """批量保存任务：一次查重 + 一次 ``executemany``，整批单事务提交。
+        """批量保存任务：单事务逐条 ``INSERT OR IGNORE`` 并按 rowcount 返回。
 
-        返回实际新增的 task_id（已存在的会被跳过，不覆盖已有任务）。
+        预查会让并发同 ID 插入虚报成功；批内重复 ID 也会重复返回。
         """
         if not tasks:
             return []
 
         await self._ensure_init()
+        params = [self._task_values(task) for task in tasks]
 
-        # 先按块查重，避免 IN 子句参数个数超过 SQLite 上限
-        existing: set = set()
-        task_ids = [task.task_id for task in tasks]
-        for start in range(0, len(task_ids), _BATCH_CHUNK):
-            chunk = task_ids[start:start + _BATCH_CHUNK]
-            placeholders = ",".join("?" * len(chunk))
-            cursor = await self._conn.execute(
-                f"SELECT task_id FROM tasks WHERE task_id IN ({placeholders})",
-                chunk
-            )
-            try:
-                rows = await cursor.fetchall()
-            finally:
+        async def _transaction(db) -> List[str]:
+            saved = []
+            for values in params:
+                cursor = await db.execute("""
+                    INSERT OR IGNORE INTO tasks
+                    (task_id, data, status, priority, node_id, retry_count, ttl,
+                     created_at, started_at, completed_at, result, error, progress, progress_message,
+                     failure_reason, checkpoint_version, parent_task_id, estimated_cost,
+                     cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, values)
+                inserted = cursor.rowcount > 0
                 await cursor.close()
-            existing.update(row[0] for row in rows)
+                if inserted:
+                    saved.append(values[0])
+            return saved
 
-        new_tasks = [task for task in tasks if task.task_id not in existing]
-        if not new_tasks:
-            return []
-
-        # 参数顺序由 _task_values 单点定义，避免批量写入与单条写入漏列
-        params = [self._task_values(task) for task in new_tasks]
-        # 单事务写入：整批原子提交。事务在专用 loop 内一次执行并全程持写锁，
-        # 避免并发批量/单条写在共享连接上交错触发 BEGIN/COMMIT 竞态。
-        await self._conn.executemany_transaction("""
-            INSERT OR IGNORE INTO tasks
-            (task_id, data, status, priority, node_id, retry_count, ttl,
-             created_at, started_at, completed_at, result, error, progress, progress_message,
-             failure_reason, checkpoint_version, parent_task_id, estimated_cost,
-             cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, params)
-        return [task.task_id for task in new_tasks]
+        conn: Any = self._conn
+        return list(await conn.run_transaction(_transaction))
 
     async def save_fields(self, task: Task, fields: Iterable[str]) -> bool:
         """只更新指定字段，避免高频状态变更重写整行（含 data/result JSON）"""
@@ -787,6 +771,20 @@ class SQLiteTaskRepository(TaskRepository):
                 updates.append(f"{key} = ?")
                 params.append(_serialize_field(key, value))
 
+        updates.append(
+            "signal_timeout_at = CASE WHEN ? = ? THEN CAST(json_extract("
+            "CASE WHEN ? = 1 THEN ? ELSE data END, '$.\"__signal__\".timeout_at'"
+            ") AS REAL) ELSE NULL END"
+        )
+        has_data_update = int("data" in kwargs)
+        data_json = _serialize_field("data", kwargs.get("data")) if has_data_update else ""
+        params.extend([
+            status.value,
+            TaskStatus.WAITING.value,
+            has_data_update,
+            data_json,
+        ])
+
         params.append(task_id)
 
         cursor = await self._conn.execute(
@@ -914,6 +912,75 @@ class SQLiteQueueRepository(QueueRepository):
              time.time() + delay if delay > 0 else None),
         )
         await self._conn.commit()
+
+    async def push_with_capacity(
+            self, task_id: str, priority: int, delay: float, max_size: int
+    ) -> bool:
+        await self._ensure_init()
+        now = datetime.now().isoformat()
+        execute_at = time.time() + delay if delay > 0 else None
+
+        async def _transaction(db) -> bool:
+            cursor = await db.execute("DELETE FROM queue WHERE task_id = ?", (task_id,))
+            removed = cursor.rowcount > 0
+            await cursor.close()
+            cursor = await db.execute("SELECT COUNT(*) FROM queue")
+            row = await cursor.fetchone()
+            await cursor.close()
+            if not removed and row is not None and int(row[0]) >= max_size:
+                return False
+            cursor = await db.execute(
+                "INSERT INTO queue (task_id, priority, created_at, execute_at) "
+                "VALUES (?, ?, ?, ?)",
+                (task_id, priority, now, execute_at),
+            )
+            await cursor.close()
+            return True
+
+        conn: Any = self._conn
+        return bool(await conn.run_transaction(_transaction))
+
+    async def push_batch_with_capacity(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> List[bool]:
+        if not items:
+            return []
+        await self._ensure_init()
+        now = datetime.now().isoformat()
+        now_ts = time.time()
+        results: List[bool] = []
+
+        async def _transaction(db) -> List[bool]:
+            nonlocal results
+            results = []
+            for task_id, priority, delay in items:
+                cursor = await db.execute(
+                    "DELETE FROM queue WHERE task_id = ?", (task_id,)
+                )
+                removed = cursor.rowcount > 0
+                await cursor.close()
+                cursor = await db.execute("SELECT COUNT(*) FROM queue")
+                row = await cursor.fetchone()
+                await cursor.close()
+                if not removed and row is not None and int(row[0]) >= max_size:
+                    results.append(False)
+                    continue
+                cursor = await db.execute(
+                    "INSERT INTO queue (task_id, priority, created_at, execute_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        task_id,
+                        priority,
+                        now,
+                        now_ts + delay if delay > 0 else None,
+                    ),
+                )
+                await cursor.close()
+                results.append(True)
+            return results
+
+        conn: Any = self._conn
+        return list(await conn.run_transaction(_transaction))
 
     async def push_batch(self, items: List[Tuple[str, int]]) -> int:
         """批量入队：一次 ``executemany`` + 单事务提交"""

@@ -660,14 +660,16 @@ class TestAbandonedRunningRecovery:
             asyncio.run(main())
             """
         )
-        completed = await asyncio.to_thread(
-            subprocess.run,
-            [sys.executable, "-c", child_code, db_path],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        )
+        def run_child():
+            return subprocess.run(
+                [sys.executable, "-c", child_code, db_path],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+
+        completed = await asyncio.get_running_loop().run_in_executor(None, run_child)
         assert completed.stdout.strip().isdigit()
 
         repo = SQLiteTaskRepository(db_path)

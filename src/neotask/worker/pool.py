@@ -177,6 +177,10 @@ class WorkerPool:
     async def stop(self, graceful: bool = True, timeout: float = 30) -> None:
         """停止worker池
 
+        ``graceful=False``，以及优雅停机在 ``timeout`` 内没等完而转为强制取消时，
+        在途任务会被判为 CANCELLED（终态），不消耗重试预算也不会被 reclaim 重排：
+        已有副作用的任务需要调用方自行补偿。
+
         Args:
             graceful: 是否优雅停止（等待当前任务完成）
             timeout: 优雅停止超时时间

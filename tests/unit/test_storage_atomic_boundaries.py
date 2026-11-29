@@ -29,6 +29,7 @@ from neotask.storage.redis import (
 from neotask.storage.sqlite import SQLiteQueueRepository, SQLiteTaskRepository
 
 REDIS_TEST_URL = "redis://127.0.0.1:6379/2"
+REDIS_MAX_CONNECTIONS = 64
 
 
 def _task(task_id: str, **kwargs) -> Task:
@@ -77,7 +78,7 @@ async def sqlite_tasks(tmp_path):
 @pytest.fixture
 async def redis_tasks():
     await _require_redis()
-    repo = RedisTaskRepository(REDIS_TEST_URL)
+    repo = RedisTaskRepository(REDIS_TEST_URL, max_connections=REDIS_MAX_CONNECTIONS)
     task_ids = []
     try:
         yield repo, task_ids
@@ -100,7 +101,7 @@ async def redis_tasks():
 
 
 def _isolated_redis_queue() -> RedisQueueRepository:
-    repo = RedisQueueRepository(REDIS_TEST_URL)
+    repo = RedisQueueRepository(REDIS_TEST_URL, max_connections=REDIS_MAX_CONNECTIONS)
     # 隔离全局队列键，使 clear() 和并发测试绝不会删除使用者的任务。
     namespace = _unique_id("queue-keys")
     repo._queue_key = redis_key(f"test:{namespace}:priority")

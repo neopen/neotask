@@ -769,3 +769,21 @@ async def test_redis_concurrent_expired_delete_leaves_no_zombie(redis_tasks):
     finally:
         await client.delete(repo._expiry_key)
         repo._expiry_key = original_expiry_key
+
+
+async def test_redis_remove_clears_both_queue_zsets(redis_queue):
+    """同一 id 同时挂在两个 zset 时，remove() 不能短路只删一个。"""
+    repo = redis_queue
+    task_id = _unique_id("remove-both")
+    client = await repo._get_client()
+    await client.zadd(repo._queue_key, {task_id: 1})
+    await client.zadd(repo._delayed_key, {task_id: time.time() + 600})
+    await client.hset(repo._delayed_priority_key, task_id, 2)
+
+    assert await repo.remove(task_id) is True
+
+    assert await client.zscore(repo._queue_key, task_id) is None
+    assert await client.zscore(repo._delayed_key, task_id) is None
+    assert await client.hget(repo._delayed_priority_key, task_id) is None
+    assert await repo.size() == 0
+    assert not await repo.contains(task_id)

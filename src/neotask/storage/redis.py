@@ -1367,15 +1367,19 @@ class RedisQueueRepository(QueueRepository):
         )
 
     async def remove(self, task_id: str) -> bool:
-        """移除任务"""
+        """从优先级队列与延时队列同时移除任务
+
+        不能写成「先删优先级队列，没删到再删延时队列」：promote 与提交的竞态下
+        任务可能同时挂在两个 zset 里，短路会留下延时队列幽灵副本，到期后又弹出
+        一个已经不存在的任务。
+        """
         client = await self._get_client()
-
-        removed = await client.zrem(self._queue_key, task_id)
-        if not removed:
-            removed = await client.zrem(self._delayed_key, task_id)
-            await client.hdel(self._delayed_priority_key, task_id)
-
-        return removed > 0
+        pipe = client.pipeline(transaction=False)
+        pipe.zrem(self._queue_key, task_id)
+        pipe.zrem(self._delayed_key, task_id)
+        pipe.hdel(self._delayed_priority_key, task_id)
+        from_priority, from_delayed, _ = await pipe.execute()
+        return int(from_priority) + int(from_delayed) > 0
 
     async def size(self) -> int:
         """获取队列大小（两个 ZCARD 合并为一个 pipeline 往返）"""

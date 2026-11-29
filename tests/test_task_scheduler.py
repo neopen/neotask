@@ -728,3 +728,71 @@ class TestTaskSchedulerIntegration:
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
     # pytest.main([__file__, "-v", "--asyncio-mode=auto"])
+
+
+class TestTaskSchedulerLifecycleRace:
+    """start/shutdown 必须由同一把生命周期锁串行化
+
+    已确证的回归路径是停机中的重启：``shutdown`` 会停在 ``_pool.shutdown`` 数秒，
+    期间并发 ``submit`` 走进 ``start()`` 就地把 ``_stop_event`` 清空，把尚未退出的
+    旧调度线程重新唤醒，得到两条同时扫描 ``_periodic_tasks`` 的循环——每次触发都
+    重复提交。``start``/``shutdown`` 加锁后该路径被拒；并发首启的不变量（只允许一
+    条调度线程）也一并断言。
+    """
+
+    def test_concurrent_start_creates_single_scheduler_thread(self):
+        import threading as _threading
+
+        entered = []
+        release = _threading.Event()
+
+        scheduler = TaskScheduler(
+            executor=echo_executor,
+            config=SchedulerConfig(
+                storage_type="memory",
+                worker_concurrency=1,
+                enable_periodic_manager=True,
+            ),
+        )
+        original = scheduler._start_scheduler_thread
+
+        def spy():
+            entered.append(_threading.current_thread())
+            # 放大竞态窗口：原版在这里还没置 _running，第二个线程会完整重跑一遍
+            release.wait(timeout=3)
+            original()
+
+        scheduler._start_scheduler_thread = spy
+
+        threads = [
+            _threading.Thread(target=scheduler.start) for _ in range(4)
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+            # 让首个 start() 通过窗口后再放行，其余线程必须短路返回
+            release.set()
+            for thread in threads:
+                thread.join(timeout=20)
+                assert not thread.is_alive()
+
+            assert len(entered) == 1, f"scheduler thread started {len(entered)} times"
+        finally:
+            scheduler.shutdown(graceful=False, timeout=5)
+
+    def test_ensure_running_rejects_restart_during_shutdown(self):
+        scheduler = TaskScheduler(
+            executor=echo_executor,
+            config=SchedulerConfig(storage_type="memory", worker_concurrency=1),
+        )
+        scheduler.start()
+        try:
+            # 模拟停机进行中：_shutdown 先置 _running=False，再允许惰性重启的话
+            # 就会清空 _stop_event 复活尚未退出的旧调度线程
+            scheduler._running = False
+            scheduler._shutting_down = True
+            with pytest.raises(RuntimeError, match="shutting down"):
+                scheduler._ensure_running()
+        finally:
+            scheduler._shutting_down = False
+            scheduler.shutdown(graceful=False, timeout=5)

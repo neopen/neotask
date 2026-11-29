@@ -13,10 +13,12 @@ import asyncio
 import time
 from datetime import datetime, timedelta
 from typing import Dict, Any
+from unittest.mock import Mock
 
 import pytest
 
 from neotask import SchedulerConfig, TaskScheduler
+from neotask.models.schedule import PeriodicTask
 from neotask.models.task import TaskStatus
 
 
@@ -192,6 +194,42 @@ class TestTaskSchedulerImmediate:
             for task_id in tasks:
                 result = scheduler.wait_for_result(task_id, timeout=5)
                 assert result is not None
+
+
+class TestTaskSchedulerFallback:
+    """未启用 PeriodicTaskManager 时的降级调度路径"""
+
+    @pytest.mark.asyncio
+    async def test_max_runs_one_submits_first_execution_before_removal(self):
+        scheduler = TaskScheduler(
+            executor=echo_executor,
+            config=SchedulerConfig(scan_interval=0.001),
+        )
+        scheduler._pool = Mock()
+        scheduler._running = True
+        scheduler._periodic_tasks["periodic_1"] = PeriodicTask(
+            task_id="periodic_1",
+            data={"value": 1},
+            interval_seconds=60,
+            priority=2,
+            next_run=datetime.now() - timedelta(seconds=1),
+            max_runs=1,
+        )
+        loop_task = asyncio.create_task(scheduler._scheduler_loop())
+        try:
+            deadline = time.monotonic() + 2
+            while not scheduler._pool.submit.called and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+
+            scheduler._pool.submit.assert_called_once()
+            args = scheduler._pool.submit.call_args.args
+            assert args[0] == {"value": 1}
+            assert args[1].startswith("EXEC_periodic_1_1_")
+            assert "periodic_1" not in scheduler._periodic_tasks
+        finally:
+            scheduler._running = False
+            scheduler._stop_event.set()
+            await loop_task
 
 
 class TestTaskSchedulerStats:

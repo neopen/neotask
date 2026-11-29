@@ -304,18 +304,17 @@ class TaskScheduler:
                             else:
                                 periodic_task.next_run = now + timedelta(seconds=periodic_task.interval_seconds)
 
-                            # 检查是否达到最大执行次数
-                            if periodic_task.max_runs and periodic_task.run_count >= periodic_task.max_runs:
-                                del self._periodic_tasks[task_id]
-                                continue
-
-                            # 执行任务
+                            # 执行任务（max_runs=1 时也必须先提交首次执行）
                             exec_task_id = f"EXEC_{task_id}_{periodic_task.run_count}_{uuid.uuid4().hex[:4]}"
                             self._pool.submit(
                                 periodic_task.data,
                                 exec_task_id,
                                 periodic_task.priority
                             )
+
+                            # 检查是否达到最大执行次数
+                            if periodic_task.max_runs and periodic_task.run_count >= periodic_task.max_runs:
+                                del self._periodic_tasks[task_id]
 
                 await asyncio.sleep(self._config.scan_interval)
 

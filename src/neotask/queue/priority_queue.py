@@ -37,6 +37,15 @@ class PriorityQueue(BaseQueue):
         self._sequence = 0  # 用于稳定排序（相同优先级时FIFO）
         self._task_index: Dict[str, Tuple[int, float, str]] = {}  # task_id -> item 快速查找
 
+    def _enqueue_locked(self, task_id: str, priority: int) -> None:
+        if task_id in self._task_index:
+            self._heap = [item for item in self._heap if item[2] != task_id]
+            heapq.heapify(self._heap)
+        self._sequence += 1
+        item = (priority, self._sequence, task_id)
+        heapq.heappush(self._heap, item)
+        self._task_index[task_id] = item
+
     async def push(
             self,
             task_id: str,
@@ -66,10 +75,7 @@ class PriorityQueue(BaseQueue):
             await self._repository.push(task_id, priority)
         else:
             with self._lock:
-                self._sequence += 1
-                item = (priority, self._sequence, task_id)
-                heapq.heappush(self._heap, item)
-                self._task_index[task_id] = item
+                self._enqueue_locked(task_id, priority)
         return True
 
     @property
@@ -82,6 +88,22 @@ class PriorityQueue(BaseQueue):
     async def push_delayed(self, task_id: str, priority: int, delay: float) -> None:
         assert self._repository is not None
         await self._repository.push(task_id, priority, delay=delay)
+
+    async def push_with_capacity(
+            self, task_id: str, priority: int, delay: float, max_size: int
+    ) -> Optional[bool]:
+        if self._repository is None:
+            return None
+        return await self._repository.push_with_capacity(
+            task_id, priority, delay, max_size
+        )
+
+    async def push_batch_with_capacity(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> Optional[List[bool]]:
+        if self._repository is None:
+            return None
+        return await self._repository.push_batch_with_capacity(items, max_size)
 
     async def delayed_size(self) -> int:
         assert self._repository is not None
@@ -105,10 +127,7 @@ class PriorityQueue(BaseQueue):
 
         with self._lock:
             for task_id, priority in items:
-                self._sequence += 1
-                item = (priority, self._sequence, task_id)
-                heapq.heappush(self._heap, item)
-                self._task_index[task_id] = item
+                self._enqueue_locked(task_id, priority)
         return len(items)
 
     async def pop(self, count: int = 1) -> List[str]:

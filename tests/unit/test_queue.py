@@ -119,6 +119,41 @@ class TestPriorityQueue:
         assert await queue.size() == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_repository", [False, True])
+    async def test_duplicate_push_replaces_existing_entry(self, use_repository):
+        repo = MemoryQueueRepository() if use_repository else None
+        queue = PriorityQueue(repo)
+
+        await queue.push("same", 5)
+        await queue.push("other", 1)
+        await queue.push("same", 0)
+
+        assert await queue.size() == 2
+        assert await queue.peek(2) == ["same", "other"]
+        assert await queue.pop(2) == ["same", "other"]
+        assert await queue.pop(1) == []
+
+    @pytest.mark.asyncio
+    async def test_duplicate_batch_push_replaces_existing_entry(self):
+        queue = PriorityQueue()
+
+        assert await queue.push_batch([("same", 5), ("other", 1), ("same", 0)]) == 3
+
+        assert await queue.size() == 2
+        assert await queue.pop_with_priority(2) == [("same", 0), ("other", 1)]
+        assert await queue.pop(1) == []
+
+    @pytest.mark.asyncio
+    async def test_duplicate_batch_push_replaces_repository_entry(self):
+        repo = MemoryQueueRepository()
+
+        assert await repo.push_batch([("same", 5), ("other", 1), ("same", 0)]) == 3
+
+        assert await repo.size() == 2
+        assert await repo.pop(2) == ["same", "other"]
+        assert await repo.pop(1) == []
+
+    @pytest.mark.asyncio
     async def test_same_priority_fifo(self):
         """测试相同优先级时的 FIFO 顺序"""
         queue = PriorityQueue()
@@ -416,6 +451,75 @@ class TestQueueScheduler:
         assert popped == ["task-1"]
 
         await scheduler.stop()
+
+    @pytest.mark.asyncio
+    async def test_full_queue_replaces_task_across_delayed_modes(self):
+        scheduler = QueueScheduler(max_size=2)
+        await scheduler.start()
+        try:
+            assert await scheduler.push("a", 1)
+            assert await scheduler.push("b", 5)
+
+            assert await scheduler.push("a", 0, delay=60)
+            assert await scheduler.size() == 2
+            assert await scheduler.priority_size() == 1
+            assert await scheduler.delayed_size() == 1
+            assert await scheduler.pop(1) == ["b"]
+
+            assert await scheduler.push("a", 0)
+            assert await scheduler.size() == 1
+            assert await scheduler.delayed_size() == 0
+            assert await scheduler.pop(2) == ["a"]
+        finally:
+            await scheduler.stop()
+
+    @pytest.mark.asyncio
+    async def test_restart_recreates_enqueue_lock(self):
+        scheduler = QueueScheduler()
+        await scheduler.start()
+        assert await scheduler.push("task-1", 5)
+        stale_lock = scheduler._enqueue_lock
+
+        await scheduler.stop()
+        await scheduler.start()
+        try:
+            assert scheduler._enqueue_lock is None
+            assert await scheduler.push("task-2", 1)
+            assert scheduler._enqueue_lock is not stale_lock
+        finally:
+            await scheduler.stop()
+
+    @pytest.mark.asyncio
+    async def test_full_batch_continues_after_rejected_new_task(self):
+        scheduler = QueueScheduler(max_size=2)
+        await scheduler.start()
+        try:
+            await scheduler.push("existing", 5)
+            await scheduler.push("filler", 5)
+
+            assert await scheduler.push_batch([
+                ("new", 1, 0),
+                ("existing", 0, 0),
+            ]) == [False, True]
+            assert await scheduler.pop(2) == ["existing", "filler"]
+        finally:
+            await scheduler.stop()
+
+    @pytest.mark.asyncio
+    async def test_batch_replaces_task_across_delayed_modes(self):
+        scheduler = QueueScheduler(max_size=2)
+        await scheduler.start()
+        try:
+            assert await scheduler.push_batch([
+                ("x", 0, 60),
+                ("y", 1, 0),
+                ("x", 2, 0),
+            ]) == [True, True, True]
+            assert await scheduler.size() == 2
+            assert await scheduler.delayed_size() == 0
+            assert await scheduler.pop(2) == ["y", "x"]
+        finally:
+            await scheduler.stop()
 
     @pytest.mark.asyncio
     async def test_remove_task(self):

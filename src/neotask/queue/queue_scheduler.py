@@ -13,7 +13,7 @@ See LICENSE File For Details.
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Dict, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 from neotask.common.logger import debug, error, is_debug_enabled
 from neotask.models.task import TaskPriority
@@ -57,6 +57,12 @@ class QueueScheduler:
         # 退避超时（最长 0.5s）。None 表示尚无消费者等待，首次 wait 时创建，
         # 避免在消费循环之外构造 asyncio.Event（3.8 会在构造时绑定循环）。
         self._task_event: Optional[asyncio.Event] = None
+        self._enqueue_lock: Optional[asyncio.Lock] = None
+
+    def _get_enqueue_lock(self) -> asyncio.Lock:
+        if self._enqueue_lock is None:
+            self._enqueue_lock = asyncio.Lock()
+        return self._enqueue_lock
 
     async def start(self) -> None:
         """启动调度器"""
@@ -67,6 +73,7 @@ class QueueScheduler:
         self._disabled = False
         # 事件可能绑定在旧事件循环上，重启时丢弃，等待侧会重新创建
         self._task_event = None
+        self._enqueue_lock = None
 
         # 包装回调以匹配 delayed_queue 期望的签名 (task_id, priority, data)
         async def wrapped_callback(task_id: str, priority: int, data: Dict = None):
@@ -89,6 +96,45 @@ class QueueScheduler:
         self._started = False
         await self._delayed_queue.stop()
 
+    async def _push_fallback_locked(
+            self,
+            task_id: str,
+            priority: int,
+            delay: float,
+            current_size: int,
+    ) -> Tuple[bool, int]:
+        """在入队锁内处理非原子后端的容量检查与跨队列替换"""
+        present = await self.contains(task_id)
+        if current_size >= self._max_size and not present:
+            return False, 0
+
+        if delay > 0:
+            if self._priority_queue.supports_persistent_delayed:
+                await self._priority_queue.push_delayed(task_id, priority, delay)
+                self._notify_tasks_available()
+                return True, 0 if present else 1
+
+            moved_from_priority = False
+            if present:
+                moved_from_priority = await self._priority_queue.remove(task_id)
+            scheduled = await self._delayed_queue.schedule(task_id, priority, delay)
+            if not scheduled and moved_from_priority:
+                await self._priority_queue.push(
+                    task_id, priority, check_capacity=False
+                )
+                self._notify_tasks_available()
+                return False, 0
+            return scheduled, 0 if present or not scheduled else 1
+
+        if present:
+            await self._delayed_queue.cancel(task_id)
+        pushed = await self._priority_queue.push(
+            task_id, priority, check_capacity=False
+        )
+        if pushed:
+            self._notify_tasks_available()
+        return pushed, 0 if present or not pushed else 1
+
     async def push(self, task_id: str, priority: int, delay: float = 0) -> bool:
         """推送任务到队列
 
@@ -108,23 +154,19 @@ class QueueScheduler:
         if self._disabled:
             return False
 
-        current_size = await self.size()
-        if current_size >= self._max_size:
-            return False
+        atomic = await self._priority_queue.push_with_capacity(
+            task_id, priority, delay, self._max_size
+        )
+        if atomic is not None:
+            if atomic:
+                self._notify_tasks_available()
+            return atomic
 
-        if delay > 0:
-            if self._priority_queue.supports_persistent_delayed:
-                await self._priority_queue.push_delayed(task_id, priority, delay)
-                self._notify_tasks_available()
-                return True
-            return await self._delayed_queue.schedule(task_id, priority, delay)
-        else:
-            # 容量已在上面查过，避免 PriorityQueue 再查一次 size()
-            pushed = await self._priority_queue.push(
-                task_id, priority, check_capacity=False
+        async with self._get_enqueue_lock():
+            current_size = await self.size()
+            pushed, _ = await self._push_fallback_locked(
+                task_id, priority, delay, current_size
             )
-            if pushed:
-                self._notify_tasks_available()
             return pushed
 
     async def re_enqueue(self, task_id: str, priority: int) -> bool:
@@ -168,38 +210,52 @@ class QueueScheduler:
         if self._disabled or not tasks:
             return results
 
-        current_size = await self.size()
-        available = max(0, self._max_size - current_size)
-
-        immediate: List[tuple] = []  # (index, task_id, priority)
-        remaining = available
-        for index, (task_id, priority, delay) in enumerate(tasks):
-            if remaining <= 0:
-                break
-            if delay > 0:
-                if self._priority_queue.supports_persistent_delayed:
-                    await self._priority_queue.push_delayed(task_id, priority, delay)
-                    results[index] = True
-                else:
-                    results[index] = await self._delayed_queue.schedule(
-                        task_id, priority, delay
-                    )
-                if results[index]:
-                    remaining -= 1
-            else:
-                immediate.append((index, task_id, priority))
-                remaining -= 1
-
-        if immediate:
-            pushed = await self._priority_queue.push_batch(
-                [(task_id, priority) for _, task_id, priority in immediate]
-            )
-            for index, _, _ in immediate[:pushed]:
-                results[index] = True
-            if pushed:
+        atomic = await self._priority_queue.push_batch_with_capacity(
+            [(task_id, priority, delay) for task_id, priority, delay in tasks],
+            self._max_size,
+        )
+        if atomic is not None:
+            if any(atomic):
                 self._notify_tasks_available()
+            return atomic
 
-        return results
+        async with self._get_enqueue_lock():
+            task_ids = [task_id for task_id, _, _ in tasks]
+            mixed_or_duplicate = (
+                any(delay > 0 for _, _, delay in tasks)
+                or len(set(task_ids)) != len(task_ids)
+            )
+            current_size = await self.size()
+
+            if mixed_or_duplicate:
+                for index, (task_id, priority, delay) in enumerate(tasks):
+                    accepted, size_delta = await self._push_fallback_locked(
+                        task_id, priority, delay, current_size
+                    )
+                    results[index] = accepted
+                    current_size += size_delta
+                return results
+
+            immediate: List[tuple] = []
+            for index, (task_id, priority, _delay) in enumerate(tasks):
+                present = await self.contains(task_id)
+                if present:
+                    await self._delayed_queue.cancel(task_id)
+                elif current_size >= self._max_size:
+                    continue
+                immediate.append((index, task_id, priority))
+                current_size += 0 if present else 1
+
+            if immediate:
+                pushed = await self._priority_queue.push_batch(
+                    [(task_id, priority) for _, task_id, priority in immediate]
+                )
+                for index, _, _ in immediate[:pushed]:
+                    results[index] = True
+                if pushed:
+                    self._notify_tasks_available()
+
+            return results
 
     def _notify_tasks_available(self) -> None:
         """有新任务进入优先队列时唤醒等待中的消费者

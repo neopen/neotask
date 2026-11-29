@@ -96,6 +96,9 @@ class DelayedQueue:
         )
 
         with self._lock:
+            if task_id in self._tasks:
+                self._heap = [item for item in self._heap if item[2] != task_id]
+                heapq.heapify(self._heap)
             heapq.heappush(self._heap, (execute_time, priority, task_id))
             self._tasks[task_id] = delayed_task
             self._stats["scheduled"] += 1
@@ -146,7 +149,7 @@ class DelayedQueue:
     async def size(self) -> int:
         """获取延迟队列大小"""
         with self._lock:
-            return len(self._heap)
+            return len(self._tasks)
 
     async def is_empty(self) -> bool:
         """检查队列是否为空"""

@@ -173,9 +173,10 @@ class TestTaskPoolShutdown:
                 self._future = future
 
             def result(self, timeout=None):
-                if timeout is not None:
-                    raise asyncio.TimeoutError
-                return self._future.result()
+                return self._future.result(timeout)
+
+            def cancel(self):
+                return self._future.cancel()
 
         def submit(coro, loop):
             return TimeoutFuture(real_submit(coro, loop))

@@ -12,7 +12,8 @@ See LICENSE File For Details.
 
 import asyncio
 import json
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -660,3 +661,111 @@ async def test_redis_concurrent_save_batch_has_one_winner(redis_tasks):
     assert sorted(len(result) for result in results) == [0, 1]
     assert {task_id for result in results for task_id in result} == {task_id}
     assert (await repo.get(task_id)).data["writer"] in {"first", "second"}
+
+
+async def test_redis_delete_prunes_status_index_after_concurrent_cas(redis_tasks):
+    """删除与状态转换并发时，索引清理必须落在实体自己的状态上。
+
+    旧实现是 ``GET`` → ``SREM`` 多次往返：读到旧状态后一次并发 CAS 把成员搬到
+    新状态集合，随后的 SREM 打到过期集合，实体已消失但新状态集合里留下永久
+    僵尸成员，``count_by_status`` 从此恒偏高。修复后终态判定与索引清理在同一条
+    Lua 内完成，不存在这条往返缝隙。
+    """
+    repo, task_ids = redis_tasks
+    task_id = _unique_id("delete-race")
+    task_ids.append(task_id)
+    await repo.save(_task(task_id))
+    client = await repo._get_client()
+
+    class InterleavingClient:
+        """把并发 CAS 精准投放在「读到旧状态之后、清理索引之前」。"""
+
+        def __init__(self):
+            self.armed = True
+
+        def __getattr__(self, name):
+            return getattr(client, name)
+
+        async def get(self, *keys):
+            result = await client.get(*keys)
+            if self.armed and result:
+                self.armed = False
+                await repo.save(_task(task_id, status=TaskStatus.RUNNING))
+            return result
+
+    interceptor = InterleavingClient()
+    repo._client = interceptor
+    try:
+        assert await repo.delete(task_id) is True
+    finally:
+        interceptor.armed = False
+        repo._client = client
+
+    assert await repo.get(task_id) is None
+    for status in TaskStatus:
+        assert not await client.sismember(repo._status_key(status.value), task_id)
+
+
+async def test_redis_delete_prunes_parent_expiry_and_signal_indexes(redis_tasks):
+    repo, task_ids = redis_tasks
+    task_id = _unique_id("delete-prune")
+    task_ids.append(task_id)
+    parent_id = f"{task_id}-parent-a"
+    client = await repo._get_client()
+    await repo.save(_waiting(task_id, 1234567890.0, parent_task_id=parent_id))
+    await client.zadd(repo._expiry_key, {task_id: time.time() - 1})
+
+    assert await repo.delete(task_id) is True
+
+    assert await repo.get(task_id) is None
+    assert not await client.sismember(repo._parent_key(parent_id), task_id)
+    assert not await client.sismember(repo._status_key(TaskStatus.WAITING.value), task_id)
+    assert await client.zscore(repo._expiry_key, task_id) is None
+    assert await client.zscore(_SIGNAL_TIMEOUT_KEY, task_id) is None
+
+
+async def test_redis_delete_batch_prunes_indexes_and_counts_actual_deletes(redis_tasks):
+    repo, task_ids = redis_tasks
+    task_id = _unique_id("batch-delete")
+    task_ids.append(task_id)
+    parent_id = f"{task_id}-parent-a"
+    missing_id = _unique_id("batch-delete-absent")
+    await repo.save(_task(task_id, parent_task_id=parent_id))
+    client = await repo._get_client()
+
+    assert await repo.delete_batch([task_id, missing_id]) == 1
+
+    assert await repo.get(task_id) is None
+    assert not await client.sismember(repo._status_key(TaskStatus.PENDING.value), task_id)
+    assert not await client.sismember(repo._parent_key(parent_id), task_id)
+
+
+async def test_redis_concurrent_expired_delete_leaves_no_zombie(redis_tasks):
+    """过期清理与状态回写并发时，状态索引不得留下已删实体的僵尸成员。"""
+    repo, task_ids = redis_tasks
+    task_id = _unique_id("expire-clobber")
+    task_ids.append(task_id)
+    client = await repo._get_client()
+    overdue = datetime.now(timezone.utc) - timedelta(seconds=120)
+    original_expiry_key = repo._expiry_key
+    repo._expiry_key = redis_key(f"test:{_unique_id('expire-keys')}:expiry")
+
+    def snapshot(status: TaskStatus) -> Task:
+        return _task(task_id, status=status, completed_at=overdue, ttl=1)
+
+    try:
+        await repo.save(snapshot(TaskStatus.SUCCESS))
+        for index in range(30):
+            status = TaskStatus.SUCCESS if index % 2 else TaskStatus.PENDING
+            await asyncio.gather(repo.save(snapshot(status)), repo.delete_expired_terminal())
+
+        stored = await repo.get(task_id)
+        indexed = {
+            status.value
+            for status in TaskStatus
+            if await client.sismember(repo._status_key(status.value), task_id)
+        }
+        assert indexed == ({stored.status.value} if stored is not None else set())
+    finally:
+        await client.delete(repo._expiry_key)
+        repo._expiry_key = original_expiry_key

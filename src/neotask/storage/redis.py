@@ -54,6 +54,9 @@ _TERMINAL_STATUS_VALUES = {
     TaskStatus.CANCELLED.value,
 }
 
+#: 供 Lua 用 ``string.find`` 定界匹配的状态白名单，形如 ``|cancelled|failed|success|``
+_TERMINAL_STATUS_FILTER = "|" + "|".join(sorted(_TERMINAL_STATUS_VALUES)) + "|"
+
 #: 终态过期索引：score = 完成时间 + ttl（无完成时间时用创建时间 + 2*ttl）。
 #: 清理时按 score 范围取到期任务，避免全量读取任务实体。
 _TERMINAL_EXPIRY_KEY = redis_key("terminal:expiry")
@@ -188,6 +191,49 @@ else
     redis.call('ZADD', KEYS[7], ARGV[7], ARGV[2])
 end
 return queued
+"""
+
+#: 删除脚本：在实体自己的读改写事务里取当前状态，一次性清理状态索引、父子索引、
+#: 终态过期索引与等待超时索引。
+#:
+#: 分步 ``GET`` → ``SREM`` 有几毫秒窗口：并发状态 CAS 会把状态改成别的值，
+#: 于是 SREM 打到错误的状态集合，实体已消失但状态集合里留下永久僵尸成员，
+#: ``count_by_status`` 从此恒偏高。
+#:
+#: KEYS: 1=任务键 2=终态过期索引 3=状态索引前缀 4=父子索引前缀 5=等待超时索引
+#: ARGV: 1=task_id 2=状态白名单（形如 ``|a|b|``，空串表示无条件删除）
+#: 返回 1 已删除 / 0 实体不存在 / -1 实体保留（状态不在白名单，仅摘出过期索引）
+_DELETE_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    redis.call('ZREM', KEYS[2], ARGV[1])
+    redis.call('ZREM', KEYS[5], ARGV[1])
+    return 0
+end
+local decoded_ok, current = pcall(cjson.decode, raw)
+if decoded_ok and type(current) == 'table' then
+    local status = current['status']
+    if ARGV[2] ~= '' then
+        if not status then
+            status = ''
+        end
+        if string.find(ARGV[2], '|' .. tostring(status) .. '|', 1, true) == nil then
+            redis.call('ZREM', KEYS[2], ARGV[1])
+            return -1
+        end
+    end
+    if status then
+        redis.call('SREM', KEYS[3] .. tostring(status), ARGV[1])
+    end
+    local parent = current['parent_task_id']
+    if parent and parent ~= cjson.null then
+        redis.call('SREM', KEYS[4] .. tostring(parent), ARGV[1])
+    end
+end
+redis.call('DEL', KEYS[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[5], ARGV[1])
+return 1
 """
 
 #: 状态 CAS 脚本：GET → 比较 status → SET → 状态索引 / 父子索引 / 终态过期索引 / 等待超时索引
@@ -465,6 +511,7 @@ class RedisTaskRepository(TaskRepository):
         self._submit_script: Optional[Any] = None
         self._cas_script: Optional[Any] = None
         self._update_fields_script: Optional[Any] = None
+        self._delete_script: Optional[Any] = None
         self._expiry_key = _TERMINAL_EXPIRY_KEY
 
 
@@ -494,6 +541,21 @@ class RedisTaskRepository(TaskRepository):
     def _parent_key(parent_task_id: str) -> str:
         """父子索引键（``parent:<parent_task_id>`` 集合）"""
         return redis_key(f"parent:{parent_task_id}")
+
+    def _delete_keys(self, task_id: str) -> List[str]:
+        """删除脚本的 KEYS：实体、终态过期索引、两类索引前缀、等待超时索引"""
+        return [
+            self._task_key(task_id),
+            self._expiry_key,
+            redis_key("status:"),
+            redis_key("parent:"),
+            _SIGNAL_TIMEOUT_KEY,
+        ]
+
+    def _get_delete_script(self, client: Any) -> Any:
+        if self._delete_script is None:
+            self._delete_script = client.register_script(_DELETE_LUA)
+        return self._delete_script
 
     async def save(self, task: Task) -> None:
         """原子保存任务 JSON、状态索引、父子索引与到期索引。"""
@@ -690,18 +752,14 @@ class RedisTaskRepository(TaskRepository):
         return Task.from_dict(task_dict)
 
     async def delete(self, task_id: str) -> bool:
-        """删除任务"""
+        """原子删除任务实体与全部派生索引（1 次往返）"""
         client = await self._get_client()
-        task = await self.get(task_id)
-        if task:
-            await client.srem(self._status_key(task.status.value), task_id)
-            if task.parent_task_id:
-                await client.srem(self._parent_key(task.parent_task_id), task_id)
-        key = self._task_key(task_id)
-        result = await client.delete(key)
-        await client.zrem(self._expiry_key, task_id)
-        await client.zrem(_SIGNAL_TIMEOUT_KEY, task_id)
-        return result > 0
+        script = self._get_delete_script(client)
+        outcome = await script(
+            keys=self._delete_keys(task_id),
+            args=[task_id, ""],
+        )
+        return int(outcome) == 1
 
     async def delete_batch(self, task_ids: List[str]) -> int:
         """批量删除任务
@@ -716,34 +774,13 @@ class RedisTaskRepository(TaskRepository):
             return 0
 
         client = await self._get_client()
-        keys = [self._task_key(task_id) for task_id in task_ids]
-        raws = await client.mget(keys)
-
+        script = self._get_delete_script(client)
         pipe = client.pipeline()
-        deleted_count = 0
+        for task_id in task_ids:
+            script(keys=self._delete_keys(task_id), args=[task_id, ""], client=pipe)
 
-        for task_id, raw in zip(task_ids, raws):
-            if raw:
-                try:
-                    task_dict = json.loads(raw)
-                    status = task_dict.get("status")
-                    parent_task_id = task_dict.get("parent_task_id")
-                except (ValueError, TypeError):
-                    status = None
-                    parent_task_id = None
-                if status:
-                    # 从状态索引中移除
-                    pipe.srem(self._status_key(status), task_id)
-                if parent_task_id:
-                    pipe.srem(self._parent_key(parent_task_id), task_id)
-                deleted_count += 1
-            # 删除任务键与终态过期索引
-            pipe.delete(self._task_key(task_id))
-            pipe.zrem(self._expiry_key, task_id)
-            pipe.zrem(_SIGNAL_TIMEOUT_KEY, task_id)
-
-        await pipe.execute()
-        return deleted_count
+        outcomes = await pipe.execute()
+        return sum(1 for outcome in outcomes if int(outcome) == 1)
 
     async def delete_expired_terminal(
             self,
@@ -762,28 +799,20 @@ class RedisTaskRepository(TaskRepository):
         if not candidates:
             return []
 
-        raws = await client.mget([self._task_key(task_id) for task_id in candidates])
-        expired: List[str] = []
-        stale: List[str] = []
-        for task_id, raw in zip(candidates, raws):
-            if not raw:
-                stale.append(task_id)
-                continue
-            try:
-                status = json.loads(raw).get("status")
-            except (ValueError, TypeError):
-                status = None
-            if status not in _TERMINAL_STATUS_VALUES:
-                # 状态已被改回非终态（如手动重试）或数据损坏：清理索引即可
-                stale.append(task_id)
-                continue
-            expired.append(task_id)
+        script = self._get_delete_script(client)
+        pipe = client.pipeline()
+        for task_id in candidates:
+            script(keys=self._delete_keys(task_id),
+                   args=[task_id, _TERMINAL_STATUS_FILTER], client=pipe)
+        outcomes = await pipe.execute()
 
-        if expired:
-            await self.delete_batch(expired)
-        if stale:
-            await client.zrem(self._expiry_key, *stale)
-        return expired
+        # 脚本已顺带将「实体不存在」与「已被改回非终态」的候选摘出过期索引，
+        # 这里只需统计真正删掉的任务
+        return [
+            task_id
+            for task_id, outcome in zip(candidates, outcomes)
+            if int(outcome) == 1
+        ]
 
     async def list_by_status(self, status: TaskStatus, limit: int = 100, offset: int = 0) -> List[Task]:
         """按状态列出任务：一次 SMEMBERS + 一次 MGET，避免逐条 GET 的 N 次往返"""

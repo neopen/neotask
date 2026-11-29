@@ -774,3 +774,170 @@ class TestWorkerLockContention:
         args, kwargs = mock_queue_scheduler.push.await_args
         assert args[0] == "test_task"
         assert kwargs["delay"] > 0
+
+
+class TestExecuteTaskResourceCleanup:
+    """``_execute_task`` 的锁、看门狗与 worker 统计必须在全路径回收
+
+    回归场景：``_worker_stats.active_tasks`` 由调度循环自增，而收尾原来只覆盖
+    执行阶段。任务不存在、状态非 PENDING、锁被他人持有、``start_task`` 失败或
+    在 ``start_task`` 处被取消时，``active_tasks`` 只增不减、``is_busy`` 永久为真，
+    supervisor 会把空闲 worker 判成挂起反复重启；Redis 模式下看门狗还会持续续期，
+    让该任务在其它节点永久无法认领。
+    """
+
+    def _build_pool(self, mock_executor, mock_task_repo, mock_queue_scheduler,
+                    mock_event_bus, mock_lifecycle, lock_manager=None):
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            lock_manager=lock_manager,
+            enable_prefetch=False,
+        )
+        pool._semaphore = asyncio.Semaphore(1)
+        pool._worker_stats = {
+            0: WorkerStats(worker_id=0, active_tasks=1, is_busy=True)
+        }
+        return pool
+
+    @pytest.mark.asyncio
+    async def test_lock_contention_returns_worker_slot(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        monkeypatch.setattr("neotask.worker.pool.LOCK_CONTENTION_RETRIES", 0)
+        lock_manager = Mock()
+        lock_manager.acquire = AsyncMock(return_value=False)
+        lock_manager.release = AsyncMock(return_value=True)
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle, lock_manager,
+        )
+
+        await pool._execute_task(0, "test_task")
+
+        stats = pool._worker_stats[0]
+        assert stats.active_tasks == 0
+        assert stats.is_busy is False
+
+    @pytest.mark.asyncio
+    async def test_non_pending_task_returns_worker_slot(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle,
+    ):
+        stale = Mock(spec=Task)
+        stale.task_id = "test_task"
+        stale.status = TaskStatus.SUCCESS
+        mock_lifecycle.get_task = AsyncMock(return_value=stale)
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle,
+        )
+
+        await pool._execute_task(0, "test_task")
+
+        assert pool._worker_stats[0].active_tasks == 0
+        mock_lifecycle.start_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cancel_at_start_task_releases_lock_and_watchdog(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        created = []
+
+        class FakeWatchDog:
+            def __init__(self, lock, interval_ratio=0.3):
+                self.stopped = []
+                created.append(self)
+
+            async def start(self, key, ttl):
+                self.key = key
+
+            async def stop(self, key):
+                self.stopped.append(key)
+
+        monkeypatch.setattr("neotask.lock.watchdog.WatchDog", FakeWatchDog)
+        mock_lifecycle.start_task = AsyncMock(side_effect=asyncio.CancelledError())
+
+        lock_manager = Mock()
+        lock_manager.acquire = AsyncMock(return_value=True)
+        lock_manager.release = AsyncMock(return_value=True)
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle, lock_manager,
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await pool._execute_task(0, "test_task")
+
+        assert created and created[0].stopped == ["task:test_task"]
+        lock_manager.release.assert_awaited_once_with("task:test_task")
+        stats = pool._worker_stats[0]
+        assert stats.active_tasks == 0
+        assert stats.is_busy is False
+
+
+class TestDeadLetterCasGuard:
+    """终态 CAS 失败时不得投递死信
+
+    回归场景：多节点共享队列下同一任务可能被两个执行者先后处理，输掉 CAS 的一方
+    若仍投递死信并累加 ``failed_tasks``，会产生重复死信与统计漂移。
+    """
+
+    @pytest.mark.asyncio
+    async def test_exceeded_retries_skips_dead_letter_when_cas_lost(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle,
+    ):
+        pool = self._build_pool(mock_executor, mock_task_repo, mock_queue_scheduler,
+                               mock_event_bus, mock_lifecycle)
+        mock_lifecycle.fail_task = AsyncMock(return_value=False)
+        pool._send_to_dead_letter = AsyncMock(return_value=True)
+
+        await pool._handle_task_failure("test_task", "boom", 3, 0)
+
+        pool._send_to_dead_letter.assert_not_awaited()
+        assert pool._worker_stats[0].failed_tasks == 0
+
+    @pytest.mark.asyncio
+    async def test_requeue_rejected_skips_dead_letter_when_cas_lost(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle,
+    ):
+        pool = self._build_pool(mock_executor, mock_task_repo, mock_queue_scheduler,
+                               mock_event_bus, mock_lifecycle)
+        mock_queue_scheduler.push = AsyncMock(return_value=False)
+        mock_lifecycle.prepare_retry = AsyncMock(return_value=True)
+        mock_lifecycle.fail_task = AsyncMock(return_value=False)
+        pool._send_to_dead_letter = AsyncMock(return_value=True)
+
+        await pool._handle_task_failure("test_task", "boom", 0, 0)
+
+        pool._send_to_dead_letter.assert_not_awaited()
+        assert pool._worker_stats[0].failed_tasks == 0
+
+    def _build_pool(self, mock_executor, mock_task_repo, mock_queue_scheduler,
+                    mock_event_bus, mock_lifecycle, lock_manager=None):
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            lock_manager=lock_manager,
+            enable_prefetch=False,
+        )
+        pool._semaphore = asyncio.Semaphore(1)
+        pool._worker_stats = {
+            0: WorkerStats(worker_id=0, active_tasks=0, is_busy=False)
+        }
+        return pool

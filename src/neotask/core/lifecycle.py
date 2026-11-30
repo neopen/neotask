@@ -20,7 +20,7 @@ import time
 
 from collections import deque
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,
@@ -56,7 +56,10 @@ class _DeferredRunningWrite:
     - ``flush_task``：后台协程，终态写入前会先等待它结束，保证写入顺序
     """
 
-    __slots__ = ("task_obj", "done", "force", "persisted", "flush_task")
+    __slots__ = (
+        "active", "claimed", "done", "flush_task", "force", "persisted",
+        "task_obj",
+    )
 
     def __init__(self, task: Task, done: asyncio.Event):
         self.task_obj = task
@@ -64,6 +67,8 @@ class _DeferredRunningWrite:
         self.force = False
         self.persisted = False
         self.flush_task: Optional[asyncio.Task] = None
+        self.active = True
+        self.claimed = False
 
 
 class TaskLifecycleManager:
@@ -111,6 +116,7 @@ class TaskLifecycleManager:
         # 写回缓存：待批量落库的进度，task_id -> (progress, message)
         self._progress_flush_batch_interval = progress_flush_batch_interval
         self._pending_progress: Dict[str, Tuple[float, str]] = {}
+        self._progress_dirty: set = set()
         self._flusher_task: Optional[asyncio.Task] = None
         self._write_behind_enabled = False
         # 执行侧写入优化：RUNNING 状态延迟落库窗口（0 = 立即落库）
@@ -340,6 +346,8 @@ class TaskLifecycleManager:
         if not task_ids:
             return 0
 
+        for task_id in task_ids:
+            await self._discard_deferred_running(task_id)
         deleted = await self._task_repo.delete_batch(task_ids)
         await self._delete_checkpoints(task_ids)
         if self._cache_enabled:
@@ -377,6 +385,29 @@ class TaskLifecycleManager:
 
         if task and self._cache_enabled:
             with self._lock:
+                cached = self._cache.get(task_id)
+                deferred = self._deferred_running.get(task_id)
+                if (
+                    cached is not None
+                    and cached.status == TaskStatus.RUNNING
+                    and deferred is not None
+                    and not deferred.persisted
+                    and task.status == TaskStatus.PENDING
+                ):
+                    merged = self._shadow_task(cached)
+                    fields = (
+                        "data", "progress", "progress_message",
+                        "checkpoint_version", "estimated_cost", "cost_tracking",
+                    )
+                    if task_id in self._progress_dirty:
+                        fields = tuple(
+                            field for field in fields
+                            if field not in ("progress", "progress_message")
+                        )
+                    for field in fields:
+                        setattr(merged, field, getattr(task, field))
+                    self._cache[task_id] = merged
+                    return merged
                 self._cache[task_id] = task
 
         return task
@@ -455,20 +486,20 @@ class TaskLifecycleManager:
         if self._cache_enabled:
             self._cache_put(task_id, task)
 
-        if self._should_flush_progress(task_id, task.progress):
-            if self._write_behind_enabled:
-                # 写回模式：只记入待刷队列，由后台 flusher 合并落库
-                with self._lock:
-                    self._pending_progress[task_id] = (
-                        task.progress,
-                        task.progress_message,
-                    )
-            else:
-                await self._task_repo.update_progress(
-                    task_id,
+        should_flush = self._should_flush_progress(task_id, task.progress)
+        if self._write_behind_enabled:
+            with self._lock:
+                self._progress_dirty.add(task_id)
+                self._pending_progress[task_id] = (
                     task.progress,
-                    task.progress_message
+                    task.progress_message,
                 )
+        elif should_flush:
+            await self._task_repo.update_progress(
+                task_id,
+                task.progress,
+                task.progress_message
+            )
 
 
         await self._emit_event(
@@ -516,6 +547,7 @@ class TaskLifecycleManager:
         self._progress_flush_state.pop(task_id, None)
         with self._lock:
             self._pending_progress.pop(task_id, None)
+            self._progress_dirty.discard(task_id)
 
     def _cache_put(self, task_id: str, task: Task) -> None:
         """写入缓存，并在超出上限时优先淘汰已结束任务
@@ -622,7 +654,12 @@ class TaskLifecycleManager:
             self._pending_progress = {}
 
         try:
-            return await self._task_repo.update_progress_batch(batch)
+            written = await self._task_repo.update_progress_batch(batch)
+            with self._lock:
+                for task_id in batch:
+                    if task_id not in self._pending_progress:
+                        self._progress_dirty.discard(task_id)
+            return written
         except Exception:
             with self._lock:
                 for task_id, value in batch.items():
@@ -631,12 +668,49 @@ class TaskLifecycleManager:
 
     # ========== RUNNING 状态延迟落库（执行侧写入优化） ==========
 
-    def _defer_running_persist(self, task: Task) -> None:
+    async def _discard_deferred_running(self, task_id: str) -> None:
+        """作废旧延迟写并等待在途写入收尾，避免复用任务 ID 时串写"""
+        with self._lock:
+            handle = self._deferred_running.pop(task_id, None)
+            if handle is not None:
+                handle.active = False
+                handle.done.set()
+        if handle is not None and handle.flush_task is not None:
+            if not handle.flush_task.done():
+                try:
+                    await run_uninterruptibly(handle.flush_task)
+                except Exception as exc:
+                    warning(
+                        f"Wait deferred running write for {task_id} failed: {exc}"
+                    )
+
+    def _defer_running_persist(self, task: Task, claimed: bool = False) -> None:
         """把 RUNNING 状态放入延迟落库队列（需在事件循环内调用）"""
         handle = _DeferredRunningWrite(task, asyncio.Event())
+        handle.claimed = claimed
         handle.flush_task = asyncio.ensure_future(self._persist_running_later(handle))
         with self._lock:
             self._deferred_running[task.task_id] = handle
+
+    async def _persist_deferred_running(
+            self, handle: _DeferredRunningWrite
+    ) -> bool:
+        """按认领代际或状态 CAS 落库一条延迟 RUNNING。"""
+        task = handle.task_obj
+        if not handle.active or task.status != TaskStatus.RUNNING:
+            return False
+        if handle.claimed:
+            written = await self._task_repo.persist_claimed_start(task)
+        else:
+            written = await self._task_repo.save_fields_if_status(
+                task,
+                ("status", "node_id", "started_at", "queue_wait_ms"),
+                TaskStatus.PENDING,
+            )
+        handle.persisted = written
+        if not written:
+            self._cache_discard(task.task_id)
+        return written
 
     async def _persist_running_later(self, handle: _DeferredRunningWrite) -> None:
         """等待窗口结束，把仍处于 RUNNING 的任务状态落库
@@ -653,17 +727,7 @@ class TaskLifecycleManager:
             except asyncio.TimeoutError:
                 pass
 
-            if task.status != TaskStatus.RUNNING:
-                return
-            # 存储中仍是 PENDING：延迟窗口内状态可能已被其它实例改写（取消/超时）
-            written = await self._task_repo.save_fields_if_status(
-                task,
-                ("status", "node_id", "started_at", "queue_wait_ms"),
-                TaskStatus.PENDING,
-            )
-            handle.persisted = written
-            if not written:
-                self._cache_discard(task.task_id)
+            await self._persist_deferred_running(handle)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -722,7 +786,6 @@ class TaskLifecycleManager:
         """
         with self._lock:
             handles = list(self._deferred_running.values())
-            self._deferred_running.clear()
 
         flushed = 0
         for handle in handles:
@@ -734,7 +797,7 @@ class TaskLifecycleManager:
             if flush_task is not None:
                 try:
                     await asyncio.shield(flush_task)
-                    flushed += 1
+                    flushed += int(handle.persisted)
                     continue
                 except asyncio.CancelledError:
                     raise
@@ -745,20 +808,17 @@ class TaskLifecycleManager:
                     continue
 
             task = handle.task_obj
-            if task.status != TaskStatus.RUNNING:
+            if not handle.active or task.status != TaskStatus.RUNNING:
                 continue
             try:
-                written = await self._task_repo.save_fields_if_status(
-                    task,
-                    ("status", "node_id", "started_at", "queue_wait_ms"),
-                    TaskStatus.PENDING,
-                )
-                if written:
+                if await self._persist_deferred_running(handle):
                     flushed += 1
-                else:
-                    self._cache_discard(task.task_id)
             except Exception as exc:
                 warning(f"Flush running state for {task.task_id} failed: {exc}")
+            finally:
+                with self._lock:
+                    if self._deferred_running.get(task.task_id) is handle:
+                        self._deferred_running.pop(task.task_id, None)
 
         return flushed
 
@@ -807,10 +867,36 @@ class TaskLifecycleManager:
             self._cache_discard(task_id)
             return bool(queued)
 
+    async def _iter_unseen_status_tasks(
+            self, status: TaskStatus, batch_size: int
+    ) -> AsyncIterator[Task]:
+        """重复分页并去重，避免状态变化导致固定 offset 漏项"""
+        seen: set = set()
+        while True:
+            found_new = False
+            offset = 0
+            while True:
+                tasks = await self._task_repo.list_by_status(
+                    status, limit=batch_size, offset=offset
+                )
+                if not tasks:
+                    break
+                for task in tasks:
+                    if task.task_id in seen:
+                        continue
+                    seen.add(task.task_id)
+                    found_new = True
+                    yield task
+                if len(tasks) < batch_size:
+                    break
+                offset += len(tasks)
+            if not found_new:
+                return
+
     async def restore_pending_tasks(
             self,
             push: Callable[[str, int], Awaitable[bool]],
-            limit: int = 1000,
+            limit: Optional[int] = None,
             contains: Optional[Callable[[str], Awaitable[bool]]] = None,
     ) -> int:
         """把曾成功入队、当前仍为 PENDING 的任务重新入队
@@ -820,31 +906,26 @@ class TaskLifecycleManager:
 
         Args:
             push: 入队函数，签名为 ``(task_id, priority) -> Awaitable[bool]``
-            limit: 单次最多恢复的任务数量
+            limit: 最多恢复的任务数量；None 表示扫描全部可恢复任务
 
         Returns:
             成功恢复的任务数量
         """
+        if limit is not None and limit <= 0:
+            return 0
         restored = 0
-        offset = 0
-        while restored < limit:
-            tasks = await self._task_repo.list_by_status(
-                TaskStatus.PENDING, limit=limit, offset=offset
-            )
-            if not tasks:
-                break
-            for task in tasks:
-                if not task.restore_pending:
-                    continue
-                if contains is not None and await contains(task.task_id):
-                    continue
-                if await push(task.task_id, task.priority.value):
-                    restored += 1
-                    if restored >= limit:
-                        break
-            if contains is None or len(tasks) < limit:
-                break
-            offset += len(tasks)
+        batch_size = 1000 if limit is None else limit
+        async for task in self._iter_unseen_status_tasks(
+                TaskStatus.PENDING, batch_size
+        ):
+            if not task.restore_pending:
+                continue
+            if contains is not None and await contains(task.task_id):
+                continue
+            if await push(task.task_id, task.priority.value):
+                restored += 1
+                if limit is not None and restored >= limit:
+                    break
 
         if restored:
             info(f"Restored {restored} pending task(s) into queue")
@@ -891,68 +972,63 @@ class TaskLifecycleManager:
             self,
             push: Callable[[str, int], Awaitable[bool]],
             contains: Optional[Callable[[str], Awaitable[bool]]] = None,
-            limit: int = 1000,
+            limit: Optional[int] = None,
     ) -> int:
         """只恢复可确认已退出的本机节点任务，未知节点一律保持 RUNNING"""
+        if limit is not None and limit <= 0:
+            return 0
         restored = 0
-        offset = 0
-        while restored < limit:
-            tasks = await self._task_repo.list_by_status(
-                TaskStatus.RUNNING, limit=limit, offset=offset
-            )
-            if not tasks:
-                break
-            recovered_this_page = 0
-            for task in tasks:
-                if not self._is_abandoned_local_node(task.node_id):
-                    continue
-                async def _restore_task(task: Task = task) -> bool:
-                    original_node_id = task.node_id
-                    original_started_at = task.started_at
-                    original_error = task.error
-                    task.status = TaskStatus.PENDING
-                    task.node_id = ""
-                    task.started_at = None
-                    task.error = "Recovered after executor process exited"
-                    if not await self._task_repo.save_fields_if_status(
-                            task,
-                            ("status", "node_id", "started_at", "error"),
-                            TaskStatus.RUNNING,
-                    ):
-                        return False
-                    try:
-                        already_queued = (
-                            contains is not None and await contains(task.task_id)
-                        )
-                        if already_queued or await push(task.task_id, task.priority.value):
-                            return True
-                        raise RuntimeError("queue full or disabled")
-                    except BaseException as exc:
-                        if isinstance(exc, Exception):
-                            warning(
-                                f"Failed to requeue abandoned task {task.task_id}: {exc}"
-                            )
-                        task.status = TaskStatus.RUNNING
-                        task.node_id = original_node_id
-                        task.started_at = original_started_at
-                        task.error = original_error
-                        await self._task_repo.save_fields_if_status(
-                            task,
-                            ("status", "node_id", "started_at", "error"),
-                            TaskStatus.PENDING,
-                        )
-                        raise
-
+        batch_size = 1000 if limit is None else limit
+        async for task in self._iter_unseen_status_tasks(
+                TaskStatus.RUNNING, batch_size
+        ):
+            if not self._is_abandoned_local_node(task.node_id):
+                continue
+            async def _restore_task(task: Task = task) -> bool:
+                original_node_id = task.node_id
+                original_started_at = task.started_at
+                original_error = task.error
+                task.status = TaskStatus.PENDING
+                task.node_id = ""
+                task.started_at = None
+                task.error = "Recovered after executor process exited"
+                if not await self._task_repo.save_fields_if_status(
+                        task,
+                        ("status", "node_id", "started_at", "error"),
+                        TaskStatus.RUNNING,
+                ):
+                    return False
                 try:
-                    recovered = await run_uninterruptibly(_restore_task())
-                except Exception:
-                    continue
-                if recovered:
-                    restored += 1
-                    recovered_this_page += 1
-                    if restored >= limit:
-                        break
-            offset = 0 if recovered_this_page else offset + len(tasks)
+                    already_queued = (
+                        contains is not None and await contains(task.task_id)
+                    )
+                    if already_queued or await push(task.task_id, task.priority.value):
+                        return True
+                    raise RuntimeError("queue full or disabled")
+                except BaseException as exc:
+                    if isinstance(exc, Exception):
+                        warning(
+                            f"Failed to requeue abandoned task {task.task_id}: {exc}"
+                        )
+                    task.status = TaskStatus.RUNNING
+                    task.node_id = original_node_id
+                    task.started_at = original_started_at
+                    task.error = original_error
+                    await self._task_repo.save_fields_if_status(
+                        task,
+                        ("status", "node_id", "started_at", "error"),
+                        TaskStatus.PENDING,
+                    )
+                    raise
+
+            try:
+                recovered = await run_uninterruptibly(_restore_task())
+            except Exception:
+                continue
+            if recovered:
+                restored += 1
+                if limit is not None and restored >= limit:
+                    break
 
         if restored:
             info(f"Restored {restored} abandoned running task(s) into queue")
@@ -971,11 +1047,20 @@ class TaskLifecycleManager:
 
         shadow = self._shadow_task(task)
         shadow.start(node_id)
+        claimed: Optional[bool] = None
         if self._running_persist_delay > 0:
-            # 延迟窗口内完成的任务只需写一次终态，先只更新内存
-            self._defer_running_persist(shadow)
+            claimed = await self._task_repo.claim_start(task_id, node_id)
+        if claimed is False:
+            self._cache_discard(task_id)
+            warning(
+                f"Cannot start task {task_id}: "
+                "already claimed by another executor"
+            )
+            return False
+        if claimed:
+            self._defer_running_persist(shadow, claimed=True)
         else:
-            # 只更新状态相关字段：data 等不可变字段无需重写
+            # 无独立认领能力的后端必须立即 CAS，不能只凭本地缓存放行。
             try:
                 started = await self._task_repo.save_fields_if_status(
                     shadow,
@@ -1406,7 +1491,10 @@ class TaskLifecycleManager:
         expected = await self._running_origin(task_id, TaskStatus.RUNNING)
 
         shadow = self._shadow_task(task)
-        fields = ["status", "started_at", "completed_at", "result", "progress", "duration_ms"]
+        fields = [
+            "status", "node_id", "started_at", "queue_wait_ms",
+            "completed_at", "result", "progress", "duration_ms",
+        ]
         if cost:
             self._merge_cost(shadow, cost)
             fields.extend(("estimated_cost", "cost_tracking"))
@@ -1501,7 +1589,10 @@ class TaskLifecycleManager:
         old_status = task.status
         expected = await self._running_origin(task_id, old_status)
         shadow = self._shadow_task(task)
-        fields = ["status", "started_at", "error", "completed_at", "failure_reason", "duration_ms"]
+        fields = [
+            "status", "node_id", "started_at", "queue_wait_ms", "error",
+            "completed_at", "failure_reason", "duration_ms",
+        ]
         if cost:
             self._merge_cost(shadow, cost)
             fields.extend(("estimated_cost", "cost_tracking"))
@@ -1560,7 +1651,10 @@ class TaskLifecycleManager:
         shadow.cancel()
         if not await self._task_repo.save_fields_if_status(
                 shadow,
-                ("status", "started_at", "completed_at", "duration_ms"),
+                (
+                    "status", "node_id", "started_at", "queue_wait_ms",
+                    "completed_at", "duration_ms",
+                ),
                 expected,
         ):
             self._cache_discard(task_id)
@@ -1684,6 +1778,7 @@ class TaskLifecycleManager:
 
     async def delete_task(self, task_id: str) -> bool:
         """删除任务"""
+        await self._discard_deferred_running(task_id)
         await self._task_repo.delete(task_id)
         await self._delete_checkpoints([task_id])
         self._clear_progress_flush(task_id)

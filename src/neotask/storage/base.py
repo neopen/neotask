@@ -222,6 +222,20 @@ class TaskRepository(ABC):
         """把状态统一成存储使用的小写值"""
         return status.value if isinstance(status, TaskStatus) else str(status)
 
+    async def claim_start(
+            self, task_id: str, node_id: str
+    ) -> Optional[bool]:
+        """原子认领 PENDING 任务；None 表示后端不支持独立认领。"""
+        return None
+
+    async def persist_claimed_start(self, task: Task) -> bool:
+        """仅由当前认领者落库 RUNNING，防止任务删除后串写复用 ID。"""
+        return await self.save_fields_if_status(
+            task,
+            ("status", "node_id", "started_at", "queue_wait_ms"),
+            TaskStatus.PENDING,
+        )
+
     async def save_fields_if_status(
             self,
             task: Task,

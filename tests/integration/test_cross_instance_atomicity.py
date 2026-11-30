@@ -77,6 +77,27 @@ async def two_nodes(tmp_path):
             await node.close()
 
 
+async def test_deferred_start_has_single_winner(two_nodes):
+    """延迟落库不能绕过 PENDING CAS，两个实例只能有一个开始执行"""
+    first, second = two_nodes
+    first.lifecycle._running_persist_delay = 1.0
+    second.lifecycle._running_persist_delay = 1.0
+
+    task = await first.lifecycle.create_task(data={"job": "deferred-start"})
+    await second.lifecycle.get_task(task.task_id)
+
+    results = await asyncio.gather(
+        first.lifecycle.start_task(task.task_id, "node-a"),
+        second.lifecycle.start_task(task.task_id, "node-b"),
+    )
+
+    assert sum(results) == 1
+    stored = await second.repo.get(task.task_id)
+    assert stored.status == TaskStatus.RUNNING
+    assert stored.node_id == ("node-a" if results[0] else "node-b")
+    assert await _wait_total([first, second], EventType.STARTED, 1) == 1
+
+
 async def test_stale_instance_cannot_suspend_finished_task(two_nodes):
     """A 已完成的任务，B 用陈旧的 RUNNING 缓存挂起必须失败（SUCCESS 不被覆盖）"""
     first, second = two_nodes

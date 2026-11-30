@@ -39,6 +39,7 @@ class MemoryTaskRepository(TaskRepository):
 
     def __init__(self):
         self._tasks: Dict[str, Task] = {}
+        self._start_claims: Dict[str, Task] = {}
         # 仓储可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁
         self._lock = threading.Lock()
 
@@ -50,6 +51,8 @@ class MemoryTaskRepository(TaskRepository):
         """
         with self._lock:
             self._tasks[task.task_id] = task.clone()
+            if task.status != TaskStatus.PENDING:
+                self._start_claims.pop(task.task_id, None)
             debug(f"Task {task.task_id} saved to memory repository")
 
     async def save_batch(self, tasks: List[Task]) -> List[str]:
@@ -81,18 +84,69 @@ class MemoryTaskRepository(TaskRepository):
             self._tasks[task.task_id] = task.clone()
         return True
 
+    async def claim_start(self, task_id: str, node_id: str) -> bool:
+        """在共享仓储锁内认领任务，供延迟落库模式排除重复执行者。"""
+        with self._lock:
+            stored = self._tasks.get(task_id)
+            if stored is None or stored.status != TaskStatus.PENDING:
+                return False
+            if task_id in self._start_claims:
+                return False
+            claim = stored.clone()
+            claim.node_id = node_id
+            self._start_claims[task_id] = claim
+            return True
+
+    async def persist_claimed_start(self, task: Task) -> bool:
+        """认领与写入共用仓储锁，并校验任务代际和执行者。"""
+        with self._lock:
+            stored = self._tasks.get(task.task_id)
+            claim = self._start_claims.get(task.task_id)
+            if (
+                stored is None
+                or stored.status != TaskStatus.PENDING
+                or claim is None
+                or claim.created_at != stored.created_at
+                or claim.node_id != task.node_id
+            ):
+                return False
+            stored.status = TaskStatus.RUNNING
+            stored.node_id = task.node_id
+            stored.started_at = task.started_at
+            stored.queue_wait_ms = task.queue_wait_ms
+            self._start_claims.pop(task.task_id, None)
+            self._tasks[task.task_id] = stored.clone()
+            return True
+
+    async def save_fields(self, task: Task, fields: Iterable[str]) -> bool:
+        """只合并指定字段，避免字段更新顺带写入本地执行状态"""
+        field_names = tuple(fields)
+        with self._lock:
+            stored = self._tasks.get(task.task_id)
+            if stored is None:
+                return False
+            for field in field_names:
+                setattr(stored, field, getattr(task, field))
+            if "status" in field_names or stored.status != TaskStatus.PENDING:
+                self._start_claims.pop(task.task_id, None)
+            self._tasks[task.task_id] = stored.clone()
+        return True
+
     async def save_fields_if_status(
             self, task: Task, fields: Iterable[str], expected
     ) -> bool:
         """状态 CAS：在锁内比较当前状态，只合并请求字段"""
         expected_value = self._status_value(expected)
+        field_names = tuple(fields)
         with self._lock:
             stored = self._tasks.get(task.task_id)
             if stored is None or stored.status.value != expected_value:
                 return False
-            for field in fields:
+            for field in field_names:
                 setattr(stored, field, getattr(task, field))
             self._tasks[task.task_id] = stored.clone()
+            if "status" in field_names or stored.status != TaskStatus.PENDING:
+                self._start_claims.pop(task.task_id, None)
             return True
 
     async def get(self, task_id: str) -> Optional[Task]:
@@ -126,6 +180,7 @@ class MemoryTaskRepository(TaskRepository):
         with self._lock:
             if task_id in self._tasks:
                 del self._tasks[task_id]
+                self._start_claims.pop(task_id, None)
                 debug(f"Task {task_id} deleted from memory repository")
                 return True
             warning(f"Task {task_id} not found for deletion")
@@ -263,6 +318,7 @@ class MemoryTaskRepository(TaskRepository):
                 warning(f"Task {task_id} not found for status update")
                 return False
             task.status = status
+            self._start_claims.pop(task_id, None)
             for key, value in kwargs.items():
                 if hasattr(task, key):
                     setattr(task, key, value)
@@ -284,6 +340,7 @@ class MemoryTaskRepository(TaskRepository):
                 task = self._tasks.get(task_id)
                 if task:
                     task.status = status
+                    self._start_claims.pop(task_id, None)
                     for key, value in kwargs.items():
                         if hasattr(task, key):
                             setattr(task, key, value)
@@ -297,6 +354,7 @@ class MemoryTaskRepository(TaskRepository):
             for task_id in task_ids:
                 if task_id in self._tasks:
                     del self._tasks[task_id]
+                    self._start_claims.pop(task_id, None)
                     deleted += 1
             return deleted
 

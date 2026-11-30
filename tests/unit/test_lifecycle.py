@@ -31,6 +31,29 @@ def get_utc_now():
 
 
 class TestPendingRestoreContract:
+    async def test_zero_limit_restores_nothing(self, monkeypatch):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        await repo.save(Task(task_id="pending", data={}))
+        await repo.save(Task(
+            task_id="abandoned", data={},
+            status=TaskStatus.RUNNING, node_id="dead-node",
+        ))
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        monkeypatch.setattr(
+            manager, "_is_abandoned_local_node", lambda node_id: True
+        )
+        assert await manager.restore_pending_tasks(push, limit=0) == 0
+        assert await manager.restore_abandoned_running_tasks(
+            push, limit=0
+        ) == 0
+        assert pushed == []
+
     async def test_restore_skips_tasks_never_enqueued(self):
         manager = TaskLifecycleManager(MemoryTaskRepository())
         restorable = await manager.create_task({"kind": "queued"})
@@ -46,6 +69,82 @@ class TestPendingRestoreContract:
         assert await manager.restore_pending_tasks(push) == 1
         assert pushed == [restorable.task_id]
         assert (await manager.get_task(explicit.task_id)).restore_pending is False
+
+    async def test_restore_scans_beyond_default_page_size(self):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        tasks = [
+            Task(task_id=f"restore-{index}", data={"index": index})
+            for index in range(1005)
+        ]
+        await repo.save_batch(tasks)
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        assert await manager.restore_pending_tasks(push) == 1005
+        assert len(set(pushed)) == 1005
+
+    async def test_restore_does_not_skip_shifted_page(self, monkeypatch):
+        """分页间任务状态变化时，固定 offset 不得漏掉边界任务"""
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        tasks = [
+            Task(task_id=f"restore-{index}", data={"index": index})
+            for index in range(1005)
+        ]
+        await repo.save_batch(tasks)
+        original_list = repo.list_by_status
+        calls = 0
+
+        async def shifting_list(status, limit=100, offset=0):
+            nonlocal calls
+            calls += 1
+            page = await original_list(status, limit=limit, offset=offset)
+            if calls == 1 and page:
+                page[0].status = TaskStatus.RUNNING
+                await repo.save(page[0])
+            return page
+
+        monkeypatch.setattr(repo, "list_by_status", shifting_list)
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        assert await manager.restore_pending_tasks(push) == 1005
+        assert len(set(pushed)) == 1005
+        assert "restore-1000" in pushed
+
+    async def test_abandoned_restore_scans_beyond_default_page_size(
+            self, monkeypatch
+    ):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        tasks = [
+            Task(
+                task_id=f"abandoned-{index}",
+                data={"index": index},
+                status=TaskStatus.RUNNING,
+                node_id="dead-node",
+            )
+            for index in range(1005)
+        ]
+        await repo.save_batch(tasks)
+        monkeypatch.setattr(
+            manager, "_is_abandoned_local_node", lambda node_id: True
+        )
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        assert await manager.restore_abandoned_running_tasks(push) == 1005
+        assert len(set(pushed)) == 1005
 
     async def test_failed_explicit_enqueue_keeps_restore_disabled(self):
         manager = TaskLifecycleManager(MemoryTaskRepository())

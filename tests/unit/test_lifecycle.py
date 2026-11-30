@@ -30,6 +30,191 @@ def get_utc_now():
     return datetime.now(timezone.utc)
 
 
+class TestPendingRestoreContract:
+    async def test_zero_limit_restores_nothing(self, monkeypatch):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        await repo.save(Task(task_id="pending", data={}))
+        await repo.save(Task(
+            task_id="abandoned", data={},
+            status=TaskStatus.RUNNING, node_id="dead-node",
+        ))
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        monkeypatch.setattr(
+            manager, "_is_abandoned_local_node", lambda node_id: True
+        )
+        assert await manager.restore_pending_tasks(push, limit=0) == 0
+        assert await manager.restore_abandoned_running_tasks(
+            push, limit=0
+        ) == 0
+        assert pushed == []
+
+    async def test_restore_skips_tasks_never_enqueued(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        restorable = await manager.create_task({"kind": "queued"})
+        explicit = await manager.create_task(
+            {"kind": "explicit"}, restore_pending=False
+        )
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        assert await manager.restore_pending_tasks(push) == 1
+        assert pushed == [restorable.task_id]
+        assert (await manager.get_task(explicit.task_id)).restore_pending is False
+
+    async def test_restore_scans_beyond_default_page_size(self):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        tasks = [
+            Task(task_id=f"restore-{index}", data={"index": index})
+            for index in range(1005)
+        ]
+        await repo.save_batch(tasks)
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        assert await manager.restore_pending_tasks(push) == 1005
+        assert len(set(pushed)) == 1005
+
+    async def test_restore_does_not_skip_shifted_page(self, monkeypatch):
+        """分页间任务状态变化时，固定 offset 不得漏掉边界任务"""
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        tasks = [
+            Task(task_id=f"restore-{index}", data={"index": index})
+            for index in range(1005)
+        ]
+        await repo.save_batch(tasks)
+        original_list = repo.list_by_status
+        calls = 0
+
+        async def shifting_list(status, limit=100, offset=0):
+            nonlocal calls
+            calls += 1
+            page = await original_list(status, limit=limit, offset=offset)
+            if calls == 1 and page:
+                page[0].status = TaskStatus.RUNNING
+                await repo.save(page[0])
+            return page
+
+        monkeypatch.setattr(repo, "list_by_status", shifting_list)
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        assert await manager.restore_pending_tasks(push) == 1005
+        assert len(set(pushed)) == 1005
+        assert "restore-1000" in pushed
+
+    async def test_abandoned_restore_scans_beyond_default_page_size(
+            self, monkeypatch
+    ):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        tasks = [
+            Task(
+                task_id=f"abandoned-{index}",
+                data={"index": index},
+                status=TaskStatus.RUNNING,
+                node_id="dead-node",
+            )
+            for index in range(1005)
+        ]
+        await repo.save_batch(tasks)
+        monkeypatch.setattr(
+            manager, "_is_abandoned_local_node", lambda node_id: True
+        )
+        pushed = []
+
+        async def push(task_id, priority):
+            pushed.append(task_id)
+            return True
+
+        assert await manager.restore_abandoned_running_tasks(push) == 1005
+        assert len(set(pushed)) == 1005
+
+    async def test_failed_explicit_enqueue_keeps_restore_disabled(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        task = await manager.create_task({}, restore_pending=False)
+
+        async def reject(task_id, priority, delay):
+            return False
+
+        assert await manager.enqueue_pending_task(
+            task.task_id, task.priority.value, 0, 1, reject
+        ) is False
+        assert (await manager.get_task(task.task_id)).restore_pending is False
+
+        async def accept(task_id, priority, delay):
+            return True
+
+        assert await manager.enqueue_pending_task(
+            task.task_id, task.priority.value, 0, 1, accept
+        ) is True
+        assert (await manager.get_task(task.task_id)).restore_pending is True
+    async def test_concurrent_enqueue_failure_cannot_undo_success(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        task = await manager.create_task({}, restore_pending=False)
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        calls = 0
+
+        async def push(task_id, priority, delay):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_started.set()
+                await release_first.wait()
+                return False
+            return True
+
+        first = asyncio.create_task(manager.enqueue_pending_task(
+            task.task_id, task.priority.value, 0, 1, push
+        ))
+        await first_started.wait()
+        second = asyncio.create_task(manager.enqueue_pending_task(
+            task.task_id, task.priority.value, 0, 1, push
+        ))
+        await asyncio.sleep(0)
+        assert calls == 1
+        release_first.set()
+        assert await asyncio.gather(first, second) == [False, True]
+        assert (await manager.get_task(task.task_id)).restore_pending is True
+
+    async def test_atomic_enqueue_does_not_restore_stale_cache(self, monkeypatch):
+        repo = MemoryTaskRepository()
+        manager = TaskLifecycleManager(repo)
+        task = await manager.create_task({}, restore_pending=False)
+
+        async def finish_before_return(task_id, priority, delay, max_size):
+            current = await repo.get(task_id)
+            current.status = TaskStatus.SUCCESS
+            current.result = {"done": True}
+            await repo.save(current)
+            return True
+
+        monkeypatch.setattr(repo, "mark_restorable_and_enqueue", finish_before_return)
+        assert await manager.enqueue_pending_task(
+            task.task_id, task.priority.value, 0, 1, None
+        ) is True
+        cached = await manager.get_task(task.task_id)
+        assert cached.status == TaskStatus.SUCCESS
+        assert cached.result == {"done": True}
+
+
 # ========== 基础功能测试 ==========
 
 class TestLifecycleBasic:

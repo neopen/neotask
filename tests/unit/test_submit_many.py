@@ -8,10 +8,12 @@ See LICENSE File For Details.
 """
 
 import os
+from uuid import uuid4
 
 import pytest
 
 from neotask.api.task_pool import TaskPool, TaskPoolConfig
+from neotask.common.constants import redis_key
 from neotask.common.exceptions import BatchSubmitError, QueueFullError
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.queue.queue_scheduler import QueueScheduler
@@ -457,6 +459,74 @@ class TestSubmitBatchAtomic:
         finally:
             pool.shutdown(graceful=False)
 
+    @pytest.mark.asyncio
+    async def test_queue_scheduler_atomic_batch_rejects_whole_batch(self):
+        scheduler = QueueScheduler(queue_repo=None, max_size=2)
+        assert await scheduler.push("existing", TaskPriority.NORMAL.value)
+        assert await scheduler.push_batch_all_or_nothing([
+            ("new-0", TaskPriority.NORMAL.value, 0),
+            ("new-1", TaskPriority.NORMAL.value, 0),
+        ]) is False
+        assert await scheduler.size() == 1
+        assert await scheduler.contains("existing") is True
+        assert await scheduler.contains("new-0") is False
+        assert await scheduler.contains("new-1") is False
+
+    @pytest.mark.asyncio
+    async def test_sqlite_atomic_batch_capacity_is_one_transaction(self, tmp_path):
+        repo = SQLiteQueueRepository(str(tmp_path / "batch-atomic.db"))
+        try:
+            await repo.push("existing", TaskPriority.NORMAL.value)
+            assert await repo.push_batch_all_or_nothing([
+                ("new-0", TaskPriority.NORMAL.value, 0),
+                ("new-1", TaskPriority.NORMAL.value, 0),
+            ], 2) is False
+            assert await repo.size() == 1
+            assert await repo.contains("new-0") is False
+            assert await repo.contains("new-1") is False
+        finally:
+            await repo.close()
+
+    @pytest.mark.asyncio
+    async def test_redis_atomic_batch_capacity_is_one_script(self):
+        redis_lib = pytest.importorskip("redis")
+        from neotask.storage.redis import RedisQueueRepository
+
+        redis_url = os.environ.get(
+            "NEOTASK_TEST_REDIS_URL", "redis://127.0.0.1:6379/3"
+        )
+        client = redis_lib.Redis.from_url(redis_url, decode_responses=True)
+        try:
+            client.ping()
+        except Exception as exc:
+            pytest.skip(f"redis unavailable: {exc}")
+        finally:
+            client.close()
+
+        repo = RedisQueueRepository(redis_url)
+        namespace = f"test:atomic-batch-{uuid4().hex}"
+        repo._queue_key = redis_key(f"{namespace}:priority")
+        repo._delayed_key = redis_key(f"{namespace}:delayed")
+        repo._delayed_priority_key = redis_key(f"{namespace}:delayed-priorities")
+        ids = [f"atomic-{uuid4().hex}" for _ in range(3)]
+        try:
+            await repo.push(ids[0], TaskPriority.NORMAL.value)
+            assert await repo.push_batch_all_or_nothing([
+                (ids[1], TaskPriority.NORMAL.value, 0),
+                (ids[2], TaskPriority.NORMAL.value, 0),
+            ], 2) is False
+            assert await repo.size() == 1
+            assert await repo.contains(ids[1]) is False
+            assert await repo.contains(ids[2]) is False
+        finally:
+            client = await repo._get_client()
+            await client.delete(
+                repo._queue_key,
+                repo._delayed_key,
+                repo._delayed_priority_key,
+            )
+            await repo.close()
+
     def test_atomic_batch_rolls_back_on_capacity_rejection(self):
         config = TaskPoolConfig.memory()
         config.queue_max_size = 1
@@ -470,6 +540,51 @@ class TestSubmitBatchAtomic:
             assert pool._run_coroutine(
                 pool._task_repo.list_by_status(TaskStatus.PENDING, limit=10)
             ) == []
+        finally:
+            pool.shutdown(graceful=False)
+    def test_capacity_race_never_executes_rejected_batch(self, tmp_path):
+        config = TaskPoolConfig.sqlite(str(tmp_path / "batch-race.db"))
+        config.queue_max_size = 2
+        config.worker_concurrency = 1
+        config.prefetch_size = 1
+        config.enable_terminal_cleanup = False
+        executed = []
+
+        async def execute(data):
+            executed.append(data["marker"])
+            return data
+
+        pool = TaskPool(executor=execute, config=config)
+        pool.start()
+        pool.pause()
+        task_repo = pool._task_repo
+        original = task_repo.save_batch_if_absent_and_enqueue
+        injected = False
+
+        async def racing_push(tasks, max_size, all_or_nothing=True):
+            nonlocal injected
+            if not injected:
+                injected = True
+                await pool.submit_async(
+                    {"marker": "competitor"}, task_id="competitor-001"
+                )
+            return await original(tasks, max_size, all_or_nothing)
+
+        task_repo.save_batch_if_absent_and_enqueue = racing_push
+        try:
+            with pytest.raises(BatchSubmitError, match="no tasks were enqueued"):
+                pool.submit_batch([
+                    {"marker": "batch-0"},
+                    {"marker": "batch-1"},
+                ])
+            pool.resume()
+            pool.wait_for_result("competitor-001", timeout=10)
+            pending = pool._run_coroutine(
+                pool._task_repo.list_by_status(TaskStatus.PENDING, limit=10)
+            )
+            assert pending == []
+            assert pool._run_coroutine(pool._queue_scheduler.size()) == 0
+            assert executed == ["competitor"]
         finally:
             pool.shutdown(graceful=False)
 

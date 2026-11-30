@@ -223,10 +223,22 @@ timeline
                            : Crash Recovery & Shutdown Matrix
 
     section v1.5
-        Dedupe & Group Limits : Slot-Scoped Periodic Task ID
-                              : Cross-Instance Cron Dedupe
+        Single-Node Dedupe & Group Limits : Slot-Scoped Periodic Task ID
+                              : Restart / Replay Dedupe
                               : Group Concurrency Cap
                               : Token-Bucket Rate Limit
+
+    section v1.6
+        Reliable Local Events : Durable Event Outbox
+                              : Atomic Event Persistence
+                              : Terminal Event Replay
+                              : Local Retry & Dead Letter
+
+    section v1.7
+        Idempotent & Structured Tasks : Business Idempotency Key
+                                       : Metadata Queries & Batch IDs
+                                       : Per-Task Retry & Timeout
+                                       : Structured Errors & Parallel Wait
 
     section v2.0
         NeoFlow Execution Plane: Task Consumer (pull)
@@ -505,10 +517,13 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   tasks and periodic/cron schedules are **not** fired during shutdown — cancel
   periodic schedules first (`cancel_periodic`) or use `graceful=False` for an
   immediate return.
-- **Crash / restart recovery**: auto-recovery re-runs tasks that were already
-  **enqueued** (their ids live in the persisted queue). A record created only via
-  `create_pending_task()` and never pushed through `enqueue_task()` is not part
-  of the queue, so it will **not** auto-run after a restart — enqueue it explicitly.
+- **Crash / restart recovery**: auto-recovery re-runs tasks that were successfully
+  **enqueued**, including `PENDING` records already popped by a prefetcher when the
+  process crashed. A record created only via `create_pending_task()` and never
+  pushed through `enqueue_task()` will **not** auto-run after a restart — enqueue it
+  explicitly. Historical `PENDING` rows in older SQLite databases default to
+  recoverable; before upgrading, use the migration script to add the column and
+  set `restore_pending=0` on records that must remain unqueued.
 - **Upgrading a 1.0.x SQLite database**: new columns and the
   `task_checkpoints` table are created during `start()` (concurrent-start safe);
   startup failures are raised immediately instead of surfacing on the first task.

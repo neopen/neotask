@@ -87,16 +87,20 @@ class TaskDispatcher:
                 node_id=self._node_id,
                 ttl=ttl,
                 parent_task_id=parent_task_id,
+                restore_pending=False,
             )
             await self._lifecycle.apply_checkpoint_resume(task)
-            if delay > 0:
-                queued = await self._queue.schedule_delayed(
-                    task.task_id, task.priority.value, delay
+            queued = False
+            if not self._queue.is_disabled:
+                queued = await self._lifecycle.enqueue_pending_task(
+                    task.task_id,
+                    task.priority.value,
+                    delay,
+                    self._queue.max_size,
+                    self._queue.push,
                 )
-            elif self._queue.is_disabled:
-                queued = False
-            else:
-                queued = await self._queue.push(task.task_id, task.priority.value)
+                if queued:
+                    self._queue.notify_tasks_available()
 
         # 创建任务并入队：即时任务优先走「存储层原子创建 + 入队」快路径
         # （Redis 用单条 Lua，提交只需 1 次跨 loop 往返）
@@ -108,10 +112,19 @@ class TaskDispatcher:
                 node_id=self._node_id,
                 ttl=ttl,
                 parent_task_id=parent_task_id,
+                restore_pending=False,
             )
-            queued = await self._queue.schedule_delayed(
-                task.task_id, task.priority.value, delay
-            )
+            queued = False
+            if not self._queue.is_disabled:
+                queued = await self._lifecycle.enqueue_pending_task(
+                    task.task_id,
+                    task.priority.value,
+                    delay,
+                    self._queue.max_size,
+                    self._queue.push,
+                )
+                if queued:
+                    self._queue.notify_tasks_available()
         else:
             if self._queue.is_disabled:
                 # 队列已禁用：Redis 原子脚本无法感知该状态，走普通创建后统一失败处理
@@ -122,6 +135,7 @@ class TaskDispatcher:
                     node_id=self._node_id,
                     ttl=ttl,
                     parent_task_id=parent_task_id,
+                    restore_pending=False,
                 )
                 queued = False
             else:
@@ -133,10 +147,9 @@ class TaskDispatcher:
                     node_id=self._node_id,
                     ttl=ttl,
                     parent_task_id=parent_task_id,
+                    push=self._queue.push,
                 )
-                if queued is None:
-                    # 后端不支持合并（memory）：按原两步流程入队
-                    queued = await self._queue.push(task.task_id, task.priority.value)
+        task.restore_pending = bool(queued)
 
         if not queued:
             reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
@@ -149,6 +162,7 @@ class TaskDispatcher:
 
         if is_debug_enabled():
             debug(f"Task {task.task_id} dispatched successfully")
+        self._queue.notify_tasks_available()
         return task.task_id
 
     async def dispatch_batch(
@@ -186,8 +200,8 @@ class TaskDispatcher:
         实现要点：
         1. 先按队列剩余容量预检（``partial_on_error=True`` 时只提交容量允许的部分）
         2. 任务记录一次性写入（SQLite 单事务 / Memory 全量构造后一次写入）
-        3. 入队同样批量写入；默认模式下若仍有任务被拒，则撤销已入队任务并
-           删除已写入记录，保证调用方看不到半批数据
+        3. 默认模式使用存储层全有或全无入队；部分模式按实际入队结果删除
+           未入队记录，并返回成功/失败明细
         """
         if not items:
             return BatchSubmitResult() if partial_on_error else []
@@ -196,6 +210,18 @@ class TaskDispatcher:
         reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
 
         result = BatchSubmitResult()
+        if self._queue.is_disabled:
+            if not partial_on_error:
+                raise BatchSubmitError(
+                    "Batch submit aborted: queue is disabled",
+                    index=-1,
+                    cause=QueueFullError(self._queue.max_size),
+                )
+            result.failed = [
+                {"index": index, "data": data, "error": reason}
+                for index, data in enumerate(items)
+            ]
+            return result
         remaining = self._queue.max_size - await self._queue.size()
         allowed_items = items
         if remaining < len(items):
@@ -215,15 +241,38 @@ class TaskDispatcher:
         if not allowed_items:
             return result
 
+        task_ids: List[str] = []
         try:
             tasks = self._lifecycle.build_tasks(
                 data_list=allowed_items,
                 priority=priority_enum,
                 node_id=self._node_id,
                 ttl=ttl,
+                restore_pending=False,
             )
-            task_ids = await self._lifecycle.persist_tasks(tasks)
+            outcome = await self._lifecycle.persist_tasks_and_enqueue(
+                tasks, self._queue.max_size,
+                all_or_nothing=not partial_on_error,
+            )
+            if outcome is None:
+                task_ids = await self._lifecycle.persist_tasks(tasks)
+                if not partial_on_error:
+                    queued = await self._queue.push_batch_all_or_nothing(
+                        [(task_id, priority_enum.value, 0) for task_id in task_ids]
+                    )
+                    queue_results = [bool(queued)] * len(task_ids)
+                else:
+                    queue_results = await self._queue.push_batch(
+                        [(task_id, priority_enum.value, 0) for task_id in task_ids]
+                    )
+                await self._lifecycle.mark_tasks_restorable([
+                    task_id for task_id, ok in zip(task_ids, queue_results) if ok
+                ])
+            else:
+                task_ids, queue_results = outcome
         except Exception as exc:
+            if task_ids:
+                await self._lifecycle.delete_tasks(task_ids)
             if partial_on_error:
                 result.failed = [
                     {"index": index, "data": data, "error": str(exc)}
@@ -236,26 +285,20 @@ class TaskDispatcher:
                 cause=exc,
             ) from exc
 
-        queue_results = await self._queue.push_batch(
-            [(task_id, priority_enum.value, 0) for task_id in task_ids]
-        )
-        accepted = [tid for tid, ok in zip(task_ids, queue_results) if ok]
-        rejected = [tid for tid, ok in zip(task_ids, queue_results) if not ok]
-
-        if rejected and not partial_on_error:
-            # 回滚：撤销已入队任务，再删除整批任务记录，确保“全无”
-            for task_id in accepted:
-                await self._queue.remove(task_id)
+        if not partial_on_error and not all(queue_results):
             await self._lifecycle.delete_tasks(task_ids)
             raise BatchSubmitError(
-                f"Batch submit aborted: {len(rejected)} task(s) rejected by queue "
-                f"({reason}); the whole batch was rolled back",
-                index=len(accepted),
+                f"Batch submit aborted: {len(task_ids)} task(s) requested, "
+                f"queue has insufficient capacity ({reason}); "
+                "no tasks were enqueued",
+                index=-1,
                 cause=QueueFullError(self._queue.max_size),
             )
 
+        accepted = [tid for tid, ok in zip(task_ids, queue_results) if ok]
+        rejected = [tid for tid, ok in zip(task_ids, queue_results) if not ok]
+
         if rejected:
-            # 部分成功：未入队的记录直接删除，不留下“库里存在但永不执行”的任务
             rejected_set = set(rejected)
             await self._lifecycle.delete_tasks(rejected)
             for index, (task_id, data) in enumerate(zip(task_ids, allowed_items)):
@@ -265,8 +308,9 @@ class TaskDispatcher:
                     )
 
         result.succeeded = accepted
+        if accepted:
+            self._queue.notify_tasks_available()
         if partial_on_error:
-            # 容量溢出部分保持失败明细，与已创建任务的失败合并
             result.failed.sort(key=lambda item: item.get("index", 0))
             return result
         return accepted
@@ -294,40 +338,17 @@ class TaskDispatcher:
         if not items:
             return []
 
-        priority_enum = TaskPriority(priority) if isinstance(priority, int) else priority
-
         # 先按容量预检，避免写完库才发现入不了队（队列在并发下仍可能被占满，
         # 故下面仍按 push_batch 的返回值做最终判定）
         remaining = self._queue.max_size - await self._queue.size()
         if remaining < len(items):
             raise QueueFullError(self._queue.max_size)
 
-        task_ids = await self._lifecycle.create_tasks(
-            data_list=items,
-            priority=priority_enum,
-            node_id=self._node_id,
-            ttl=ttl,
+        result = await self.dispatch_batch_atomic(
+            items, priority=priority, ttl=ttl, partial_on_error=True
         )
-        if not task_ids:
-            return []
-
-        results = await self._queue.push_batch(
-            [(task_id, priority_enum.value, 0) for task_id in task_ids]
-        )
-
-        accepted = [tid for tid, ok in zip(task_ids, results) if ok]
-        rejected = [tid for tid, ok in zip(task_ids, results) if not ok]
-        if rejected:
-            reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
-            warning(f"{len(rejected)} task(s) rejected by queue: {reason}")
-            for task_id in rejected:
-                await self._lifecycle.fail_task(
-                    task_id,
-                    f"Failed to enqueue task: {reason}",
-                    allow_pending=True
-                )
-
-        return accepted
+        assert isinstance(result, BatchSubmitResult)
+        return result.succeeded
 
     async def redispatch(self, task_id: str, delay: float = 0) -> bool:
         """重新分发任务（用于手动重试）
@@ -337,7 +358,7 @@ class TaskDispatcher:
         不会重复入队；RUNNING / SUCCESS 任务不允许重试，避免重复执行或覆盖结果。
         """
         task = await self._lifecycle.get_task(task_id, refresh=True)
-        if not task:
+        if not task or self._queue.is_disabled:
             return False
 
         if task.status.is_terminal():
@@ -357,12 +378,15 @@ class TaskDispatcher:
         # 获取优先级整数值
         priority_value = task.priority.value
 
-        if delay > 0:
-            queued = await self._queue.schedule_delayed(
-                task_id, priority_value, delay
-            )
-        else:
-            queued = await self._queue.push(task_id, priority_value)
+        queued = await self._lifecycle.enqueue_pending_task(
+            task_id,
+            priority_value,
+            delay,
+            self._queue.max_size,
+            self._queue.push,
+        )
+        if queued:
+            self._queue.notify_tasks_available()
 
         if not queued:
             # 任务已从终态重置为 PENDING，入队失败必须收尾；否则它会一直停在

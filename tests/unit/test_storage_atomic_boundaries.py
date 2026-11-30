@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 
+import neotask.storage.redis as redis_storage
 from neotask.common.constants import redis_key
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.task import Task, TaskStatus
@@ -148,6 +149,147 @@ async def queue_repo(request, tmp_path):
         yield repo
     finally:
         await _close_redis_queue(repo)
+
+
+async def test_sqlite_mark_restorable_and_enqueue_is_atomic(tmp_path):
+    path = str(tmp_path / "restore-enqueue.db")
+    tasks = SQLiteTaskRepository(path)
+    queue = SQLiteQueueRepository(path)
+    task_id = _unique_id("sqlite-restore")
+    try:
+        await tasks.save(_task(task_id, restore_pending=False))
+        assert await tasks.mark_restorable_and_enqueue(
+            task_id, priority=2, max_size=0
+        ) is False
+        assert (await tasks.get(task_id)).restore_pending is False
+        assert await queue.size() == 0
+
+        assert await tasks.mark_restorable_and_enqueue(
+            task_id, priority=2, max_size=1
+        ) is True
+        assert (await tasks.get(task_id)).restore_pending is True
+        assert await queue.pop() == [task_id]
+    finally:
+        await tasks.close()
+        await queue.close()
+
+
+async def test_redis_mark_restorable_and_enqueue_is_atomic(
+    redis_tasks, redis_queue, monkeypatch
+):
+    tasks, task_ids = redis_tasks
+    task_id = _unique_id("redis-restore")
+    task_ids.append(task_id)
+    monkeypatch.setattr(redis_storage, "_QUEUE_PRIORITY_KEY", redis_queue._queue_key)
+    monkeypatch.setattr(redis_storage, "_QUEUE_DELAYED_KEY", redis_queue._delayed_key)
+    monkeypatch.setattr(
+        redis_storage, "_QUEUE_DELAYED_PRIORITY_KEY",
+        redis_queue._delayed_priority_key,
+    )
+    try:
+        await tasks.save(_task(task_id, restore_pending=False))
+        assert await tasks.mark_restorable_and_enqueue(
+            task_id, priority=2, max_size=0
+        ) is False
+        assert (await tasks.get(task_id)).restore_pending is False
+        assert await redis_queue.size() == 0
+
+        assert await tasks.mark_restorable_and_enqueue(
+            task_id, priority=2, max_size=1
+        ) is True
+        assert (await tasks.get(task_id)).restore_pending is True
+        assert await redis_queue.pop() == [task_id]
+    finally:
+        await redis_queue.clear()
+
+
+async def test_sqlite_create_and_batch_rejections_are_not_restorable(tmp_path):
+    path = str(tmp_path / "restore-reject.db")
+    tasks = SQLiteTaskRepository(path)
+    queue = SQLiteQueueRepository(path)
+    try:
+        single = _task(_unique_id("sqlite-single-reject"), restore_pending=False)
+        assert await tasks.save_if_absent_and_enqueue(single, 0) is False
+        assert (await tasks.get(single.task_id)).restore_pending is False
+
+        batch = [
+            _task(_unique_id("sqlite-batch-reject"), restore_pending=False)
+            for _ in range(3)
+        ]
+        saved, results = await tasks.save_batch_if_absent_and_enqueue(batch, 0)
+        assert saved == [task.task_id for task in batch]
+        assert results == [False, False, False]
+        assert all(
+            task.restore_pending is False
+            for task in await asyncio.gather(*(
+                tasks.get(task_id) for task_id in saved
+            ))
+        )
+        assert await queue.size() == 0
+
+        accepted = [
+            _task(_unique_id("sqlite-batch-accept"), restore_pending=False)
+            for _ in range(2)
+        ]
+        saved, results = await tasks.save_batch_if_absent_and_enqueue(accepted, 2)
+        assert results == [True, True]
+        assert all(
+            task.restore_pending is True
+            for task in await asyncio.gather(*(
+                tasks.get(item.task_id) for item in accepted
+            ))
+        )
+        assert await queue.size() == 2
+    finally:
+        await tasks.close()
+        await queue.close()
+
+
+async def test_redis_create_and_batch_rejections_are_not_restorable(
+    redis_tasks, redis_queue, monkeypatch
+):
+    tasks, task_ids = redis_tasks
+    monkeypatch.setattr(redis_storage, "_QUEUE_PRIORITY_KEY", redis_queue._queue_key)
+    monkeypatch.setattr(redis_storage, "_QUEUE_DELAYED_KEY", redis_queue._delayed_key)
+    monkeypatch.setattr(
+        redis_storage, "_QUEUE_DELAYED_PRIORITY_KEY",
+        redis_queue._delayed_priority_key,
+    )
+    single = _task(_unique_id("redis-single-reject"), restore_pending=False)
+    task_ids.append(single.task_id)
+    assert await tasks.save_if_absent_and_enqueue(single, 0) is False
+    assert (await tasks.get(single.task_id)).restore_pending is False
+
+    batch = [
+        _task(_unique_id("redis-batch-reject"), restore_pending=False)
+        for _ in range(3)
+    ]
+    task_ids.extend(task.task_id for task in batch)
+    saved, results = await tasks.save_batch_if_absent_and_enqueue(batch, 0)
+    assert saved == [task.task_id for task in batch]
+    assert results == [False, False, False]
+    assert all(
+        task.restore_pending is False
+        for task in await asyncio.gather(*(
+            tasks.get(task_id) for task_id in saved
+        ))
+    )
+    assert await redis_queue.size() == 0
+
+    accepted = [
+        _task(_unique_id("redis-batch-accept"), restore_pending=False)
+        for _ in range(2)
+    ]
+    task_ids.extend(task.task_id for task in accepted)
+    saved, results = await tasks.save_batch_if_absent_and_enqueue(accepted, 2)
+    assert results == [True, True]
+    assert all(
+        task.restore_pending is True
+        for task in await asyncio.gather(*(
+            tasks.get(item.task_id) for item in accepted
+        ))
+    )
+    assert await redis_queue.size() == 2
 
 
 async def test_sqlite_update_status_syncs_waiting_timeout(sqlite_tasks):

@@ -182,6 +182,25 @@ class TaskRepository(ABC):
         """
         return None
 
+    async def save_batch_if_absent_and_enqueue(
+            self,
+            tasks: List[Task],
+            max_size: int,
+            all_or_nothing: bool = True,
+    ) -> Optional[Tuple[List[str], List[bool]]]:
+        """原子批量创建并入队，返回新增 ID 与逐项入队结果。"""
+        return None
+
+    async def mark_restorable_and_enqueue(
+            self,
+            task_id: str,
+            priority: int,
+            delay: float = 0,
+            max_size: Optional[int] = None,
+    ) -> Optional[bool]:
+        """原子更新恢复标记并入队；None 表示后端不支持合并。"""
+        return None
+
     async def save_fields(self, task: Task, fields: Iterable[str]) -> bool:
         """只持久化指定字段。
 
@@ -202,6 +221,20 @@ class TaskRepository(ABC):
     def _status_value(status) -> str:
         """把状态统一成存储使用的小写值"""
         return status.value if isinstance(status, TaskStatus) else str(status)
+
+    async def claim_start(
+            self, task_id: str, node_id: str
+    ) -> Optional[bool]:
+        """原子认领 PENDING 任务；None 表示后端不支持独立认领。"""
+        return None
+
+    async def persist_claimed_start(self, task: Task) -> bool:
+        """仅由当前认领者落库 RUNNING，防止任务删除后串写复用 ID。"""
+        return await self.save_fields_if_status(
+            task,
+            ("status", "node_id", "started_at", "queue_wait_ms"),
+            TaskStatus.PENDING,
+        )
 
     async def save_fields_if_status(
             self,
@@ -594,6 +627,12 @@ class QueueRepository(ABC):
             self, items: List[Tuple[str, int, float]], max_size: int
     ) -> Optional[List[bool]]:
         """原子地按容量批量入队；None 表示后端不支持该能力。"""
+        return None
+
+    async def push_batch_all_or_nothing(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> Optional[bool]:
+        """容量不足时不入队任何任务；None 表示后端不支持该能力。"""
         return None
 
     @abstractmethod

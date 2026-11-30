@@ -30,7 +30,7 @@ DEFAULT_PROGRESS_FLUSH_BATCH_INTERVAL = 1.0
 DEFAULT_LIFECYCLE_CACHE_MAX_SIZE = 1000
 
 #: RUNNING 状态延迟落库窗口（秒）。0 表示立即落库（默认）；
-#: >0 时短任务在窗口内完成只需写一次终态，减少每任务的跨 loop 写入次数。
+#: >0 时仅支持独立原子认领的后端延迟落库，其它后端保持立即 CAS。
 DEFAULT_RUNNING_PERSIST_DELAY = 0.0
 
 

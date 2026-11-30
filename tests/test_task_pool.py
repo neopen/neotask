@@ -469,20 +469,20 @@ class TestTaskPoolQuery:
         pool = TaskPool(executor=slow_executor)
         pool.start()
 
-        task_id = await pool.submit_async({"delay": 0.5})
+        try:
+            await pool.pause_async()
+            task_id = await pool.submit_async({"delay": 0.5})
 
-        # 初始状态应该是 PENDING
-        status = await pool.get_status_async(task_id)
-        assert status == TaskStatus.PENDING.value
+            status = await pool.get_status_async(task_id)
+            assert status == TaskStatus.PENDING.value
 
-        # 等待完成
-        await pool.wait_for_result_async(task_id, timeout=5)
+            pool.resume()
+            await pool.wait_for_result_async(task_id, timeout=5)
 
-        # 完成后状态应该是 SUCCESS
-        status = await pool.get_status_async(task_id)
-        assert status == TaskStatus.SUCCESS.value
-
-        pool.shutdown()
+            status = await pool.get_status_async(task_id)
+            assert status == TaskStatus.SUCCESS.value
+        finally:
+            pool.shutdown()
 
     def test_get_status_sync(self):
         """测试同步获取状态"""

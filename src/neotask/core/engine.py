@@ -53,7 +53,7 @@ class EngineConfig:
     progress_flush_delta: float = DEFAULT_PROGRESS_FLUSH_DELTA
     # 写回缓存：后台批量落库间隔（<=0 关闭写回）
     progress_flush_batch_interval: float = DEFAULT_PROGRESS_FLUSH_BATCH_INTERVAL
-    # RUNNING 状态延迟落库窗口（秒）：0 立即落库
+    # RUNNING 延迟落库窗口（秒）：0 立即落库；持久后端保持立即 CAS
     running_persist_delay: float = DEFAULT_RUNNING_PERSIST_DELAY
     # 生命周期缓存上限
     cache_max_size: int = DEFAULT_LIFECYCLE_CACHE_MAX_SIZE
@@ -320,14 +320,16 @@ class TaskEngine:
                 assert self._lifecycle_manager is not None
                 assert self._queue_scheduler is not None
                 await self._lifecycle_manager.restore_abandoned_running_tasks(
-                    self._queue_scheduler.push,
+                    self._queue_scheduler.restore,
                     contains=self._queue_scheduler.contains,
                 )
 
-            if not getattr(self._queue_repo, "is_persistent", True):
-                await self._lifecycle_manager.restore_pending_tasks(
-                    self._queue_scheduler.push
-                )
+            assert self._lifecycle_manager is not None
+            assert self._queue_scheduler is not None
+            await self._lifecycle_manager.restore_pending_tasks(
+                self._queue_scheduler.restore,
+                contains=self._queue_scheduler.contains,
+            )
 
             await self._worker_pool.start()
             await self._worker_supervisor.start()

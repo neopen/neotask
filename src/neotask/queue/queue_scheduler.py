@@ -169,6 +169,17 @@ class QueueScheduler:
             )
             return pushed
 
+    async def restore(self, task_id: str, priority: int) -> bool:
+        """恢复已接受的任务，不受新提交容量上限限制。"""
+        if self._disabled:
+            return False
+        pushed = await self._priority_queue.push(
+            task_id, priority, check_capacity=False
+        )
+        if pushed:
+            self._notify_tasks_available()
+        return pushed
+
     async def re_enqueue(self, task_id: str, priority: int) -> bool:
         """把已出队但尚未执行的任务放回优先队列（停机回滚用）
 
@@ -256,6 +267,49 @@ class QueueScheduler:
                     self._notify_tasks_available()
 
             return results
+
+    async def push_batch_all_or_nothing(
+            self,
+            tasks: List[tuple],
+    ) -> bool:
+        """批量入队；容量不足时整批拒绝，不留下可执行副作用。"""
+        if self._disabled or not tasks:
+            return False
+
+        atomic = await self._priority_queue.push_batch_all_or_nothing(
+            tasks, self._max_size
+        )
+        if atomic is not None:
+            if atomic:
+                self._notify_tasks_available()
+            return atomic
+
+        async with self._get_enqueue_lock():
+            current_size = await self.size()
+            unique_ids = {task_id for task_id, _, _ in tasks}
+            additions = 0
+            for task_id in unique_ids:
+                if not await self.contains(task_id):
+                    additions += 1
+            if current_size + additions > self._max_size:
+                return False
+
+            accepted: List[str] = []
+            for task_id, priority, delay in tasks:
+                pushed, _ = await self._push_fallback_locked(
+                    task_id, priority, delay, current_size
+                )
+                if not pushed:
+                    for accepted_id in accepted:
+                        await self.remove(accepted_id)
+                    return False
+                accepted.append(task_id)
+            self._notify_tasks_available()
+            return True
+
+    def notify_tasks_available(self) -> None:
+        """唤醒等待队列任务的消费者。"""
+        self._notify_tasks_available()
 
     def _notify_tasks_available(self) -> None:
         """有新任务进入优先队列时唤醒等待中的消费者

@@ -105,6 +105,13 @@ class PriorityQueue(BaseQueue):
             return None
         return await self._repository.push_batch_with_capacity(items, max_size)
 
+    async def push_batch_all_or_nothing(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> Optional[bool]:
+        if self._repository is None:
+            return None
+        return await self._repository.push_batch_all_or_nothing(items, max_size)
+
     async def delayed_size(self) -> int:
         assert self._repository is not None
         return await self._repository.delayed_size()

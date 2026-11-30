@@ -927,11 +927,20 @@ class TestTaskPoolAdversarialRecovery:
         first.shutdown(graceful=False)
 
         recovered = TaskPool(lambda data: {"echo": data}, config=config)
+        asyncio.run(recovered.pause_async())
         recovered.start()
         try:
-            time.sleep(0.2)
             assert recovered.get_status(task_id) == "pending"
-            assert recovered.wait_for_result(task_id, timeout=5) == {"echo": {"x": 3}}
+            assert recovered._run_coroutine(
+                recovered._queue_scheduler.delayed_size()
+            ) == 1
+            assert recovered._run_coroutine(
+                recovered._queue_scheduler.priority_size()
+            ) == 0
+            recovered.resume()
+            assert recovered.wait_for_result(task_id, timeout=5) == {
+                "echo": {"x": 3}
+            }
         finally:
             recovered.shutdown()
 

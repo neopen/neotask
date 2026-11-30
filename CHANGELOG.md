@@ -6,7 +6,7 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
-## [1.4.0](https://github.com/neopen/neotask/compare/v1.3.2...v1.4.0) (2026-11-30)
+## [1.3.3](https://github.com/neopen/neotask/compare/v1.3.2...v1.3.3) (2026-11-30)
 
 
 ### ✨ Features (新功能)

@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.3.3](https://github.com/neopen/neotask/compare/v1.3.2...v1.3.3) (2026-11-30)
+
+
+### ✨ Features (新功能)
+
+* 完善单节点任务可靠性与 Web 可观测性 ([#62](https://github.com/neopen/neotask/issues/62)) ([fc75c47](https://github.com/neopen/neotask/commit/fc75c4746e51e91f045788b132c1a70ba70f6695))
+
 ## [1.3.2](https://github.com/neopen/neotask/compare/v1.3.1...v1.3.2) (2026-11-29)
 
 

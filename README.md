@@ -223,10 +223,22 @@ timeline
                            : Crash Recovery & Shutdown Matrix
 
     section v1.5
-        Dedupe & Group Limits : Slot-Scoped Periodic Task ID
-                              : Cross-Instance Cron Dedupe
+        Single-Node Dedupe & Group Limits : Slot-Scoped Periodic Task ID
+                              : Restart / Replay Dedupe
                               : Group Concurrency Cap
                               : Token-Bucket Rate Limit
+
+    section v1.6
+        Reliable Local Events : Durable Event Outbox
+                              : Atomic Event Persistence
+                              : Terminal Event Replay
+                              : Local Retry & Dead Letter
+
+    section v1.7
+        Idempotent & Structured Tasks : Business Idempotency Key
+                                       : Metadata Queries & Batch IDs
+                                       : Per-Task Retry & Timeout
+                                       : Structured Errors & Parallel Wait
 
     section v2.0
         NeoFlow Execution Plane: Task Consumer (pull)

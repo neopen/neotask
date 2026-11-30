@@ -320,14 +320,14 @@ class TaskEngine:
                 assert self._lifecycle_manager is not None
                 assert self._queue_scheduler is not None
                 await self._lifecycle_manager.restore_abandoned_running_tasks(
-                    self._queue_scheduler.push,
+                    self._queue_scheduler.restore,
                     contains=self._queue_scheduler.contains,
                 )
 
             assert self._lifecycle_manager is not None
             assert self._queue_scheduler is not None
             await self._lifecycle_manager.restore_pending_tasks(
-                self._queue_scheduler.push,
+                self._queue_scheduler.restore,
                 contains=self._queue_scheduler.contains,
             )
 

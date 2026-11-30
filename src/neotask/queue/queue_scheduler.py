@@ -169,6 +169,17 @@ class QueueScheduler:
             )
             return pushed
 
+    async def restore(self, task_id: str, priority: int) -> bool:
+        """恢复已接受的任务，不受新提交容量上限限制。"""
+        if self._disabled:
+            return False
+        pushed = await self._priority_queue.push(
+            task_id, priority, check_capacity=False
+        )
+        if pushed:
+            self._notify_tasks_available()
+        return pushed
+
     async def re_enqueue(self, task_id: str, priority: int) -> bool:
         """把已出队但尚未执行的任务放回优先队列（停机回滚用）
 

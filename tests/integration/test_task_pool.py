@@ -845,6 +845,40 @@ class TestTaskPoolAdversarialRecovery:
         finally:
             recovered.shutdown()
 
+    def test_restores_more_pending_tasks_than_queue_capacity(self, tmp_path):
+        """恢复的是已接受 backlog，不应因新提交容量上限被永久截断"""
+        db = tmp_path / "restore-over-capacity.db"
+        config = TaskPoolConfig.sqlite(str(db))
+        config.queue_max_size = 10
+        config.worker_concurrency = 1
+        config.enable_prefetch = False
+        config.enable_reclaimer = False
+        first = TaskPool(lambda data: {"echo": data}, config=config)
+        first.start()
+        try:
+            first.pause()
+            task_ids = [first.submit({"i": i}) for i in range(5)]
+        finally:
+            first.shutdown(graceful=False)
+
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("DELETE FROM queue")
+            conn.commit()
+        finally:
+            conn.close()
+
+        config.queue_max_size = 2
+        recovered = TaskPool(lambda data: {"echo": data}, config=config)
+        recovered.start()
+        try:
+            for task_id in task_ids:
+                assert recovered.wait_for_result(task_id, timeout=10) == {
+                    "echo": {"i": task_ids.index(task_id)}
+                }
+        finally:
+            recovered.shutdown()
+
     def test_explicit_pending_task_is_not_restored(self, tmp_path):
         db = tmp_path / "explicit-pending-restart.db"
         config = TaskPoolConfig.sqlite(str(db))

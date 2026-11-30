@@ -602,14 +602,14 @@ class TaskPool:
                 await self._queue_scheduler.start()
                 if self._config.storage_type == StorageType.SQLITE:
                     await self._lifecycle.restore_abandoned_running_tasks(
-                        self._queue_scheduler.push,
+                        self._queue_scheduler.restore,
                         contains=self._queue_scheduler.contains,
                     )
                 # 进程崩溃时预取器已从队列弹出、但尚未执行的任务会从队列中
                 # 消失而只留在任务表里；只恢复曾成功入队的记录，显式创建但
                 # 从未入队的任务不会被自动执行。重复 push 按 task_id 幂等。
                 await self._lifecycle.restore_pending_tasks(
-                    self._queue_scheduler.push,
+                    self._queue_scheduler.restore,
                     contains=self._queue_scheduler.contains,
                 )
                 await self._worker_pool.start()

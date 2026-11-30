@@ -116,6 +116,8 @@ class Task:
     queue_wait_ms: Optional[float] = None
     #: 执行时长（毫秒）= completed_at - started_at
     duration_ms: Optional[float] = None
+    #: 是否允许重启恢复；仅显式创建但未入队的任务为 False
+    restore_pending: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for storage - 修复 None 值问题"""
@@ -141,6 +143,7 @@ class Task:
             "cost_tracking": json.dumps(self.cost_tracking) if self.cost_tracking else "",
             "queue_wait_ms": self.queue_wait_ms,
             "duration_ms": self.duration_ms,
+            "restore_pending": self.restore_pending,
         }
 
     def update_progress(self, progress: float, message: str = "") -> None:
@@ -210,6 +213,7 @@ class Task:
                 float(data["duration_ms"])
                 if data.get("duration_ms") is not None else None
             ),
+            restore_pending=bool(data.get("restore_pending", True)),
         )
 
     def start(self, node_id: str) -> None:
@@ -263,6 +267,7 @@ class Task:
         self.progress_message = ""
         self.queue_wait_ms = None
         self.duration_ms = None
+        self.restore_pending = False
 
     def is_terminal(self) -> bool:
         """Check if task is in terminal state."""

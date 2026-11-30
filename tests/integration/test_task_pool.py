@@ -845,6 +845,44 @@ class TestTaskPoolAdversarialRecovery:
         finally:
             recovered.shutdown()
 
+    def test_explicit_pending_task_is_not_restored(self, tmp_path):
+        db = tmp_path / "explicit-pending-restart.db"
+        config = TaskPoolConfig.sqlite(str(db))
+        first = TaskPool(lambda data: data, config=config)
+        first.start()
+        try:
+            task_id = first.create_pending_task({"x": 1})
+            assert first.get_task(task_id)["restore_pending"] is False
+        finally:
+            first.shutdown()
+
+        recovered = TaskPool(lambda data: data, config=config)
+        recovered.start()
+        try:
+            assert recovered.get_status(task_id) == "pending"
+            assert recovered._run_coroutine(recovered._queue_scheduler.size()) == 0
+            assert recovered._run_coroutine(
+                recovered._task_repo.get(task_id)
+            ).restore_pending is False
+        finally:
+            recovered.shutdown()
+
+    def test_disabled_queue_rejects_explicit_enqueue(self, tmp_path):
+        config = TaskPoolConfig.sqlite(str(tmp_path / "disabled-enqueue.db"))
+        pool = TaskPool(lambda data: data, config=config)
+        pool.start()
+        try:
+            task_id = pool.create_pending_task({"x": 1})
+            pool._run_coroutine(pool._queue_scheduler.disable())
+            assert pool.enqueue_task(task_id) is False
+            assert task_id in pool._unenqueued_pending
+            assert pool._run_coroutine(pool._queue_scheduler.size()) == 0
+            assert pool._run_coroutine(
+                pool._task_repo.get(task_id)
+            ).restore_pending is False
+        finally:
+            pool.shutdown()
+
     def test_delayed_task_keeps_due_time_across_restart(self, tmp_path):
         """持久化延时任务重启后不得被恢复逻辑提前执行"""
         db = tmp_path / "delayed-restart.db"

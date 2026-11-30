@@ -472,9 +472,11 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
   `cancel_periodic` 取消周期调度，或用 `graceful=False` 立即返回。停机时会输出摘要，
   明确告知未触发的延时任务数与未入队的 pending 记录数；若希望停机前立即执行未到期
   的延时任务，可设置 `drain_delayed_on_shutdown=True`（默认 `False`，保持兼容）。
-- **崩溃/重启恢复**：自动恢复只针对已**入队**的任务（其 id 存在于持久化队列中）。
-  仅通过 `create_pending_task()` 落库、从未调用 `enqueue_task()` 入队的记录不属于队列，
-  重启后**不会**自动执行——需显式入队。
+- **崩溃/重启恢复**：自动恢复只针对曾**成功入队**的任务，包括崩溃时已被预取器
+  从队列弹出、但仍为 `PENDING` 的记录。仅通过 `create_pending_task()` 落库、从未调用
+  `enqueue_task()` 入队的记录不属于队列，重启后**不会**自动执行——需显式入队。
+  SQLite 老库的历史 `PENDING` 记录默认按可恢复处理；确需保留未入队语义时，
+  请在升级前通过迁移脚本补列并将对应记录的 `restore_pending` 标记为 `0`。
 - **升级 1.0.x 的 SQLite 库**：新列与 `task_checkpoints` 表在 `start()` 阶段自动
   补齐/创建（多实例并发启动安全），启动失败会直接抛出而不是留到首个任务。
   若要回填历史任务的

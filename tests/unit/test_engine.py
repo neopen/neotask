@@ -18,6 +18,7 @@ import pytest
 
 from neotask import save_checkpoint
 from neotask.core.engine import EngineConfig, TaskEngine
+from neotask.models.config import StorageType
 from neotask.storage.memory import (
     MemoryCheckpointRepository,
     MemoryQueueRepository,
@@ -208,6 +209,34 @@ class TestTaskEngineStop:
 
 
 class TestTaskEngineRestart:
+    async def test_sqlite_restores_prefetched_pending_task(self, tmp_path):
+        async def work(data):
+            return data
+
+        config = EngineConfig(
+            storage_type=StorageType.SQLITE,
+            sqlite_path=str(tmp_path / "engine-restore.db"),
+            executor_func=work,
+            enable_metrics=False,
+            enable_checkpoint=False,
+        )
+        first = TaskEngine(config)
+        await first.start()
+        try:
+            await first._queue_scheduler.pause()
+            task_id = await first.submit({"x": 1})
+            await first._queue_scheduler.clear()
+            assert (await first.get_task(task_id))["status"] == "pending"
+        finally:
+            await first.stop(graceful=False)
+
+        recovered = TaskEngine(config)
+        await recovered.start()
+        try:
+            assert await recovered.wait(task_id, timeout=10) == {"x": 1}
+        finally:
+            await recovered.stop()
+
     async def test_stop_start_rebuilds_closed_components(self):
         async def work(data):
             return data

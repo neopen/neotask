@@ -182,6 +182,25 @@ class TaskRepository(ABC):
         """
         return None
 
+    async def save_batch_if_absent_and_enqueue(
+            self,
+            tasks: List[Task],
+            max_size: int,
+            all_or_nothing: bool = True,
+    ) -> Optional[Tuple[List[str], List[bool]]]:
+        """原子批量创建并入队，返回新增 ID 与逐项入队结果。"""
+        return None
+
+    async def mark_restorable_and_enqueue(
+            self,
+            task_id: str,
+            priority: int,
+            delay: float = 0,
+            max_size: Optional[int] = None,
+    ) -> Optional[bool]:
+        """原子更新恢复标记并入队；None 表示后端不支持合并。"""
+        return None
+
     async def save_fields(self, task: Task, fields: Iterable[str]) -> bool:
         """只持久化指定字段。
 
@@ -594,6 +613,12 @@ class QueueRepository(ABC):
             self, items: List[Tuple[str, int, float]], max_size: int
     ) -> Optional[List[bool]]:
         """原子地按容量批量入队；None 表示后端不支持该能力。"""
+        return None
+
+    async def push_batch_all_or_nothing(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> Optional[bool]:
+        """容量不足时不入队任何任务；None 表示后端不支持该能力。"""
         return None
 
     @abstractmethod

@@ -324,10 +324,12 @@ class TaskEngine:
                     contains=self._queue_scheduler.contains,
                 )
 
-            if not getattr(self._queue_repo, "is_persistent", True):
-                await self._lifecycle_manager.restore_pending_tasks(
-                    self._queue_scheduler.push
-                )
+            assert self._lifecycle_manager is not None
+            assert self._queue_scheduler is not None
+            await self._lifecycle_manager.restore_pending_tasks(
+                self._queue_scheduler.push,
+                contains=self._queue_scheduler.contains,
+            )
 
             await self._worker_pool.start()
             await self._worker_supervisor.start()

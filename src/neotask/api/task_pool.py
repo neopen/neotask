@@ -605,11 +605,9 @@ class TaskPool:
                         self._queue_scheduler.push,
                         contains=self._queue_scheduler.contains,
                     )
-                # 从任务表重建未入队的 PENDING 任务。
                 # 进程崩溃时预取器已从队列弹出、但尚未执行的任务会从队列中
-                # 消失而只留在任务表里；停机前「已创建未入队」的任务同样如此。
-                # 入队按 task_id 幂等（INSERT OR REPLACE），持久化队列中已存在
-                # 的任务重复 push 不会产生重复执行。
+                # 消失而只留在任务表里；只恢复曾成功入队的记录，显式创建但
+                # 从未入队的任务不会被自动执行。重复 push 按 task_id 幂等。
                 await self._lifecycle.restore_pending_tasks(
                     self._queue_scheduler.push,
                     contains=self._queue_scheduler.contains,
@@ -815,7 +813,7 @@ class TaskPool:
             if unenqueued_pending:
                 warning(
                     f"Shutdown summary: {unenqueued_pending} pending task(s) were created "
-                    "but never enqueued; restart recovery will retry them"
+                    "but never enqueued; restart recovery will not execute them"
                 )
             if delayed_pending:
                 warning(
@@ -1006,7 +1004,8 @@ class TaskPool:
             task_id=task_id,
             priority=priority,
             node_id=self._config.node_id,
-            ttl=ttl
+            ttl=ttl,
+            restore_pending=False,
         )
         if resume_from_checkpoint:
             await self._lifecycle.apply_checkpoint_resume(task)
@@ -1027,8 +1026,17 @@ class TaskPool:
         if not task or task.status != TaskStatus.PENDING:
             self._forget_unenqueued(task_id)
             return False
-        queued = await self._queue_scheduler.push(task_id, task.priority.value)
+        if self._queue_scheduler.is_disabled:
+            return False
+        queued = await self._lifecycle.enqueue_pending_task(
+            task_id,
+            task.priority.value,
+            0,
+            self._queue_scheduler.max_size,
+            self._queue_scheduler.push,
+        )
         if queued:
+            self._queue_scheduler.notify_tasks_available()
             self._forget_unenqueued(task_id)
         return queued
 

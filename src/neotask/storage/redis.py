@@ -171,11 +171,23 @@ end
 local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
 local limit = tonumber(ARGV[3])
 local queued = 0
+local payload = ARGV[1]
 if size < limit then
     redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+    local ok, current = pcall(cjson.decode, ARGV[1])
+    if ok and type(current) == 'table' then
+        current['restore_pending'] = true
+        payload = cjson.encode(current)
+    end
     queued = 1
+else
+    local ok, current = pcall(cjson.decode, ARGV[1])
+    if ok and type(current) == 'table' then
+        current['restore_pending'] = false
+        payload = cjson.encode(current)
+    end
 end
-redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[1], payload)
 redis.call('SADD', KEYS[2], ARGV[2])
 if ARGV[5] ~= '' then
     redis.call('SADD', KEYS[5], ARGV[2])
@@ -191,6 +203,94 @@ else
     redis.call('ZADD', KEYS[7], ARGV[7], ARGV[2])
 end
 return queued
+"""
+
+_SUBMIT_BATCH_LUA = """
+local prefix = ARGV[5]
+local tasks = cjson.decode(ARGV[4])
+local size = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
+local saved = {}
+local seen = {}
+local additions = 0
+for _, task in ipairs(tasks) do
+    local task_id = task['task_id']
+    if not seen[task_id] then
+        seen[task_id] = true
+        if redis.call('EXISTS', prefix .. task_id) == 0 then
+            saved[#saved + 1] = task
+            if not redis.call('ZSCORE', KEYS[1], task_id)
+                    and not redis.call('ZSCORE', KEYS[2], task_id) then
+                additions = additions + 1
+            end
+        end
+    end
+end
+local accepted = {}
+if ARGV[3] == '1' and size + additions > tonumber(ARGV[1]) then
+    for _, task in ipairs(saved) do accepted[task['task_id']] = false end
+else
+    local current = size
+    for _, task in ipairs(saved) do
+        local task_id = task['task_id']
+        local present = redis.call('ZSCORE', KEYS[1], task_id)
+            or redis.call('ZSCORE', KEYS[2], task_id)
+        local ok = present or current < tonumber(ARGV[1])
+        accepted[task_id] = ok and true or false
+        if ok and not present then current = current + 1 end
+    end
+end
+local ids = {}
+local results = {}
+for _, task in ipairs(saved) do
+    local task_id = task['task_id']
+    local ok = accepted[task_id]
+    task['restore_pending'] = ok
+    redis.call('SET', prefix .. task_id, cjson.encode(task))
+    redis.call('SADD', KEYS[4], task_id)
+    if ok then redis.call('ZADD', KEYS[1], task['priority'], task_id) end
+    ids[#ids + 1] = task_id
+    results[#results + 1] = ok
+end
+return cjson.encode({ids, results})
+"""
+
+#: 显式入队：在同一 Lua 中更新恢复标记并写入队列。
+#: KEYS: 1=任务 2=即时队列 3=延迟队列 4=延迟优先级
+#: ARGV: 1=task_id 2=priority 3=delay 4=now 5=max_size（空串不限容量）
+_MARK_RESTORABLE_AND_ENQUEUE_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ok, current = pcall(cjson.decode, raw)
+if not ok or type(current) ~= 'table' or current['status'] ~= 'pending' then
+    return 0
+end
+current['restore_pending'] = true
+local encoded = cjson.encode(current)
+if redis.call('ZSCORE', KEYS[2], ARGV[1])
+        or redis.call('ZSCORE', KEYS[3], ARGV[1]) then
+    redis.call('SET', KEYS[1], encoded)
+    return 1
+end
+if ARGV[5] ~= '' then
+    local size = redis.call('ZCARD', KEYS[2]) + redis.call('ZCARD', KEYS[3])
+    if size >= tonumber(ARGV[5]) then
+        return 0
+    end
+end
+redis.call('SET', KEYS[1], encoded)
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[3], ARGV[1])
+redis.call('HDEL', KEYS[4], ARGV[1])
+local delay = tonumber(ARGV[3])
+if delay > 0 then
+    redis.call('ZADD', KEYS[3], tonumber(ARGV[4]) + delay, ARGV[1])
+    redis.call('HSET', KEYS[4], ARGV[1], ARGV[2])
+else
+    redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+end
+return 1
 """
 
 #: 删除脚本：在实体自己的读改写事务里取当前状态，一次性清理状态索引、父子索引、
@@ -509,6 +609,8 @@ class RedisTaskRepository(TaskRepository):
         self._save_if_absent_script: Optional[Any] = None
         self._save_script: Optional[Any] = None
         self._submit_script: Optional[Any] = None
+        self._submit_batch_script: Optional[Any] = None
+        self._mark_enqueue_script: Optional[Any] = None
         self._cas_script: Optional[Any] = None
         self._update_fields_script: Optional[Any] = None
         self._delete_script: Optional[Any] = None
@@ -659,6 +761,67 @@ class RedisTaskRepository(TaskRepository):
         if outcome < 0:
             raise TaskAlreadyExistsError(task.task_id)
         return outcome == 1
+
+    async def save_batch_if_absent_and_enqueue(
+            self,
+            tasks: List[Task],
+            max_size: int,
+            all_or_nothing: bool = True,
+    ) -> Tuple[List[str], List[bool]]:
+        """单条 Lua 原子完成批量创建、容量校验、恢复标记与入队。"""
+        if not tasks:
+            return [], []
+        client = await self._get_client()
+        if self._submit_batch_script is None:
+            self._submit_batch_script = client.register_script(_SUBMIT_BATCH_LUA)
+        payload = [task.to_dict() for task in tasks]
+        raw = await self._submit_batch_script(
+            keys=[
+                _QUEUE_PRIORITY_KEY,
+                _QUEUE_DELAYED_KEY,
+                _QUEUE_DELAYED_PRIORITY_KEY,
+                self._status_key(TaskStatus.PENDING.value),
+            ],
+            args=[
+                max_size,
+                time.time(),
+                1 if all_or_nothing else 0,
+                json.dumps(payload, default=str),
+                redis_key("task:"),
+            ],
+        )
+        decoded = json.loads(raw)
+        return list(decoded[0]), [bool(value) for value in decoded[1]]
+
+    async def mark_restorable_and_enqueue(
+            self,
+            task_id: str,
+            priority: int,
+            delay: float = 0,
+            max_size: Optional[int] = None,
+    ) -> bool:
+        """单条 Lua 同时更新恢复标记和队列，拒绝时不留下部分写入。"""
+        client = await self._get_client()
+        if self._mark_enqueue_script is None:
+            self._mark_enqueue_script = client.register_script(
+                _MARK_RESTORABLE_AND_ENQUEUE_LUA
+            )
+        outcome = await self._mark_enqueue_script(
+            keys=[
+                self._task_key(task_id),
+                _QUEUE_PRIORITY_KEY,
+                _QUEUE_DELAYED_KEY,
+                _QUEUE_DELAYED_PRIORITY_KEY,
+            ],
+            args=[
+                task_id,
+                priority,
+                delay,
+                time.time(),
+                "" if max_size is None else max_size,
+            ],
+        )
+        return int(outcome) == 1
 
     async def save_fields_if_status(
             self, task: Task, fields: Iterable[str], expected
@@ -1195,6 +1358,44 @@ end
 return results
 """
 
+_QUEUE_PUSH_BATCH_ATOMIC_LUA = """
+local size = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
+local seen = {}
+local additions = 0
+local offset = 3
+while offset <= #ARGV do
+    local task_id = ARGV[offset]
+    if not seen[task_id] then
+        seen[task_id] = true
+        if not redis.call('ZSCORE', KEYS[1], task_id)
+                and not redis.call('ZSCORE', KEYS[2], task_id) then
+            additions = additions + 1
+        end
+    end
+    offset = offset + 3
+end
+if size + additions > tonumber(ARGV[1]) then
+    return 0
+end
+offset = 3
+while offset <= #ARGV do
+    local task_id = ARGV[offset]
+    local priority = ARGV[offset + 1]
+    local delay = tonumber(ARGV[offset + 2])
+    redis.call('ZREM', KEYS[1], task_id)
+    redis.call('ZREM', KEYS[2], task_id)
+    redis.call('HDEL', KEYS[3], task_id)
+    if delay > 0 then
+        redis.call('ZADD', KEYS[2], tonumber(ARGV[2]) + delay, task_id)
+        redis.call('HSET', KEYS[3], task_id, priority)
+    else
+        redis.call('ZADD', KEYS[1], priority, task_id)
+    end
+    offset = offset + 3
+end
+return 1
+"""
+
 _QUEUE_CLEAR_LUA = """
 redis.call('DEL', KEYS[1])
 redis.call('DEL', KEYS[2])
@@ -1223,6 +1424,7 @@ class RedisQueueRepository(QueueRepository):
         self._replace_script: Optional[Any] = None
         self._push_capacity_script: Optional[Any] = None
         self._push_batch_capacity_script: Optional[Any] = None
+        self._push_batch_atomic_script: Optional[Any] = None
         self._clear_script: Optional[Any] = None
 
     async def _get_client(self) -> Any:
@@ -1321,6 +1523,30 @@ class RedisQueueRepository(QueueRepository):
             args=args,
         )
         return [bool(int(value)) for value in outcome]
+
+    async def push_batch_all_or_nothing(
+            self, items: List[Tuple[str, int, float]], max_size: int
+    ) -> bool:
+        """单条 Lua 完成整批容量校验与入队，拒绝时不产生部分入队。"""
+        if not items:
+            return True
+        client = await self._get_client()
+        if self._push_batch_atomic_script is None:
+            self._push_batch_atomic_script = client.register_script(
+                _QUEUE_PUSH_BATCH_ATOMIC_LUA
+            )
+        args: List[Any] = [max_size, time.time()]
+        for task_id, priority, delay in items:
+            args.extend((task_id, priority, delay))
+        outcome = await self._push_batch_atomic_script(
+            keys=[
+                self._queue_key,
+                self._delayed_key,
+                self._delayed_priority_key,
+            ],
+            args=args,
+        )
+        return int(outcome) == 1
 
     async def push_batch(self, items: List[Tuple[str, int]]) -> int:
         """批量入队：一个 pipeline 完成全部 ZADD"""

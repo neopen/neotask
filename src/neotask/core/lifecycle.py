@@ -119,6 +119,8 @@ class TaskLifecycleManager:
         # checkpoint：None 表示功能未启用（save_checkpoint 返回 0，不抛异常）
         self._checkpoint_repo = checkpoint_repo
         self._checkpoint_keep_versions = max(0, int(checkpoint_keep_versions))
+        self._enqueue_locks: Dict[int, asyncio.Lock] = {}
+        self._enqueue_locks_guard = threading.Lock()
 
 
     async def create_task(
@@ -129,6 +131,7 @@ class TaskLifecycleManager:
             node_id: str = "default",
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
+            restore_pending: bool = True,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -148,6 +151,7 @@ class TaskLifecycleManager:
             node_id=node_id,
             ttl=ttl,
             parent_task_id=parent_task_id,
+            restore_pending=restore_pending,
         )
 
         if not await self._task_repo.save_if_absent(task):
@@ -169,6 +173,7 @@ class TaskLifecycleManager:
             node_id: str = "default",
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
+            push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -189,18 +194,38 @@ class TaskLifecycleManager:
             node_id=node_id,
             ttl=ttl,
             parent_task_id=parent_task_id,
+            restore_pending=False,
         )
 
         queued = await self._task_repo.save_if_absent_and_enqueue(task, max_size)
-        if queued is None and not await self._task_repo.save_if_absent(task):
-            raise TaskAlreadyExistsError(task_id)
-
-        if self._cache_enabled:
-            self._cache_put(task_id, task)
+        if queued is None:
+            if not await self._task_repo.save_if_absent(task):
+                raise TaskAlreadyExistsError(task_id)
+            if push is None:
+                return task, None
+            queued = await push(task_id, priority_enum.value, 0)
+            if queued:
+                await self._enqueue_created_task(task_id, priority_enum.value)
+        task.restore_pending = bool(queued)
+        self._cache_discard(task_id)
 
         await self._emit_event(EventType.CREATED, task_id, task.to_dict())
 
         return task, queued
+
+    async def _enqueue_created_task(
+            self, task_id: str, priority: int
+    ) -> bool:
+        """非原子后端创建快路径的入队与恢复标记。"""
+        task = await self.get_task(task_id, refresh=True)
+        if task is None or task.status != TaskStatus.PENDING:
+            return False
+        task.restore_pending = True
+        if not await self._task_repo.save_fields_if_status(
+            task, ("restore_pending",), TaskStatus.PENDING
+        ):
+            return False
+        return True
 
     async def create_tasks(
             self,
@@ -223,6 +248,7 @@ class TaskLifecycleManager:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             node_id: str = "default",
             ttl: int = 3600,
+            restore_pending: bool = True,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -248,8 +274,43 @@ class TaskLifecycleManager:
                 priority=priority_enum,
                 node_id=node_id,
                 ttl=ttl,
+                restore_pending=restore_pending,
             ))
         return tasks
+
+    async def persist_tasks_and_enqueue(
+            self,
+            tasks: List[Task],
+            max_size: int,
+            all_or_nothing: bool = True,
+    ) -> Optional[Tuple[List[str], List[bool]]]:
+        """优先由存储原子完成批量创建与入队；不支持时返回 None。"""
+        outcome = await self._task_repo.save_batch_if_absent_and_enqueue(
+            tasks, max_size, all_or_nothing
+        )
+        if outcome is None:
+            return None
+        saved_ids, queue_results = outcome
+        results = dict(zip(saved_ids, queue_results))
+        for task in tasks:
+            if task.task_id not in results:
+                continue
+            task.restore_pending = results[task.task_id]
+            self._cache_discard(task.task_id)
+            await self._emit_event(EventType.CREATED, task.task_id, task.to_dict())
+        return saved_ids, queue_results
+
+    async def mark_tasks_restorable(self, task_ids: List[str]) -> None:
+        """非持久后端的批量入队成功后补齐恢复标记。"""
+        for task_id in task_ids:
+            task = await self.get_task(task_id, refresh=True)
+            if task is None or task.status != TaskStatus.PENDING:
+                continue
+            task.restore_pending = True
+            await self._task_repo.save_fields_if_status(
+                task, ("restore_pending",), TaskStatus.PENDING
+            )
+            self._cache_discard(task_id)
 
     async def persist_tasks(self, tasks: List[Task]) -> List[str]:
         """把已构造的任务一次性写入存储，并发布创建事件
@@ -701,16 +762,61 @@ class TaskLifecycleManager:
 
         return flushed
 
+    async def enqueue_pending_task(
+            self,
+            task_id: str,
+            priority: int,
+            delay: float,
+            max_size: Optional[int],
+            push: Callable[[str, int, float], Awaitable[bool]],
+    ) -> bool:
+        """显式入队 PENDING 任务，并持久化其可恢复标记。"""
+        with self._enqueue_locks_guard:
+            stripe = hash(task_id) % 64
+            enqueue_lock = self._enqueue_locks.setdefault(
+                stripe, asyncio.Lock()
+            )
+        async with enqueue_lock:
+            task = await self.get_task(task_id, refresh=True)
+            if task is None or task.status != TaskStatus.PENDING:
+                return False
+
+            queued = await self._task_repo.mark_restorable_and_enqueue(
+                task_id, priority, delay, max_size
+            )
+            if queued is None:
+                task.restore_pending = True
+                marked = await self._task_repo.save_fields_if_status(
+                    task, ("restore_pending",), TaskStatus.PENDING
+                )
+                if not marked:
+                    return False
+                try:
+                    queued = await push(task_id, priority, delay)
+                except BaseException:
+                    task.restore_pending = False
+                    await self._task_repo.save_fields_if_status(
+                        task, ("restore_pending",), TaskStatus.PENDING
+                    )
+                    raise
+                if not queued:
+                    task.restore_pending = False
+                    await self._task_repo.save_fields_if_status(
+                        task, ("restore_pending",), TaskStatus.PENDING
+                    )
+            self._cache_discard(task_id)
+            return bool(queued)
+
     async def restore_pending_tasks(
             self,
             push: Callable[[str, int], Awaitable[bool]],
             limit: int = 1000,
             contains: Optional[Callable[[str], Awaitable[bool]]] = None,
     ) -> int:
-        """把任务表中仍为 PENDING 的任务重新入队
+        """把曾成功入队、当前仍为 PENDING 的任务重新入队
 
-        队列未持久化（``persist_queue=False``）时，进程重启后由任务表恢复待执行
-        任务，避免队列从内存清空导致任务静默丢失。
+        进程崩溃时预取器可能已弹出任务但尚未执行；这些任务必须从任务表恢复。
+        显式创建但从未入队的任务带有 ``restore_pending=False``，不在恢复范围。
 
         Args:
             push: 入队函数，签名为 ``(task_id, priority) -> Awaitable[bool]``
@@ -728,6 +834,8 @@ class TaskLifecycleManager:
             if not tasks:
                 break
             for task in tasks:
+                if not task.restore_pending:
+                    continue
                 if contains is not None and await contains(task.task_id):
                     continue
                 if await push(task.task_id, task.priority.value):
@@ -1501,6 +1609,7 @@ class TaskLifecycleManager:
             "status", "started_at", "completed_at", "result", "error",
             "node_id", "progress", "progress_message",
             "queue_wait_ms", "duration_ms", "data", "checkpoint_version",
+            "restore_pending",
         ]
         await self.resume_from_checkpoint(shadow)
 

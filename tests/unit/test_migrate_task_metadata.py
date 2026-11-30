@@ -24,7 +24,7 @@ _SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "migrate_task_m
 _NEW_COLUMNS = {
     "failure_reason", "checkpoint_version", "parent_task_id",
     "estimated_cost", "cost_tracking", "queue_wait_ms", "duration_ms",
-    "signal_timeout_at",
+    "signal_timeout_at", "restore_pending",
 }
 
 
@@ -150,12 +150,16 @@ class TestMigrateTaskMetadata:
         assert rows["T1"]["estimated_cost"] == 0.0
         assert rows["T1"]["parent_task_id"] is None
         assert rows["T1"]["cost_tracking"] is None
+        assert all(row["restore_pending"] == 1 for row in rows.values())
 
     def test_rerun_is_idempotent_and_keeps_existing_values(self, legacy_db):
         migrate_script.migrate_task_metadata(str(legacy_db))
 
         conn = sqlite3.connect(str(legacy_db))
-        conn.execute("UPDATE tasks SET duration_ms = 123.0 WHERE task_id = 'T1'")
+        conn.execute(
+            "UPDATE tasks SET duration_ms = 123.0, restore_pending = 0 "
+            "WHERE task_id = 'T1'"
+        )
         conn.commit()
         conn.close()
 
@@ -169,8 +173,8 @@ class TestMigrateTaskMetadata:
         conn = sqlite3.connect(str(legacy_db))
         try:
             assert conn.execute(
-                "SELECT duration_ms FROM tasks WHERE task_id = 'T1'"
-            ).fetchone()[0] == pytest.approx(123.0)
+                "SELECT duration_ms, restore_pending FROM tasks WHERE task_id = 'T1'"
+            ).fetchone() == (pytest.approx(123.0), 0)
         finally:
             conn.close()
 

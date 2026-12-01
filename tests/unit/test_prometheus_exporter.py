@@ -1,0 +1,242 @@
+"""
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
+Licensed under the Apache License, Version 2.0.
+See LICENSE File For Details.
+
+@FileName: test_prometheus_exporter.py
+@Description: Prometheus 导出器单元测试
+@Author: neopen
+@GitHub: https://github.com/neopen/neotask
+@Time: 2026/11/30
+"""
+
+import pytest
+
+from neotask.contrib.prometheus import MetricsExporter
+
+METRIC_NAMES = (
+    "neotask_pending",
+    "neotask_running",
+    "neotask_waiting",
+    "neotask_completed",
+    "neotask_failed",
+    "neotask_cancelled",
+    "neotask_queue_size",
+    "neotask_active_workers",
+    "neotask_worker_concurrency",
+    "neotask_retry_queue_size",
+    "neotask_success_rate",
+    "neotask_oldest_pending_age_seconds",
+    "neotask_storage_healthy",
+    "neotask_unenqueued_pending",
+)
+
+
+class FakeProvider:
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+        self.sync_calls = 0
+        self.async_calls = 0
+
+    def get_metrics(self):
+        self.sync_calls += 1
+        return dict(self.snapshot)
+
+    async def get_metrics_async(self):
+        self.async_calls += 1
+        return dict(self.snapshot)
+
+    def get_stats(self):
+        raise AssertionError("MetricsExporter must only use lightweight metrics snapshots")
+
+
+class AsyncOnlyProvider:
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+        self.async_calls = 0
+
+    async def get_metrics_async(self):
+        self.async_calls += 1
+        return dict(self.snapshot)
+
+
+@pytest.fixture
+def snapshot():
+    return {
+        "pending": 3,
+        "running": 2,
+        "waiting": 1,
+        "completed": 10,
+        "failed": 2,
+        "cancelled": 1,
+        "queue_depth_by_priority": {0: 2, 1: 0, 2: 3, 3: 0},
+        "active_workers": 2,
+        "worker_concurrency": 4,
+        "retry_queue_size": 2,
+        "success_rate": 10 / 12,
+        "oldest_pending_age_seconds": 12.5,
+        "storage_healthy": True,
+        "node_id": "node-1",
+        "storage_backend": "memory",
+        "unenqueued_pending": 7,
+    }
+
+
+def sample_value(output, name):
+    prefix = name + "{"
+    line = next(line for line in output.splitlines() if line.startswith(prefix))
+    return line[len(prefix) :].rsplit("}", 1)[1].strip()
+
+
+def test_render_exports_all_metrics_with_help_type_and_labels(snapshot):
+    provider = FakeProvider(snapshot)
+    output = MetricsExporter(provider).render()
+
+    assert output.endswith("\n")
+    assert output.count("# HELP ") == len(METRIC_NAMES)
+    assert output.count("# TYPE ") == len(METRIC_NAMES)
+    for name in METRIC_NAMES:
+        assert f"# HELP {name} " in output
+        assert f"# TYPE {name} gauge\n" in output
+        assert f"{name}{{" in output
+
+    expected = {
+        "neotask_pending": "3",
+        "neotask_running": "2",
+        "neotask_waiting": "1",
+        "neotask_completed": "10",
+        "neotask_failed": "2",
+        "neotask_cancelled": "1",
+        "neotask_queue_size": "5",
+        "neotask_active_workers": "2",
+        "neotask_worker_concurrency": "4",
+        "neotask_retry_queue_size": "2",
+        "neotask_success_rate": repr(10 / 12),
+        "neotask_oldest_pending_age_seconds": "12.5",
+        "neotask_storage_healthy": "1",
+        "neotask_unenqueued_pending": "7",
+    }
+    for name, value in expected.items():
+        assert sample_value(output, name) == value
+    assert '{node_id="node-1",storage_backend="memory"}' in output
+    assert provider.sync_calls == 1
+    assert provider.async_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_render_async_uses_async_snapshot(snapshot):
+    provider = FakeProvider(snapshot)
+    output = await MetricsExporter(provider).render_async()
+
+    assert sample_value(output, "neotask_queue_size") == "5"
+    assert sample_value(output, "neotask_completed") == "10"
+    assert provider.async_calls == 1
+    assert provider.sync_calls == 0
+
+
+def test_fastapi_attach_returns_raw_text_and_prometheus_content_type(snapshot):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    provider = AsyncOnlyProvider(snapshot)
+    exporter = MetricsExporter(provider)
+    app = FastAPI()
+    exporter.attach(app, path="/custom/metrics")
+
+    with TestClient(app) as client:
+        response = client.get("/custom/metrics")
+        assert response.status_code == 200
+        assert response.headers["content-type"] == ("text/plain; version=0.0.4; charset=utf-8")
+        assert response.text.startswith("# HELP neotask_pending ")
+        assert sample_value(response.text, "neotask_pending") == "3"
+        assert client.get("/metrics").status_code == 404
+        assert client.post("/custom/metrics").status_code == 405
+
+    assert provider.async_calls == 1
+
+
+def test_missing_and_none_values_are_exported_safely():
+    provider = FakeProvider(
+        {
+            "completed": 3,
+            "failed": 1,
+            "oldest_pending_age_seconds": None,
+            "storage_healthy": None,
+        }
+    )
+    output = MetricsExporter(provider).render()
+
+    assert sample_value(output, "neotask_pending") == "NaN"
+    assert sample_value(output, "neotask_running") == "NaN"
+    assert sample_value(output, "neotask_cancelled") == "NaN"
+    assert sample_value(output, "neotask_queue_size") == "NaN"
+    assert sample_value(output, "neotask_active_workers") == "NaN"
+    assert sample_value(output, "neotask_oldest_pending_age_seconds") == "NaN"
+    assert sample_value(output, "neotask_storage_healthy") == "NaN"
+    assert sample_value(output, "neotask_unenqueued_pending") == "0"
+    assert sample_value(output, "neotask_success_rate") == "0.75"
+    assert '{node_id="",storage_backend=""}' in output
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, "NaN"),
+        (float("nan"), "NaN"),
+        (float("inf"), "+Inf"),
+        (float("-inf"), "-Inf"),
+        (True, "1"),
+        (False, "0"),
+        (0, "0"),
+        (1.25, "1.25"),
+    ],
+)
+def test_numeric_literals_are_prometheus_compatible(value, expected):
+    output = MetricsExporter(FakeProvider({"pending": value})).render()
+    assert sample_value(output, "neotask_pending") == expected
+
+
+def test_label_values_escape_backslash_quote_and_newline():
+    provider = FakeProvider(
+        {
+            "pending": 2,
+            "node_id": 'node"\\\nnext',
+            "storage_backend": 'mem"\\\nory',
+        }
+    )
+    output = MetricsExporter(provider).render()
+
+    expected_labels = 'node_id="node\\"\\\\\\nnext",storage_backend="mem\\"\\\\\\nory"'
+    assert f"neotask_pending{{{expected_labels}}} 2" in output
+    assert len(output.splitlines()) == len(METRIC_NAMES) * 3
+
+
+def test_explicit_queue_size_takes_precedence_over_priority_depth(snapshot):
+    snapshot["queue_size"] = 9
+    output = MetricsExporter(FakeProvider(snapshot)).render()
+    assert sample_value(output, "neotask_queue_size") == "9"
+
+
+def test_explicit_none_success_rate_is_not_replaced(snapshot):
+    snapshot["success_rate"] = None
+    output = MetricsExporter(FakeProvider(snapshot)).render()
+    assert sample_value(output, "neotask_success_rate") == "NaN"
+
+
+@pytest.mark.asyncio
+async def test_invalid_provider_and_missing_render_methods():
+    with pytest.raises(TypeError, match="get_metrics"):
+        MetricsExporter(object())
+
+    async_provider = AsyncOnlyProvider({})
+    with pytest.raises(TypeError, match="get_metrics"):
+        MetricsExporter(async_provider).render()
+
+    class SyncOnlyProvider:
+        def get_metrics(self):
+            return {}
+
+    with pytest.raises(TypeError, match="get_metrics_async"):
+        await MetricsExporter(SyncOnlyProvider()).render_async()

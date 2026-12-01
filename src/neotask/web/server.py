@@ -13,15 +13,18 @@ See LICENSE File For Details.
 import asyncio
 import inspect
 import json
+import math
 import re
+import secrets
 import threading
 import time
 import webbrowser
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from neotask.common.logger import error, info, warning
@@ -119,6 +122,9 @@ _DASHBOARD_HTML = r"""
             (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
         document.documentElement.dataset.theme = initialTheme;
     </script>
+    <script>
+        const webuiConfig = __WEBUI_CONFIG__;
+    </script>
     <style>
 __THEME_CSS__
         * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
@@ -150,6 +156,13 @@ __THEME_CSS__
         .theme-control { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
         .theme-control label { font-weight: 600; }
         .theme-control select { color: var(--text); font-weight: 600; }
+        .token-control { display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 10px;
+            border: 1px solid var(--control-border); border-radius: 10px; background: var(--surface); }
+        .token-control[hidden] { display: none; }
+        .token-control label { color: var(--muted); font-size: 11px; font-weight: 600; white-space: nowrap; }
+        .token-control input { width: 132px; padding: 5px 7px; color: var(--text); background: var(--soft);
+            border: 1px solid var(--border); border-radius: 7px; font-size: 12px; }
+        .token-control .btn { min-height: 30px; padding: 4px 10px; }
         .node-pill { display: flex; align-items: center; gap: 8px; max-width: 270px; padding: 8px 12px;
             border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--muted); font-size: 12px; }
         .node-pill strong { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -172,6 +185,8 @@ __THEME_CSS__
         .btn:active:not(:disabled) { transform: translateY(1px); }
         .btn.primary { color: var(--on-action); border-color: transparent; background: var(--action); }
         .btn.primary:hover:not(:disabled) { background: var(--action); border-color: transparent; }
+        .btn.danger { color: var(--red); border-color: color-mix(in srgb,var(--red) 45%,transparent); background: var(--red-soft); }
+        .btn.danger:hover:not(:disabled) { background: var(--red-soft); border-color: var(--red); }
         .btn .icon { width: 15px; height: 15px; }
         .select-wrap { position: relative; }
         .select-wrap select { appearance: none; min-height: 36px; padding: 7px 31px 7px 11px; color: var(--text);
@@ -279,7 +294,17 @@ __THEME_CSS__
         dialog::backdrop { background: rgba(7,12,25,.52); backdrop-filter: blur(3px); }
         .dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px; border-bottom: 1px solid var(--border); }
         .dialog-head h3 { margin: 0; font-size: 14px; }
-        .dialog-body { max-height: calc(80vh - 75px); overflow: auto; padding: 20px; }
+        .dialog-body { max-height: calc(80vh - 170px); overflow: auto; padding: 20px; }
+        .dialog-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding: 16px 20px 20px;
+            border-top: 1px solid var(--border); background: var(--soft); }
+        .dialog-actions .action-field { display: flex; flex-direction: column; gap: 5px; }
+        .dialog-actions label { color: var(--muted); font-size: 10px; font-weight: 600; }
+        .dialog-actions textarea,.dialog-actions input { min-height: 34px; padding: 7px 9px; color: var(--text);
+            background: var(--surface); border: 1px solid var(--control-border); border-radius: 8px; font-size: 12px; }
+        .dialog-actions textarea { width: 250px; min-height: 62px; resize: vertical;
+            font: 11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
+        .dialog-actions input { width: 110px; }
+        .dialog-actions .result-count { margin-left: auto; }
         .detail-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
         .detail-item label { display: block; margin-bottom: 4px; color: var(--muted); font-size: 10px; }
         .detail-item span { font-size: 12px; word-break: break-word; }
@@ -288,6 +313,13 @@ __THEME_CSS__
         pre { max-height: 250px; overflow: auto; margin: 0; padding: 13px; color: var(--text); background: var(--soft);
             border: 1px solid var(--border); border-radius: 10px; font: 11px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; white-space: pre-wrap; word-break: break-word; }
         .spin { animation: spin .8s linear infinite; }
+        .toast { position: fixed; left: 50%; bottom: 28px; z-index: 60; max-width: min(90vw,460px);
+            padding: 11px 16px; color: var(--text); background: var(--surface); border: 1px solid var(--border-strong);
+            border-radius: 10px; box-shadow: var(--shadow); font-size: 12px; font-weight: 600;
+            opacity: 0; transform: translate(-50%,10px); pointer-events: none; transition: .22s; }
+        .toast.visible { opacity: 1; transform: translate(-50%,0); }
+        .toast.success { color: var(--green); background: var(--green-soft); border-color: color-mix(in srgb,var(--green) 45%,transparent); }
+        .toast.error { color: var(--red); background: var(--red-soft); border-color: color-mix(in srgb,var(--red) 45%,transparent); }
         @keyframes spin { to { transform: rotate(360deg); } } @keyframes pulse { 50% { opacity: .35; } }
         @keyframes rise-in { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: none; } }
         @keyframes slide-in { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: none; } }
@@ -340,8 +372,12 @@ __THEME_CSS__
     <main class="shell">
         <header class="topbar">
             <div class="brand"><div class="logo" aria-hidden="true">N</div>
-                <div><h1>NeoTask 任务运营台</h1><p>单节点实时可观测 · 只读监控</p></div></div>
-            <div class="top-actions"><div class="node-pill"><span class="live-dot" id="nodeDot"></span><span>节点</span><strong id="nodeId">连接中</strong></div>
+                <div><h1>NeoTask 任务运营台</h1><p>单节点实时可观测 · 运维操作</p></div></div>
+            <div class="top-actions"><div class="token-control" id="tokenControl" hidden>
+                    <label for="tokenInput">令牌</label>
+                    <input id="tokenInput" type="password" autocomplete="off" placeholder="X-NeoTask-Token" aria-label="写操作访问令牌">
+                    <button class="btn" id="tokenSave" type="button">保存</button></div>
+                <div class="node-pill"><span class="live-dot" id="nodeDot"></span><span>节点</span><strong id="nodeId">连接中</strong></div>
                 <div class="theme-control"><label for="themeSelect">主题</label><div class="select-wrap"><select id="themeSelect">
                     <option value="light">常规白</option><option value="dark">中性暗灰</option>
                     <option value="green">护眼浅绿</option><option value="black">纯黑</option>
@@ -364,7 +400,7 @@ __THEME_CSS__
             <article class="kpi success"><div class="kpi-head"><span class="kpi-label">任务成功率</span><span class="kpi-icon"><svg class="icon"><use href="#i-check"/></svg></span></div><div class="kpi-value" id="kpiSuccess">--</div><div class="kpi-foot" id="kpiSuccessFoot">终态任务口径</div></article>
         </section>
         <section class="panel" aria-labelledby="tasksTitle">
-            <div class="panel-head"><div class="panel-title"><h2 id="tasksTitle">任务明细</h2><span class="readonly">只读</span></div><p class="panel-subtitle">指标与筛选计数来自同一次统计快照</p></div>
+            <div class="panel-head"><div class="panel-title"><h2 id="tasksTitle">任务明细</h2><span class="readonly">运维操作</span></div><p class="panel-subtitle">指标与筛选计数来自同一次统计快照</p></div>
             <div class="chips" id="statusChips" role="group" aria-label="按状态筛选">
                 <button class="chip active" data-status="" type="button" aria-pressed="true"><span class="chip-dot"></span>全部<span class="chip-count" id="countAll">--</span></button>
                 <button class="chip" data-status="pending" type="button" aria-pressed="false"><span class="chip-dot" style="--dot:var(--amber)"></span>待执行<span class="chip-count" id="countPending">--</span></button>
@@ -388,10 +424,12 @@ __THEME_CSS__
                 <button class="btn" id="prevPage" type="button" disabled><svg class="icon"><use href="#i-left"/></svg>上一页</button><span class="page-number" id="pageNumber">0 / 0</span>
                 <button class="btn" id="nextPage" type="button" disabled>下一页<svg class="icon"><use href="#i-right"/></svg></button></div></div>
         </section>
-        <footer class="footer"><span><svg class="icon"><use href="#i-lock"/></svg>此页面不会创建、修改或取消任务</span><span><svg class="icon"><use href="#i-info"/></svg>NeoTask Embedded Observability</span></footer>
+        <footer class="footer"><span><svg class="icon"><use href="#i-lock"/></svg>写操作仅限信号 / 取消 / 重试，均记入审计日志</span><span><svg class="icon"><use href="#i-info"/></svg>NeoTask Embedded Observability</span></footer>
     </main>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <dialog id="taskDialog" aria-labelledby="dialogTitle"><div class="dialog-head"><h3 id="dialogTitle">任务详情</h3>
-        <button class="icon-btn" id="dialogClose" type="button" aria-label="关闭详情"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="dialog-body" id="dialogBody"></div></dialog>
+        <button class="icon-btn" id="dialogClose" type="button" aria-label="关闭详情"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="dialog-body" id="dialogBody"></div>
+        <div class="dialog-actions" id="dialogActions"></div></dialog>
     <script>
         'use strict';
         const $ = id => document.getElementById(id);
@@ -431,6 +469,18 @@ __THEME_CSS__
         function showError(message) {
             $('errorMessage').textContent = message; $('errorBanner').classList.add('visible'); state.failed = true; updatePollUI();
         }
+        let toastTimer = null;
+        function showToast(message, kind) {
+            const toast = $('toast');
+            toast.textContent = message; toast.className = `toast visible ${kind || ''}`.trim();
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => { toast.classList.remove('visible'); }, 4200);
+        }
+        const tokenStore = {
+            read() { try { return sessionStorage.getItem('neotask-token') || ''; } catch (_) { return ''; } },
+            write(value) { try { value ? sessionStorage.setItem('neotask-token', value)
+                : sessionStorage.removeItem('neotask-token'); } catch (_) {} }
+        };
         function detailFromPayload(payload, fallback) {
             if (typeof payload === 'string') return payload;
             if (payload && typeof payload.detail === 'string') return payload.detail;
@@ -446,6 +496,25 @@ __THEME_CSS__
             try { payload = await response.json(); } catch (_) {}
             if (!response.ok) throw new Error(detailFromPayload(payload, `请求失败（HTTP ${response.status}）`));
             if (!payload || typeof payload !== 'object') throw new Error('服务返回了无法识别的数据。');
+            return payload;
+        }
+        async function writeJson(url, body) {
+            const headers = {'Content-Type': 'application/json'};
+            const token = tokenStore.read();
+            if (token) headers['X-NeoTask-Token'] = token;
+            let response;
+            try {
+                response = await fetch(url, {method: 'POST', headers, body: JSON.stringify(body),
+                    cache: 'no-store', credentials: 'same-origin'});
+            } catch (_) {
+                throw new Error('无法连接到 NeoTask 服务，请检查服务是否仍在运行。');
+            }
+            let payload = null;
+            try { payload = await response.json(); } catch (_) {}
+            if (!response.ok) {
+                if (response.status === 401) throw new Error('令牌无效或缺失，请在页面顶部填写访问令牌后重试。');
+                throw new Error(detailFromPayload(payload, `请求失败（HTTP ${response.status}）`));
+            }
             return payload;
         }
         function setLoading(loading) {
@@ -549,16 +618,98 @@ __THEME_CSS__
             if (kind === 'error') $('stateRetry').addEventListener('click',loadData);
             $('prevPage').disabled = true; $('nextPage').disabled = true; $('exportButton').disabled = true;
         }
-        function openTask(task) {
-            $('dialogTitle').textContent = task.task_id || '任务详情';
+        function renderDetail(task) {
             const details = [['状态',labels[task.status]||task.status],['优先级',task.priority],['节点',task.node_id],['重试次数',task.retry_count],
                 ['创建时间',formatTime(task.created_at)],['开始时间',formatTime(task.started_at)],['完成时间',formatTime(task.completed_at)]];
             $('dialogBody').innerHTML = `<div class="detail-grid">${details.map(([label,value]) =>
                 `<div class="detail-item"><label>${label}</label><span>${escapeHtml(missing(value)?'--':value)}</span></div>`).join('')}</div>
-                <div class="detail-section"><h4>任务数据</h4><pre></pre></div><div class="detail-section"><h4>执行结果</h4><pre></pre></div>`;
+                <div class="detail-section"><h4>任务数据</h4><pre></pre></div><div class="detail-section"><h4>执行结果</h4><pre></pre></div>
+                <div class="detail-section"><h4>失败原因</h4><pre></pre></div>`;
             const pres = $('dialogBody').querySelectorAll('pre');
-            pres[0].textContent = JSON.stringify(parseJson(task.data),null,2) ?? '--'; pres[1].textContent = JSON.stringify(parseJson(task.result),null,2) ?? '--';
+            pres[0].textContent = JSON.stringify(parseJson(task.data),null,2) ?? '--';
+            pres[1].textContent = JSON.stringify(parseJson(task.result),null,2) ?? '--';
+            pres[2].textContent = task.error || task.failure_reason || '--';
+            renderActions(task);
+        }
+        function actionField(label, node) {
+            const wrap = document.createElement('div'); wrap.className = 'action-field';
+            const text = document.createElement('label'); text.textContent = label;
+            wrap.append(text, node); return wrap;
+        }
+        function actionButton(label, className, handler) {
+            const button = document.createElement('button'); button.type = 'button';
+            button.className = `btn ${className}`.trim(); button.textContent = label;
+            button.addEventListener('click', () => handler(button)); return button;
+        }
+        const actionDone = { signal: '已发送信号', cancel: '已取消', retry: '已触发重试' };
+        function renderActions(task) {
+            const target = $('dialogActions'); target.replaceChildren();
+            const status = String(task.status || '');
+            if (status === 'waiting') {
+                const payloadInput = document.createElement('textarea');
+                payloadInput.placeholder = '可选：信号载荷 JSON，例如 {"approved": true}';
+                payloadInput.setAttribute('aria-label','信号载荷 JSON');
+                target.appendChild(actionField('信号载荷（可选 JSON）', payloadInput));
+                target.appendChild(actionButton('发送信号','primary', button => {
+                    const body = {}; const raw = payloadInput.value.trim();
+                    if (raw) {
+                        let payload;
+                        try { payload = JSON.parse(raw); }
+                        catch (_) { showToast('信号载荷必须是有效 JSON', 'error'); return; }
+                        body.payload = payload;
+                    }
+                    performAction(task, 'signal', body, button);
+                }));
+            }
+            if (['pending','running','waiting'].includes(status)) {
+                target.appendChild(actionButton('取消任务','danger', button => {
+                    if (window.confirm(`确认取消任务 ${task.task_id}？取消后不可恢复。`))
+                        performAction(task, 'cancel', {}, button);
+                }));
+            }
+            if (['failed','cancelled'].includes(status)) {
+                const delayInput = document.createElement('input'); delayInput.type = 'number';
+                delayInput.min = '0'; delayInput.max = '86400'; delayInput.step = '1'; delayInput.value = '0';
+                delayInput.setAttribute('aria-label','重试延迟秒数');
+                target.appendChild(actionField('延迟重试（秒）', delayInput));
+                target.appendChild(actionButton('重试任务','primary', button => {
+                    const delay = Number(delayInput.value || 0);
+                    if (!Number.isFinite(delay) || delay < 0 || delay > 86400) {
+                        showToast('延迟必须在 0–86400 秒之间', 'error'); return;
+                    }
+                    performAction(task, 'retry', { delay }, button);
+                }));
+            }
+            const hint = document.createElement('span'); hint.className = 'result-count';
+            hint.textContent = target.childElementCount ? '写操作会记入审计日志' : '当前状态没有可用操作';
+            target.appendChild(hint);
+        }
+        async function performAction(task, action, body, button) {
+            button.disabled = true; button.setAttribute('aria-busy','true');
+            try {
+                await writeJson(`/api/tasks/${encodeURIComponent(task.task_id)}/${action}`, body);
+                showToast(`任务 ${task.task_id} ${actionDone[action]}`, 'success');
+                $('taskDialog').close(); loadData();
+            } catch (err) {
+                showToast(err.message || '操作失败，请稍后重试。', 'error');
+                button.disabled = false; button.removeAttribute('aria-busy');
+            }
+        }
+        async function openTask(task) {
+            $('dialogTitle').textContent = task.task_id || '任务详情';
+            $('dialogBody').innerHTML = `<div class="state"><div class="state-icon">${icon('refresh')}</div>
+                <h3>正在读取任务详情</h3><p>操作按钮会在详情加载后出现</p></div>`;
+            $('dialogActions').replaceChildren();
             if (typeof $('taskDialog').showModal === 'function') $('taskDialog').showModal();
+            if (!task.task_id) { renderDetail(task); return; }
+            try {
+                const detail = await fetchJson(`/api/tasks/${encodeURIComponent(task.task_id)}`);
+                $('dialogTitle').textContent = detail.task_id || task.task_id;
+                renderDetail(detail);
+            } catch (err) {
+                $('dialogBody').innerHTML = `<div class="state"><div class="state-icon">${icon('alert')}</div>
+                    <h3>无法读取任务详情</h3><p>${escapeHtml(err.message || '请稍后重试。')}</p></div>`;
+            }
         }
         function exportCsv() {
             if (!state.tasks.length) return;
@@ -589,6 +740,13 @@ __THEME_CSS__
         $('prevPage').addEventListener('click',() => { state.offset = Math.max(0,state.offset-state.limit); loadData(); });
         $('nextPage').addEventListener('click',() => { if (state.offset+state.limit < state.total) { state.offset += state.limit; loadData(); } });
         $('exportButton').addEventListener('click',exportCsv); $('dialogClose').addEventListener('click',() => $('taskDialog').close());
+        if (webuiConfig && webuiConfig.token_required) {
+            $('tokenControl').hidden = false; $('tokenInput').value = tokenStore.read();
+        }
+        $('tokenSave').addEventListener('click',() => {
+            tokenStore.write($('tokenInput').value.trim());
+            showToast('令牌已保存到当前标签页', 'success');
+        });
         $('taskDialog').addEventListener('click',event => { if (event.target === $('taskDialog')) $('taskDialog').close(); });
         document.addEventListener('visibilitychange',() => { if (document.hidden) { clearTimeout(state.timer); if (state.controller) state.controller.abort(); }
             else if (!state.paused) loadData(); });
@@ -603,11 +761,13 @@ class WebUIServer:
     """在独立线程运行只读仪表盘。"""
 
     def __init__(self, scheduler: Any, host: str = "127.0.0.1",
-                 port: int = 8080, auto_open: bool = False):
+                 port: int = 8080, auto_open: bool = False,
+                 token: Optional[str] = None):
         self.scheduler = scheduler
         self.host = host
         self.port = port
         self.auto_open = auto_open
+        self.token = token
         self._thread: Optional[threading.Thread] = None
         self._server: Optional[uvicorn.Server] = None
         self._running = False
@@ -641,7 +801,7 @@ class WebUIServer:
                     server = self._server
                     startup_error = self._startup_error
                 if startup_error is not None:
-                    thread.join(timeout=2)
+                    thread.join()
                     self._reset_state()
                     raise RuntimeError(f"Web UI 启动失败: {startup_error}") from startup_error
                 if server is not None and server.started:
@@ -652,7 +812,7 @@ class WebUIServer:
                         webbrowser.open(f"http://{self._display_host()}:{self.port}")
                     return
                 if not thread.is_alive():
-                    thread.join(timeout=2)
+                    thread.join()
                     self._reset_state()
                     cause = startup_error or RuntimeError("uvicorn 未进入运行状态")
                     raise RuntimeError(f"Web UI 启动失败: {cause}") from cause
@@ -730,7 +890,8 @@ class WebUIServer:
                 raise RuntimeError("监控接口未返回异步结果")
             metrics = dict(await snapshot)
         for key in ("active_workers", "worker_concurrency", "retry_queue_size",
-                    "oldest_pending_age_seconds", "storage_backend", "storage_healthy"):
+                    "oldest_pending_age_seconds", "storage_backend", "storage_healthy",
+                    "unenqueued_pending"):
             stats[key] = metrics.get(key)
         stats["runtime_metrics"] = metrics
 
@@ -785,20 +946,93 @@ class WebUIServer:
                             limit: int, offset: int):
         matches: List[Dict[str, Any]] = []
         batch_offset = 0
+        list_tasks = self._task_provider("list_tasks_async")
         while True:
-            batch = await self.scheduler.list_tasks_async(status, limit=200, offset=batch_offset)
+            batch = await list_tasks(status, limit=200, offset=batch_offset)
             matches.extend(task for task in batch if self._matches_search(task, search))
             if len(batch) < 200:
                 break
             batch_offset += len(batch)
         return [self._normalize_task(task) for task in matches[offset:offset + limit]], len(matches)
 
+    def _task_provider(self, method: str):
+        provider = getattr(self.scheduler, method, None)
+        if callable(provider):
+            return provider
+        pool = getattr(self.scheduler, "_pool", None)
+        provider = getattr(pool, method, None)
+        if callable(provider):
+            return provider
+        raise RuntimeError(f"调度器未提供异步任务接口: {method}")
+
+    async def _get_task(self, task_id: str) -> Dict[str, Any]:
+        task = await self._task_provider("get_task_async")(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return self._normalize_task(task)
+
+    @staticmethod
+    def _audit(action: str, task_id: str, outcome: str, reason: str = "") -> None:
+        record = {
+            "at": datetime.now().astimezone().isoformat(),
+            "action": action,
+            "task_id": task_id,
+            "outcome": outcome,
+        }
+        if reason:
+            record["reason"] = reason
+        message = f"Web UI audit: {json.dumps(record, ensure_ascii=False)}"
+        (info if outcome == "success" else warning)(message)
+
+    async def _validate_write_request(self, request: Request) -> Dict[str, Any]:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            raise HTTPException(status_code=415, detail="写接口必须使用 application/json")
+        fetch_site = request.headers.get("sec-fetch-site", "").lower()
+        if fetch_site and fetch_site not in ("same-origin", "same-site", "none"):
+            raise HTTPException(status_code=403, detail="已拒绝跨站写请求")
+        origin = request.headers.get("origin")
+        if origin:
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.netloc
+                or parsed.netloc.casefold() != request.headers.get("host", "").casefold()
+            ):
+                raise HTTPException(status_code=403, detail="Origin 与当前站点不一致")
+        if self.token:
+            supplied = request.headers.get("x-neotask-token", "")
+            if not secrets.compare_digest(supplied, self.token):
+                raise HTTPException(status_code=401, detail="token 无效或缺失")
+
+        chunks = []
+        body_size = 0
+        async for chunk in request.stream():
+            body_size += len(chunk)
+            if body_size > 65536:
+                raise HTTPException(status_code=413, detail="请求体不能超过 64 KiB")
+            chunks.append(chunk)
+        body = b"".join(chunks)
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="请求体必须是有效 JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+        return payload
+
     def _create_app(self) -> FastAPI:
         app = FastAPI(title="NeoTask Task Dashboard")
+        operation_statuses = {
+            "signal": {"waiting"},
+            "cancel": {"pending", "running", "waiting"},
+            "retry": {"failed", "cancelled"},
+        }
 
         @app.get("/", response_class=HTMLResponse)
         async def root():
-            return HTMLResponse(_DASHBOARD_HTML)
+            config = json.dumps({"token_required": bool(self.token)})
+            return HTMLResponse(_DASHBOARD_HTML.replace("__WEBUI_CONFIG__", config))
 
         @app.get("/api/stats")
         async def get_stats():
@@ -811,10 +1045,12 @@ class WebUIServer:
         @app.get("/api/tasks")
         async def list_tasks(status: Optional[str] = None, limit: str = "50", offset: str = "0",
                              search: Optional[str] = None):
+            if status == "all":
+                status = None
             if status is not None and status not in _STATUS_FIELDS:
                 raise HTTPException(
                     status_code=400,
-                    detail="无效的 status，仅支持 pending/running/waiting/success/failed/cancelled",
+                    detail="无效的 status，仅支持 all/pending/running/waiting/success/failed/cancelled",
                 )
             page_limit = self._parse_page_value(limit, "limit", 200)
             page_offset = self._parse_page_value(offset, "offset")
@@ -825,7 +1061,7 @@ class WebUIServer:
                 stats, page = await asyncio.gather(
                     self._collect_stats(),
                     self._search_tasks(status, query, page_limit, page_offset)
-                    if query else self.scheduler.list_tasks_async(
+                    if query else self._task_provider("list_tasks_async")(
                         status, limit=page_limit, offset=page_offset
                     ),
                 )
@@ -839,6 +1075,67 @@ class WebUIServer:
                 total = stats["total"] if status is None else stats[_STATUS_FIELDS[status]]
             return {"tasks": tasks, "total": total, "limit": page_limit, "offset": page_offset,
                     "status": status, "search": query, "stats": stats}
+
+        @app.get("/api/tasks/{task_id}")
+        async def get_task(task_id: str):
+            try:
+                return await self._get_task(task_id)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                error("Web UI 任务详情读取失败: %s", exc)
+                raise HTTPException(status_code=503, detail="任务服务暂时不可用，请稍后重试") from exc
+
+        async def operate(request: Request, task_id: str, action: str):
+            try:
+                payload = await self._validate_write_request(request)
+                task = await self._get_task(task_id)
+                status = str(task.get("status", ""))
+                if status not in operation_statuses[action]:
+                    reason = f"status={status} 不允许执行 {action}"
+                    self._audit(action, task_id, "rejected", reason)
+                    raise HTTPException(status_code=400, detail=reason)
+                if action == "signal":
+                    argument = payload.get("payload")
+                elif action == "retry":
+                    argument = payload.get("delay", 0)
+                    if (
+                        isinstance(argument, bool)
+                        or not isinstance(argument, (int, float))
+                        or not math.isfinite(argument)
+                        or not 0 <= argument <= 86400
+                    ):
+                        self._audit(action, task_id, "rejected", "invalid delay")
+                        raise HTTPException(status_code=400, detail="delay 必须在 0..86400 秒之间")
+                else:
+                    argument = None
+                provider = self._task_provider(f"{action}_async")
+                changed = provider(task_id, argument) if argument is not None else provider(task_id)
+                changed = await changed
+                if not changed:
+                    reason = "任务状态已变化或操作未生效"
+                    self._audit(action, task_id, "rejected", reason)
+                    raise HTTPException(status_code=409, detail=reason)
+                self._audit(action, task_id, "success")
+                return {"ok": True, "action": action, "task_id": task_id}
+            except HTTPException:
+                raise
+            except Exception as exc:
+                self._audit(action, task_id, "failed", type(exc).__name__)
+                error("Web UI 任务操作失败: action=%s, error=%s", action, exc)
+                raise HTTPException(status_code=503, detail="任务操作暂时不可用，请稍后重试") from exc
+
+        @app.post("/api/tasks/{task_id}/signal")
+        async def signal_task(request: Request, task_id: str):
+            return await operate(request, task_id, "signal")
+
+        @app.post("/api/tasks/{task_id}/cancel")
+        async def cancel_task(request: Request, task_id: str):
+            return await operate(request, task_id, "cancel")
+
+        @app.post("/api/tasks/{task_id}/retry")
+        async def retry_task(request: Request, task_id: str):
+            return await operate(request, task_id, "retry")
 
         return app
 

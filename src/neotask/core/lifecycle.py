@@ -1957,36 +1957,12 @@ class TaskLifecycleManager:
             limit: int = 100,
             offset: int = 0
     ) -> List[Task]:
-        """列出任务
-
-        不指定 ``status`` 时按状态轮流取样：各状态分别取出最多 ``limit`` 条，
-        再逐轮交错合并。这样既不会被某一状态的大量任务挤掉其它状态，也能
-        保证返回数量随 ``limit`` 生效（``limit`` 小于状态数时也至少返回一条，
-        而不是按 ``limit // 状态数`` 得到 0 条）。
-        """
-        if status:
-            return await self._task_repo.list_by_status(status, limit, offset)
+        """按稳定的 ``created_at DESC, task_id ASC`` 顺序列出任务。"""
         if limit <= 0:
             return []
-
-        per_status = [
-            await self._task_repo.list_by_status(s, offset + limit, 0)
-            for s in TaskStatus
-        ]
-        tasks: List[Task] = []
-        index = 0
-        while len(tasks) < offset + limit:
-            appended = False
-            for batch in per_status:
-                if index < len(batch):
-                    tasks.append(batch[index])
-                    appended = True
-                    if len(tasks) >= offset + limit:
-                        break
-            if not appended:
-                break
-            index += 1
-        return tasks[offset:]
+        if status:
+            return await self._task_repo.list_by_status(status, limit, offset)
+        return await self._task_repo.list_recent(limit, offset)
 
     async def _emit_event(self, event_type: str, task_id: str, data=None):
         """发送事件"""

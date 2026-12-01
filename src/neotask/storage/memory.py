@@ -26,6 +26,7 @@ from neotask.storage.base import (
     QueueRepository,
     new_cost_summary,
     record_task_cost,
+    recent_task_sort_key,
     waiting_timeout_at,
 )
 
@@ -214,23 +215,24 @@ class MemoryTaskRepository(TaskRepository):
         Returns:
             任务列表
         """
+        if limit <= 0:
+            return []
         with self._lock:
-            # 先按 offset/limit 截断再克隆：旧实现会克隆全部匹配任务后切片，
-            # 任务量大时一次列表查询就可能深拷贝上万个任务。
-            result: List[Task] = []
-            skipped = 0
-            for task in self._tasks.values():
-                if task.status != status:
-                    continue
-                if skipped < offset:
-                    skipped += 1
-                    continue
-                if len(result) >= limit:
-                    break
-                result.append(task.clone())
-            if is_debug_enabled():
-                debug(f"Listed {len(result)} tasks with status {status.value}")
-            return result
+            matched = sorted(
+                (task for task in self._tasks.values() if task.status == status),
+                key=recent_task_sort_key,
+            )
+            result = [task.clone() for task in matched[offset:offset + limit]]
+        if is_debug_enabled():
+            debug(f"Listed {len(result)} tasks with status {status.value}")
+        return result
+
+    async def list_recent(self, limit: int = 100, offset: int = 0) -> List[Task]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            matched = sorted(self._tasks.values(), key=recent_task_sort_key)
+            return [task.clone() for task in matched[offset:offset + limit]]
 
     async def count_by_status(self, status: TaskStatus) -> int:
         """统计指定状态的任务数量（不拷贝任务对象）"""

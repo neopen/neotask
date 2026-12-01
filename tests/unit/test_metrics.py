@@ -572,9 +572,30 @@ class TestTaskPoolMetrics:
         finally:
             pool.shutdown()
 
+    def test_get_metrics_reports_cancelled_counter(self):
+        pool = TaskPool(lambda x: x, config=TaskPoolConfig(worker_concurrency=1))
+        pool.start()
+        try:
+            # 暂停出队，保证任务稳定停在 PENDING 再取消
+            pool.pause()
+            task_id = pool.submit(1)
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["pending"] < 1:
+                time.sleep(0.01)
+            assert pool.cancel(task_id) is True
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["cancelled"] < 1:
+                time.sleep(0.01)
+            snapshot = pool.get_metrics()
+            assert snapshot["cancelled"] == 1
+            assert snapshot["pending"] == 0
+        finally:
+            pool.shutdown()
+
     def test_on_metrics_pushes_and_cancels(self):
         pool = TaskPool(lambda x: x)
-        pool.start()
         received = []
         event = threading.Event()
         try:

@@ -585,11 +585,30 @@ config = SchedulerConfig(
 ```
 
 
+#### 停机与恢复语义
+
+`shutdown(graceful=True)` 先禁用队列、等待已入队任务排空，再停止 Worker；`graceful=False`
+直接停止调度与 Worker，不主动改写任务状态。两种模式的恢复边界：
+
+| 任务状态 | 优雅停机（默认） | 非优雅停机 / 进程崩溃 | 重启后行为 |
+| :--- | :--- | :--- | :--- |
+| `pending`（已入队） | 等待执行完成 | 保留在持久队列 | 持久队列恢复后继续执行（memory 后端随进程丢失） |
+| `running` | 等待当前执行完成 | 执行被中断，存储可能保持 `running` | 不保证自动重跑；由回收器按节点视图回收或手动 `retry` |
+| `waiting` | 不执行、不取消 | 保持 `waiting` | 保持 `waiting`，不自动执行；`signal` 后重新入队 |
+| 未到期延时任务 | 默认保留；`drain_delayed_on_shutdown=True` 时立即执行 | 保留在延时队列 / 时间轮 | 按原到期时间继续等待 |
+| 周期任务 / Cron | 只停止调度，不补跑 | 定义保留在存储 | 重启后恢复定义并按 `next_run` 继续 |
+| `create_pending_task()` 显式任务 | 不执行 | 不执行 | 不自动执行；`get_metrics()["unenqueued_pending"]` 计数可见 |
+
+> `waiting` 任务在停机时既不会被 drain 也不会被取消：它不属于“已入队待执行”，
+> 恢复后仍需外部 `signal` 才能继续。以上矩阵由
+> `tests/integration/test_shutdown_recovery_matrix.py` 回归覆盖。
+
+
 
 ## 版本与展望
 
 
-### 当前能力（v1.3.0 待发布）
+### 当前能力（v1.4.0）
 
 - ✅ 即时任务队列（优先级、并发控制、批量提交）
 - ✅ 内存/SQLite/Redis 存储；周期任务持久化与跨重启恢复
@@ -600,6 +619,10 @@ config = SchedulerConfig(
 - ✅ 断点续跑、成本上报、父子任务关联、本地上下文存储、自定义失败原因（v1.1）
 - ✅ 轻量监控快照 `get_metrics()` 与周期推送 `on_metrics()`（v1.2）
 - ✅ 人工介入：`WAITING` 状态、`wait_for_signal()` / `pool.signal()`、等待超时（v1.3）
+- ✅ 三后端稳定的 `created_at DESC, task_id ASC` 列表分页与 `list_recent()`（v1.4）
+- ✅ 嵌入式单节点操作台：任务详情 + signal / cancel / retry，JSON + 同源校验 + 可选 token + 审计日志（v1.4）
+- ✅ Prometheus 导出器 `MetricsExporter` 与 `neotask[metrics]` extra（v1.4）
+- ✅ 停机 / 崩溃恢复行为矩阵与“未入队 pending”指标（v1.4）
 - ✅ 可选 Web UI（`pip install neotask[ui]`）
 
 ### 发展路线图
@@ -656,10 +679,10 @@ timeline
                : 信号唤醒与 checkpoint 续跑
 
     section v1.4 导出与可靠性
-        计划中 : Prometheus 导出器（可选）
-               : 崩溃恢复边界
-               : 优雅停机配置
-               : 重试语义统一
+        已交付 : 任务列表稳定分页
+               : 单节点操作台（signal/cancel/retry）
+               : Prometheus 导出器（可选）
+               : 停机与崩溃恢复矩阵
 
     section v2.0 NeoFlow 执行面
         计划中 : 任务消费者（拉取）
@@ -685,7 +708,7 @@ timeline
 | 监控快照 `get_metrics` / 周期推送 `on_metrics` | ✅ 已交付（v1.2） | `api/task_pool.py`、`monitor/` |
 | Web UI 监控面板（可选 extra） | ✅ 已交付 | `web/` |
 | 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已实现（v1.3，待发布） | `core/signal.py`、`core/lifecycle.py` |
-| Prometheus 导出器 / 可靠性补强 | 🚧 计划中（v1.4） | - |
+| 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 
 ------

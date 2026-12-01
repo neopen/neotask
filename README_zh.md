@@ -145,7 +145,7 @@ graph TB
 
 **发展路线图**
 
-**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的简单 Web UI 面板（`neotask[ui]`），只展示当前节点的任务状态，不做跨节点视图，也不是管理控制台。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
+**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情与 signal / cancel / retry，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
 
 ```mermaid
 timeline
@@ -239,7 +239,7 @@ timeline
 
 ### 安装
 
-**环境要求**：Python ≥ 3.8。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis、psutil 等为可选扩展，按需安装。
+**环境要求**：Python ≥ 3.8。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis（`neotask[redis]`）、psutil（`neotask[monitor]`）、单节点操作台（`neotask[ui]`）与 Prometheus 导出器（`neotask[metrics]`）等为可选扩展，按需安装。
 
 ```sh
 # 基础安装
@@ -564,7 +564,7 @@ neotask/
 ├── event/         # 事件总线
 ├── monitor/       # 指标、健康检查、上报
 ├── distributed/   # 节点管理、协调器、分片
-├── web/           # 可选：单节点任务状态面板
+├── web/           # 可选：单节点操作台
 ├── utils/         # 专用事件循环、Redis/SQLite 代理
 ├── models/        # 任务与配置模型
 └── common/        # 日志、异常

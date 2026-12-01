@@ -161,7 +161,7 @@ graph TB
 
 **Development Roadmap**
 
-> **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (e.g. NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event). v2.0 (NeoFlow execution-plane integration) is **deferred**; built-in DAG, dynamic routing and a plugin system remain out of scope. The only UI is an optional simple Web UI panel (`neotask[ui]`) that shows the task status of the current node — it is not a management console and has no cross-node view. The task/event wire contract is frozen across 1.x — see [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md).
+> **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (e.g. NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event). v2.0 (NeoFlow execution-plane integration) is **deferred**; built-in DAG, dynamic routing and a plugin system remain out of scope. The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry, with audit logging and optional token protection. It has no cross-node view and no delete operation. The task/event wire contract is frozen across 1.x — see [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md).
 
 ```mermaid
 timeline
@@ -253,7 +253,7 @@ timeline
 
 ### Installation
 
-**Requirements**: Python ≥ 3.8. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis, psutil, and the simple single-node Web UI panel (`neotask[ui]`) are optional extras.
+**Requirements**: Python ≥ 3.8. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis (`neotask[redis]`), psutil (`neotask[monitor]`), the single-node operations panel (`neotask[ui]`), and the Prometheus exporter (`neotask[metrics]`) are optional extras.
 
 ```sh
 # Basic installation

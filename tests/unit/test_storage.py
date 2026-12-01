@@ -10,25 +10,25 @@ See LICENSE File For Details.
 @Time: 2026/4/15
 """
 
+import asyncio
 import json
 import os
 import tempfile
-import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from neotask.common.constants import redis_key
 from neotask.models.config import StorageConfig
-from neotask.models.task import Task, TaskStatus, TaskPriority
+from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.factory import StorageFactory
-from neotask.storage.memory import MemoryTaskRepository, MemoryQueueRepository
+from neotask.storage.memory import MemoryQueueRepository, MemoryTaskRepository
 from neotask.storage.redis import (
+    _CREATED_INDEX_KEY,
+    _CREATED_INDEX_READY_KEY,
     RedisCheckpointRepository,
     RedisQueueRepository,
     RedisTaskRepository,
-    _CREATED_INDEX_KEY,
-    _CREATED_INDEX_READY_KEY,
 )
 from neotask.storage.sqlite import (
     SQLiteCheckpointRepository,
@@ -556,6 +556,24 @@ class TestRedisStorage:
         yield repo
         await repo.close()
 
+    @pytest.fixture(autouse=True)
+    async def redis_raw(self):
+        """清空测试库并返回原始客户端。
+
+        其它模块（尤其集成测试）可能在同一个测试库遗留键，精确分页/索引断言
+        需要从空库开始；只在专用测试库执行，绝不指向生产库。
+        """
+        import redis.asyncio as aioredis
+
+        client = aioredis.from_url(
+            os.environ["REDIS_TEST_URL"], decode_responses=True
+        )
+        await client.flushdb()
+        try:
+            yield client
+        finally:
+            await client.close()
+
     @pytest.mark.asyncio
     async def test_task_crud(self, redis_task_repo):
         """测试任务 CRUD"""
@@ -592,7 +610,7 @@ class TestRedisStorage:
 
     @pytest.mark.asyncio
     async def test_created_index_is_maintained_by_all_creation_paths(
-        self, redis_task_repo, redis_queue_repo, redis_client
+        self, redis_task_repo, redis_queue_repo, redis_raw
     ):
         base = datetime(2026, 1, 1, tzinfo=timezone.utc)
         specs = [
@@ -616,7 +634,7 @@ class TestRedisStorage:
             recent = await redis_task_repo.list_recent(limit=10)
             assert {task.task_id for task in recent} >= {task.task_id for task in specs}
             for task in specs:
-                score = await redis_client.zscore(_CREATED_INDEX_KEY, task.task_id)
+                score = await redis_raw.zscore(_CREATED_INDEX_KEY, task.task_id)
                 assert score == -task.created_at.timestamp()
         finally:
             await redis_task_repo.delete_batch([task.task_id for task in specs])
@@ -625,33 +643,33 @@ class TestRedisStorage:
 
     @pytest.mark.asyncio
     async def test_created_index_backfills_legacy_tasks_and_cleans_stale_members(
-        self, redis_task_repo, redis_client
+        self, redis_task_repo, redis_raw
     ):
         task_id = "redis-index-legacy"
         stale_id = "redis-index-stale"
-        marker_before = await redis_client.get(_CREATED_INDEX_READY_KEY)
+        marker_before = await redis_raw.get(_CREATED_INDEX_READY_KEY)
         created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         task = Task(task_id=task_id, data={}, status=TaskStatus.PENDING, created_at=created_at)
         try:
-            await redis_client.delete(_CREATED_INDEX_READY_KEY)
-            await redis_client.set(redis_key(f"task:{task_id}"), json.dumps(task.to_dict()))
-            await redis_client.zadd(_CREATED_INDEX_KEY, {stale_id: 0.0})
+            await redis_raw.delete(_CREATED_INDEX_READY_KEY)
+            await redis_raw.set(redis_key(f"task:{task_id}"), json.dumps(task.to_dict()))
+            await redis_raw.zadd(_CREATED_INDEX_KEY, {stale_id: 0.0})
 
             await redis_task_repo.ensure_ready()
 
-            assert await redis_client.zscore(_CREATED_INDEX_KEY, task_id) == (
+            assert await redis_raw.zscore(_CREATED_INDEX_KEY, task_id) == (
                 -created_at.timestamp()
             )
             recent = await redis_task_repo.list_recent(limit=1)
             assert recent[0].task_id == task_id
-            assert await redis_client.zscore(_CREATED_INDEX_KEY, stale_id) is None
+            assert await redis_raw.zscore(_CREATED_INDEX_KEY, stale_id) is None
         finally:
-            await redis_client.delete(redis_key(f"task:{task_id}"))
-            await redis_client.zrem(_CREATED_INDEX_KEY, task_id, stale_id)
+            await redis_raw.delete(redis_key(f"task:{task_id}"))
+            await redis_raw.zrem(_CREATED_INDEX_KEY, task_id, stale_id)
             if marker_before is None:
-                await redis_client.delete(_CREATED_INDEX_READY_KEY)
+                await redis_raw.delete(_CREATED_INDEX_READY_KEY)
             else:
-                await redis_client.set(_CREATED_INDEX_READY_KEY, marker_before)
+                await redis_raw.set(_CREATED_INDEX_READY_KEY, marker_before)
 
     @pytest.mark.asyncio
     async def test_count_by_status(self, redis_task_repo):

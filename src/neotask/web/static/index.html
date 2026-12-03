@@ -180,12 +180,12 @@ __THEME_CSS__
         .page-number { min-width: 68px; text-align: center; }
         .footer { display: flex; justify-content: space-between; gap: 12px; margin-top: 18px; color: var(--faint); font-size: 10px; }
         .footer span { display: inline-flex; align-items: center; gap: 6px; }
-        dialog { width: min(620px,calc(100vw - 30px)); max-height: 80vh; padding: 0; color: var(--text); background: var(--surface);
-            border: 1px solid var(--border); border-radius: 17px; box-shadow: var(--shadow); }
+        dialog { width: min(760px,calc(100vw - 30px)); max-height: 86vh; padding: 0; overflow: hidden; color: var(--text);
+            background: var(--surface); border: 1px solid var(--border); border-radius: 17px; box-shadow: var(--shadow); }
         dialog::backdrop { background: rgba(7,12,25,.52); backdrop-filter: blur(3px); }
         .dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px; border-bottom: 1px solid var(--border); }
         .dialog-head h3 { margin: 0; font-size: 14px; }
-        .dialog-body { max-height: calc(80vh - 170px); overflow: auto; padding: 20px; }
+        .dialog-body { max-height: calc(86vh - 170px); overflow: auto; padding: 20px; }
         .dialog-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding: 16px 20px 20px;
             border-top: 1px solid var(--border); background: var(--soft); }
         .dialog-actions .action-field { display: flex; flex-direction: column; gap: 5px; }
@@ -196,6 +196,10 @@ __THEME_CSS__
             font: 11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
         .dialog-actions input { width: 110px; }
         .dialog-actions .result-count { margin-left: auto; }
+        #confirmDialog { width: min(400px,calc(100vw - 30px)); }
+        .confirm-body { padding: 20px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+        .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px 18px;
+            border-top: 1px solid var(--border); background: var(--soft); }
         .detail-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
         .detail-item label { display: block; margin-bottom: 4px; color: var(--muted); font-size: 10px; }
         .detail-item span { font-size: 12px; word-break: break-word; }
@@ -342,6 +346,10 @@ __THEME_CSS__
     <dialog id="taskDialog" aria-labelledby="dialogTitle"><div class="dialog-head"><h3 id="dialogTitle">任务详情</h3>
         <button class="icon-btn" id="dialogClose" type="button" aria-label="关闭详情"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="dialog-body" id="dialogBody"></div>
         <div class="dialog-actions" id="dialogActions"></div></dialog>
+    <dialog id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmBody"><div class="dialog-head">
+        <h3 id="confirmTitle">确认操作</h3></div><div class="confirm-body" id="confirmBody"></div>
+        <div class="confirm-actions"><button class="btn" id="confirmCancel" type="button">取消</button>
+        <button class="btn primary" id="confirmOk" type="button">确认</button></div></dialog>
     <script>
         'use strict';
         const $ = id => document.getElementById(id);
@@ -350,6 +358,8 @@ __THEME_CSS__
             timer: null, controller: null, requestId: 0, selected: new Set() };
         const labels = { pending: '待执行', running: '运行中', waiting: '等待中', success: '已成功', failed: '失败', cancelled: '已取消' };
         const batchStatuses = { cancel: new Set(['pending','running','waiting']), retry: new Set(['failed','cancelled']) };
+        const priorityNames = ['紧急','高','普通','低'];
+        function priorityName(value) { return priorityNames[Math.max(0,Math.min(3,Number(value)||0))]; }
         const pageSizes = [10,25,50,100];
         function syncUrl() {
             const params = new URLSearchParams();
@@ -409,6 +419,27 @@ __THEME_CSS__
             toast.textContent = message; toast.className = `toast visible ${kind || ''}`.trim();
             clearTimeout(toastTimer);
             toastTimer = setTimeout(() => { toast.classList.remove('visible'); }, 4200);
+        }
+        function confirmAction(message, options = {}) {
+            return new Promise(resolve => {
+                const dialog = $('confirmDialog'), ok = $('confirmOk'), cancel = $('confirmCancel');
+                $('confirmBody').textContent = message;
+                ok.textContent = options.confirmText || '确认';
+                ok.className = options.danger ? 'btn danger' : 'btn primary';
+                let settled = false;
+                function finish(value) {
+                    if (settled) return; settled = true;
+                    ok.removeEventListener('click', onOk); cancel.removeEventListener('click', onCancel);
+                    dialog.removeEventListener('cancel', onCancel); dialog.removeEventListener('close', onClose);
+                    if (dialog.open) dialog.close();
+                    resolve(value);
+                }
+                const onOk = () => finish(true), onCancel = () => finish(false), onClose = () => finish(false);
+                ok.addEventListener('click', onOk); cancel.addEventListener('click', onCancel);
+                dialog.addEventListener('cancel', onCancel); dialog.addEventListener('close', onClose);
+                if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
+                (options.danger ? cancel : ok).focus();
+            });
         }
         const tokenStore = {
             read() { try { return sessionStorage.getItem('neotask-token') || ''; } catch (_) { return ''; } },
@@ -547,7 +578,7 @@ __THEME_CSS__
                 statusCell.appendChild(badge); row.appendChild(statusCell);
                 const priority = Math.max(0,Math.min(3,Number(task.priority)||0)); const priorityCell = cell('', '优先级');
                 const priorityWrap = document.createElement('span'); priorityWrap.className = 'priority';
-                priorityWrap.innerHTML = `<span class="priority-bars">${[1,2,3].map(level => `<i class="${level <= priority ? 'on' : ''}"></i>`).join('')}</span>${['紧急','高','普通','低'][priority]}`;
+                priorityWrap.innerHTML = `<span class="priority-bars">${[1,2,3].map(level => `<i class="${level <= priority ? 'on' : ''}"></i>`).join('')}</span>${priorityName(priority)}`;
                 priorityCell.appendChild(priorityWrap); row.appendChild(priorityCell);
                 const progress = Math.max(0,Math.min(1,Number(task.progress)||0)); const progressCell = cell('', '进度');
                 const meta = document.createElement('div'); meta.className = 'progress-meta';
@@ -624,7 +655,7 @@ __THEME_CSS__
             const grid = document.createElement('div'); grid.className = 'detail-grid';
             grid.append(
                 detailItem('状态', labels[task.status] || task.status),
-                detailItem('优先级', task.priority),
+                detailItem('优先级', priorityName(task.priority)),
                 detailItem('节点', task.node_id),
                 detailItem('自动重试次数', task.retry_count),
                 detailItem('Checkpoint 版本', task.checkpoint_version),
@@ -727,9 +758,10 @@ __THEME_CSS__
                 }));
             }
             if (['pending','running','waiting'].includes(status)) {
-                target.appendChild(actionButton('取消任务','danger', button => {
-                    if (window.confirm(`确认取消任务 ${task.task_id}？取消后不可恢复。`))
-                        performAction(task, 'cancel', {}, button);
+                target.appendChild(actionButton('取消任务','danger', async button => {
+                    const ok = await confirmAction(`确认取消任务 ${task.task_id}？取消后不可恢复。`,
+                        { confirmText: '取消任务', danger: true });
+                    if (ok) performAction(task, 'cancel', {}, button);
                 }));
             }
             if (['failed','cancelled'].includes(status)) {
@@ -799,7 +831,10 @@ __THEME_CSS__
             const ids = selectedTasks().map(task => task.task_id);
             if (!ids.length) return;
             const noun = action === 'cancel' ? '取消' : '重试';
-            if (!window.confirm(`确认批量${noun} ${ids.length} 个任务？`)) return;
+            const ok = await confirmAction(`确认批量${noun} ${ids.length} 个任务？`, {
+                confirmText: `批量${noun}`, danger: action === 'cancel'
+            });
+            if (!ok) return;
             $('batchCancel').disabled = true; $('batchRetry').disabled = true;
             try {
                 const result = await writeJson('/api/tasks/batch', { action, task_ids: ids });

@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.4.0](https://github.com/neopen/neotask/compare/v1.3.3...v1.4.0) (2026-12-03)
+
+
+### ✨ Features (新功能)
+
+* v1.4.0 单节点操作台、任务列表分页与监控导出 ([#65](https://github.com/neopen/neotask/issues/65)) ([6f66ad4](https://github.com/neopen/neotask/commit/6f66ad4af10959f7791e1e7015e16a3ed0ee2073))
+
 ## [1.3.3](https://github.com/neopen/neotask/compare/v1.3.2...v1.3.3) (2026-11-30)
 
 

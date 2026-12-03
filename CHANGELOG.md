@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.4.1](https://github.com/neopen/neotask/compare/v1.4.0...v1.4.1) (2026-12-03)
+
+
+### 📝 Documentation (文档更新)
+
+* **roadmap:** 标记 1.4.0 已发布并同步路线图状态 ([#67](https://github.com/neopen/neotask/issues/67)) ([f4606f3](https://github.com/neopen/neotask/commit/f4606f3a886c2392773e2df393b0a7eef910ea67))
+
 ## [1.4.0](https://github.com/neopen/neotask/compare/v1.3.3...v1.4.0) (2026-12-03)
 
 

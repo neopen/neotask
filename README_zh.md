@@ -145,7 +145,7 @@ graph TB
 
 **发展路线图**
 
-**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情与 signal / cancel / retry，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
+**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情与 signal / cancel / retry，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
 
 ```mermaid
 timeline

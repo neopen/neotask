@@ -99,3 +99,66 @@ class TestCliBenchmark:
         data = json.loads(capsys.readouterr().out)
         assert data["warmup"] == 2
         assert data["payload_template"] == {"size": 3}
+
+
+class TestCliWebui:
+    """验证 webui 子命令分发与参数校验"""
+
+    def test_help_lists_webui(self, capsys):
+        assert main([]) == 0
+        output = capsys.readouterr().out
+        assert "webui" in output
+        assert "--executor" in output
+
+    @pytest.mark.parametrize("command", ["webui", "--webui"])
+    def test_webui_dispatches_remaining_arguments(self, monkeypatch, command):
+        import neotask.cli.commands.webui as webui_module
+
+        captured = {}
+
+        def fake_main(argv):
+            captured["argv"] = argv
+            return 7
+
+        monkeypatch.setattr(webui_module, "main", fake_main)
+
+        assert main([command, "--executor", "tasks:handle"]) == 7
+        assert captured["argv"] == ["--executor", "tasks:handle"]
+
+    def test_webui_requires_executor(self):
+        from neotask.cli.commands.webui import main as webui_main
+
+        with pytest.raises(SystemExit) as excinfo:
+            webui_main([])
+        assert excinfo.value.code == 2
+
+    def test_webui_rejects_invalid_executor(self, capsys):
+        pytest.importorskip("fastapi")
+        pytest.importorskip("uvicorn")
+        from neotask.cli.commands.webui import main as webui_main
+
+        assert webui_main(["--executor", "notarget"]) == 2
+        assert "加载执行器失败" in capsys.readouterr().err
+
+    def test_webui_redis_storage_requires_url(self):
+        from neotask.cli.commands.webui import main as webui_main
+
+        with pytest.raises(SystemExit) as excinfo:
+            webui_main(["--executor", "tasks:handle", "--storage", "redis"])
+        assert excinfo.value.code == 2
+
+    def test_build_config_selects_backend(self):
+        from neotask.cli.commands.webui import _build_config, _build_parser
+
+        parser = _build_parser()
+        memory = _build_config(parser.parse_args(["--executor", "tasks:handle"]))
+        sqlite = _build_config(parser.parse_args(
+            ["--executor", "tasks:handle", "--storage", "sqlite", "--sqlite-path", "/tmp/x.db"]
+        ))
+        redis = _build_config(parser.parse_args(
+            ["--executor", "tasks:handle", "--storage", "redis", "--redis-url", "redis://127.0.0.1:6379/0"]
+        ))
+        assert memory.storage_type == "memory"
+        assert sqlite.storage_type == "sqlite"
+        assert sqlite.sqlite_path == "/tmp/x.db"
+        assert redis.storage_type == "redis"

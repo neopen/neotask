@@ -1,11 +1,13 @@
 name: Pull Request Labeler  # 工作流名称：自动根据修改路径为 PR 打标签
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]  # 当 PR 打开、重新打开或更新提交时触发
 
 jobs:
   labeler:
+    # fork PR 的 GITHUB_TOKEN 为只读，无法写入标签；仅处理同仓库 PR
+    if: github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
       pull-requests: write  # 必须赋予写 PR 权限以自动添加/修改 Label

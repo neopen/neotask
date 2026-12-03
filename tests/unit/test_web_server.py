@@ -22,7 +22,8 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient
 
 from neotask.web import server as web_module
-from neotask.web.server import _THEME_OPTIONS, _THEME_PALETTES, WebUIServer
+from neotask.web.server import WebUIServer
+from neotask.web.theme import _THEME_OPTIONS, _THEME_PALETTES
 
 
 class FakeScheduler:

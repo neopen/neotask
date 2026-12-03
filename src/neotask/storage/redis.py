@@ -68,6 +68,10 @@ _SIGNAL_TIMEOUT_KEY = redis_key("signal_timeouts")
 #: 索引回填标记：v1.3.0 升级前挂起的等待任务需要补进 ZSET（每个库一次）
 _SIGNAL_TIMEOUT_READY_KEY = redis_key("signal_timeouts:ready")
 
+#: 全量任务创建时间索引：score 取创建时间戳的负值，ZRANGE 即新到旧且同时间按 ID 升序。
+_CREATED_INDEX_KEY = redis_key("tasks:created")
+_CREATED_INDEX_READY_KEY = redis_key("tasks:created:ready")
+
 
 def _parse_timestamp(value: Any) -> Optional[float]:
     """把存储里的时间值解析为 Unix 时间戳"""
@@ -103,6 +107,13 @@ def _expiry_score(task_dict: Dict[str, Any]) -> Optional[float]:
 
     return time.time() + ttl
 
+
+def _created_index_score(task_dict: Dict[str, Any]) -> float:
+    """创建时间索引 score；负值让 ZRANGE 自然实现新到旧与 ID 升序。"""
+    created_at = _parse_timestamp(task_dict.get("created_at"))
+    return -created_at if created_at is not None else 0.0
+
+
 #: 新任务写入脚本：任务键不存在时写 JSON 并加入状态索引（原子，1 次往返）
 _SAVE_IF_ABSENT_LUA = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
@@ -123,6 +134,7 @@ if ARGV[5] == '' then
 else
     redis.call('ZADD', KEYS[5], ARGV[5], ARGV[2])
 end
+redis.call('ZADD', KEYS[6], ARGV[6], ARGV[2])
 return 1
 """
 
@@ -159,6 +171,7 @@ if ARGV[6] == '' then
 else
     redis.call('ZADD', KEYS[5], ARGV[6], ARGV[2])
 end
+redis.call('ZADD', KEYS[8], ARGV[7], ARGV[2])
 return 1
 """
 
@@ -202,12 +215,14 @@ if ARGV[7] == '' then
 else
     redis.call('ZADD', KEYS[7], ARGV[7], ARGV[2])
 end
+redis.call('ZADD', KEYS[8], ARGV[8], ARGV[2])
 return queued
 """
 
 _SUBMIT_BATCH_LUA = """
 local prefix = ARGV[5]
 local tasks = cjson.decode(ARGV[4])
+local scores = cjson.decode(ARGV[6])
 local size = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
 local saved = {}
 local seen = {}
@@ -247,6 +262,7 @@ for _, task in ipairs(saved) do
     task['restore_pending'] = ok
     redis.call('SET', prefix .. task_id, cjson.encode(task))
     redis.call('SADD', KEYS[4], task_id)
+    redis.call('ZADD', KEYS[5], scores[task_id], task_id)
     if ok then redis.call('ZADD', KEYS[1], task['priority'], task_id) end
     ids[#ids + 1] = task_id
     results[#results + 1] = ok
@@ -301,6 +317,7 @@ return 1
 #: ``count_by_status`` 从此恒偏高。
 #:
 #: KEYS: 1=任务键 2=终态过期索引 3=状态索引前缀 4=父子索引前缀 5=等待超时索引
+#:       6=创建时间索引
 #: ARGV: 1=task_id 2=状态白名单（形如 ``|a|b|``，空串表示无条件删除）
 #: 返回 1 已删除 / 0 实体不存在 / -1 实体保留（状态不在白名单，仅摘出过期索引）
 _DELETE_LUA = """
@@ -308,6 +325,7 @@ local raw = redis.call('GET', KEYS[1])
 if not raw then
     redis.call('ZREM', KEYS[2], ARGV[1])
     redis.call('ZREM', KEYS[5], ARGV[1])
+    redis.call('ZREM', KEYS[6], ARGV[1])
     return 0
 end
 local decoded_ok, current = pcall(cjson.decode, raw)
@@ -333,6 +351,7 @@ end
 redis.call('DEL', KEYS[1])
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('ZREM', KEYS[5], ARGV[1])
+redis.call('ZREM', KEYS[6], ARGV[1])
 return 1
 """
 
@@ -629,6 +648,50 @@ class RedisTaskRepository(TaskRepository):
             )
         return self._client
 
+    async def ensure_ready(self) -> None:
+        await self._ensure_created_index()
+
+    async def _ensure_created_index(self) -> None:
+        """为升级前的任务回填创建时间索引；每个库只执行一次。"""
+        client = await self._get_client()
+        if await client.exists(_CREATED_INDEX_READY_KEY):
+            return
+
+        batch_keys: List[str] = []
+        batch_size = 500
+
+        async def flush_batch() -> None:
+            if not batch_keys:
+                return
+            raws = await client.mget(batch_keys)
+            scores = {}
+            for raw in raws:
+                if not raw:
+                    continue
+                try:
+                    task_dict = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                task_id = task_dict.get("task_id")
+                if task_id:
+                    scores[task_id] = _created_index_score(task_dict)
+            if scores:
+                await client.zadd(_CREATED_INDEX_KEY, scores)
+            batch_keys.clear()
+
+        cursor = 0
+        while True:
+            cursor, keys = await client.scan(
+                cursor=cursor, match=self._task_key("*"), count=batch_size
+            )
+            batch_keys.extend(keys)
+            if len(batch_keys) >= batch_size:
+                await flush_batch()
+            if cursor == 0:
+                break
+        await flush_batch()
+        await client.set(_CREATED_INDEX_READY_KEY, "1")
+
     @staticmethod
     def _task_key(task_id: str) -> str:
         """任务数据键（统一根前缀 + task:<task_id>）"""
@@ -652,6 +715,7 @@ class RedisTaskRepository(TaskRepository):
             redis_key("status:"),
             redis_key("parent:"),
             _SIGNAL_TIMEOUT_KEY,
+            _CREATED_INDEX_KEY,
         ]
 
     def _get_delete_script(self, client: Any) -> Any:
@@ -676,6 +740,7 @@ class RedisTaskRepository(TaskRepository):
                 _SIGNAL_TIMEOUT_KEY,
                 redis_key("status:"),
                 redis_key("parent:"),
+                _CREATED_INDEX_KEY,
             ],
             args=[
                 json.dumps(task_dict, default=str),
@@ -684,6 +749,7 @@ class RedisTaskRepository(TaskRepository):
                 task.parent_task_id or "",
                 "" if score is None else score,
                 "" if timeout_at is None else timeout_at,
+                _created_index_score(task_dict),
             ],
         )
 
@@ -704,6 +770,7 @@ class RedisTaskRepository(TaskRepository):
                 self._parent_key(task.parent_task_id or "_none_"),
                 self._expiry_key,
                 _SIGNAL_TIMEOUT_KEY,
+                _CREATED_INDEX_KEY,
             ],
             args=[
                 json.dumps(task_dict, default=str),
@@ -711,6 +778,7 @@ class RedisTaskRepository(TaskRepository):
                 task.parent_task_id or "",
                 "" if score is None else score,
                 "" if timeout_at is None else timeout_at,
+                _created_index_score(task_dict),
             ],
         )
         return int(created) == 1
@@ -746,6 +814,7 @@ class RedisTaskRepository(TaskRepository):
                 self._parent_key(task.parent_task_id or "_none_"),
                 self._expiry_key,
                 _SIGNAL_TIMEOUT_KEY,
+                _CREATED_INDEX_KEY,
             ],
             args=[
                 json.dumps(task_dict, default=str),
@@ -755,6 +824,7 @@ class RedisTaskRepository(TaskRepository):
                 task.parent_task_id or "",
                 "" if score is None else score,
                 "" if timeout_at is None else timeout_at,
+                _created_index_score(task_dict),
             ],
         )
         outcome = int(outcome)
@@ -781,6 +851,7 @@ class RedisTaskRepository(TaskRepository):
                 _QUEUE_DELAYED_KEY,
                 _QUEUE_DELAYED_PRIORITY_KEY,
                 self._status_key(TaskStatus.PENDING.value),
+                _CREATED_INDEX_KEY,
             ],
             args=[
                 max_size,
@@ -788,6 +859,10 @@ class RedisTaskRepository(TaskRepository):
                 1 if all_or_nothing else 0,
                 json.dumps(payload, default=str),
                 redis_key("task:"),
+                json.dumps({
+                    task.task_id: _created_index_score(task_dict)
+                    for task, task_dict in zip(tasks, payload)
+                }),
             ],
         )
         decoded = json.loads(raw)
@@ -884,6 +959,7 @@ class RedisTaskRepository(TaskRepository):
                     self._parent_key(task.parent_task_id or "_none_"),
                     self._expiry_key,
                     _SIGNAL_TIMEOUT_KEY,
+                    _CREATED_INDEX_KEY,
                 ],
                 args=[
                     json.dumps(task_dict, default=str),
@@ -891,6 +967,7 @@ class RedisTaskRepository(TaskRepository):
                     task.parent_task_id or "",
                     "" if score is None else score,
                     "" if timeout_at is None else timeout_at,
+                    _created_index_score(task_dict),
                 ],
                 client=pipe,
             )
@@ -978,24 +1055,71 @@ class RedisTaskRepository(TaskRepository):
         ]
 
     async def list_by_status(self, status: TaskStatus, limit: int = 100, offset: int = 0) -> List[Task]:
-        """按状态列出任务：一次 SMEMBERS + 一次 MGET，避免逐条 GET 的 N 次往返"""
-        client = await self._get_client()
-        task_ids = list(await client.smembers(self._status_key(status.value)))
-
-        selected = task_ids[offset:offset + limit]
-        if not selected:
+        """按创建时间索引筛选状态，保持与 Memory/SQLite 相同的稳定分页。"""
+        if limit <= 0:
             return []
+        client = await self._get_client()
+        await self._ensure_created_index()
+        matched: List[Task] = []
+        stale: List[str] = []
+        scan_offset = 0
+        batch_size = 500
+        while len(matched) < offset + limit:
+            task_ids = list(await client.zrange(
+                _CREATED_INDEX_KEY, scan_offset, scan_offset + batch_size - 1
+            ))
+            if not task_ids:
+                break
+            raws = await client.mget([self._task_key(task_id) for task_id in task_ids])
+            for task_id, raw in zip(task_ids, raws):
+                if not raw:
+                    stale.append(task_id)
+                    continue
+                try:
+                    task = Task.from_dict(json.loads(raw))
+                except (KeyError, ValueError, TypeError):
+                    stale.append(task_id)
+                    continue
+                if task.status == status:
+                    matched.append(task)
+            scan_offset += len(task_ids)
+            if len(task_ids) < batch_size:
+                break
+        if stale:
+            await client.zrem(_CREATED_INDEX_KEY, *stale)
+        return matched[offset:offset + limit]
 
-        raws = await client.mget([self._task_key(task_id) for task_id in selected])
+    async def list_recent(self, limit: int = 100, offset: int = 0) -> List[Task]:
+        if limit <= 0:
+            return []
+        client = await self._get_client()
+        await self._ensure_created_index()
         tasks: List[Task] = []
-        for raw in raws:
-            if not raw:
-                continue
-            try:
-                tasks.append(Task.from_dict(json.loads(raw)))
-            except (ValueError, TypeError):
-                continue
-        return tasks
+        stale: List[str] = []
+        scan_offset = 0
+        batch_size = 500
+        while len(tasks) < offset + limit:
+            task_ids = list(await client.zrange(
+                _CREATED_INDEX_KEY, scan_offset, scan_offset + batch_size - 1
+            ))
+            if not task_ids:
+                break
+            raws = await client.mget([self._task_key(task_id) for task_id in task_ids])
+            for task_id, raw in zip(task_ids, raws):
+                if not raw:
+                    stale.append(task_id)
+                    continue
+                try:
+                    tasks.append(Task.from_dict(json.loads(raw)))
+                except (KeyError, ValueError, TypeError):
+                    stale.append(task_id)
+            scan_offset += len(task_ids)
+            if len(task_ids) < batch_size:
+                break
+        if stale:
+            await client.zrem(_CREATED_INDEX_KEY, *stale)
+        safe_offset = max(0, offset)
+        return tasks[safe_offset:safe_offset + limit]
 
     async def _ensure_timeout_index(self, client: Any) -> None:
         """一次性把升级前已挂起的 WAITING 任务补进超时索引

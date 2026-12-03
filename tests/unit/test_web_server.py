@@ -22,7 +22,8 @@ pytest.importorskip("httpx")
 from fastapi.testclient import TestClient
 
 from neotask.web import server as web_module
-from neotask.web.server import _THEME_OPTIONS, _THEME_PALETTES, WebUIServer
+from neotask.web.server import WebUIServer
+from neotask.web.theme import _THEME_OPTIONS, _THEME_PALETTES
 
 
 class FakeScheduler:
@@ -32,6 +33,7 @@ class FakeScheduler:
         self.list_calls = []
         self.stats_error = None
         self.list_error = None
+        self.operations = []
         self.stats = {
             "queue_size": 4,
             "total": 10,
@@ -72,6 +74,33 @@ class FakeScheduler:
             raise self.list_error
         tasks = self.tasks if status is None else [task for task in self.tasks if task["status"] == status]
         return tasks[offset:offset + limit]
+
+    async def get_task_async(self, task_id):
+        return next((task for task in self.tasks if task["task_id"] == task_id), None)
+
+    async def signal_async(self, task_id, payload=None):
+        self.operations.append(("signal", task_id, payload))
+        task = await self.get_task_async(task_id)
+        if task["status"] == "waiting":
+            task["status"] = "pending"
+            return True
+        return False
+
+    async def cancel_async(self, task_id):
+        self.operations.append(("cancel", task_id))
+        task = await self.get_task_async(task_id)
+        if task["status"] in ("pending", "running", "waiting"):
+            task["status"] = "cancelled"
+            return True
+        return False
+
+    async def retry_async(self, task_id, delay=0):
+        self.operations.append(("retry", task_id, delay))
+        task = await self.get_task_async(task_id)
+        if task["status"] in ("failed", "cancelled"):
+            task["status"] = "pending"
+            return True
+        return False
 
 
 @pytest.fixture
@@ -204,17 +233,162 @@ def test_stats_service_error_has_explicit_semantics(client, scheduler):
     assert "稍后重试" in response.json()["detail"]
 
 
-def test_dashboard_exposes_readonly_controls_and_checked_fetch(client):
+def test_task_detail_returns_normalized_payload(client):
+    response = client.get("/api/tasks/task-1")
+
+    assert response.status_code == 200
+    assert response.json()["data"] == {"type": "needle"}
+    assert client.get("/api/tasks/missing").status_code == 404
+
+
+def test_tasks_accept_all_status_as_recent_list(client, scheduler):
+    response = client.get("/api/tasks", params={"status": "all"})
+
+    assert response.status_code == 200
+    assert response.json()["status"] is None
+    assert scheduler.list_calls[-1] == (None, 50, 0)
+
+
+def test_signal_cancel_and_retry_follow_status_contract(client, scheduler):
+    scheduler.tasks[1]["status"] = "waiting"
+    signal = client.post("/api/tasks/task-1/signal", json={"payload": {"approved": True}})
+    assert signal.status_code == 200
+    assert signal.json() == {"ok": True, "action": "signal", "task_id": "task-1"}
+    assert scheduler.operations[-1] == ("signal", "task-1", {"approved": True})
+
+    scheduler.tasks[2]["status"] = "running"
+    cancel = client.post("/api/tasks/task-2/cancel", json={})
+    assert cancel.status_code == 200
+    assert scheduler.operations[-1] == ("cancel", "task-2")
+    scheduler.tasks[3]["status"] = "failed"
+    retry = client.post("/api/tasks/task-3/retry", json={"delay": 2.5})
+    assert retry.status_code == 200
+    assert scheduler.operations[-1] == ("retry", "task-3", 2.5)
+
+
+@pytest.mark.parametrize(("task_index", "status", "action"), [
+    (1, "success", "signal"),
+    (1, "success", "cancel"),
+    (1, "running", "retry"),
+])
+def test_operations_reject_invalid_task_status(client, scheduler, task_index, status, action):
+    scheduler.tasks[task_index]["status"] = status
+    response = client.post(f"/api/tasks/task-{task_index}/{action}", json={})
+
+    assert response.status_code == 400
+    assert "不允许" in response.json()["detail"]
+    assert scheduler.operations == []
+
+
+@pytest.mark.parametrize(("action", "body"), [
+    ("signal", {}),
+    ("cancel", {}),
+    ("retry", {"delay": -1}),
+    ("retry", {"delay": 86401}),
+    ("retry", {"delay": True}),
+    ("retry", {"delay": "1"}),
+])
+def test_operations_validate_json_arguments(client, scheduler, action, body):
+    scheduler.tasks[1]["status"] = "waiting" if action == "signal" else "failed"
+    response = client.post(f"/api/tasks/task-1/{action}", json=body)
+
+    assert response.status_code == 200 if action == "signal" else response.status_code == 400
+    if action != "signal":
+        assert scheduler.operations == []
+
+
+def test_write_endpoints_require_json_body(client, scheduler):
+    response = client.post("/api/tasks/task-1/signal", data="{}")
+
+    assert response.status_code == 415
+    assert scheduler.operations == []
+
+
+def test_write_endpoints_reject_cross_origin(client, scheduler):
+    response = client.post(
+        "/api/tasks/task-1/signal", json={}, headers={"Origin": "https://evil.example"}
+    )
+
+    assert response.status_code == 403
+    assert scheduler.operations == []
+
+
+def test_write_endpoints_reject_cross_site_fetch_without_origin(client, scheduler):
+    response = client.post(
+        "/api/tasks/task-1/signal", json={}, headers={"Sec-Fetch-Site": "cross-site"}
+    )
+
+    assert response.status_code == 403
+    assert scheduler.operations == []
+
+
+def test_optional_token_protects_only_write_operations(scheduler):
+    server = WebUIServer(scheduler, token="secret")
+    with TestClient(server._create_app()) as client:
+        assert client.get("/api/tasks").status_code == 200
+        assert client.post("/api/tasks/task-1/cancel", json={}).status_code == 401
+        assert client.post(
+            "/api/tasks/task-1/cancel", json={}, headers={"X-NeoTask-Token": "wrong"}
+        ).status_code == 401
+        scheduler.tasks[1]["status"] = "running"
+        response = client.post(
+            "/api/tasks/task-1/cancel", json={}, headers={"X-NeoTask-Token": "secret"}
+        )
+        assert response.status_code == 200
+
+
+def test_operation_failure_is_structured_and_audited(client, scheduler, monkeypatch):
+    scheduler.tasks[1]["status"] = "waiting"
+
+    async def signal_returns_false(*args):
+        return False
+
+    monkeypatch.setattr(scheduler, "signal_async", signal_returns_false)
+    audits = []
+    monkeypatch.setattr(web_module, "warning", lambda message: audits.append(message))
+
+    response = client.post("/api/tasks/task-1/signal", json={"payload": "private"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]
+    assert len(audits) == 1
+    assert '"action": "signal"' in audits[0]
+    assert "private" not in audits[0]
+
+
+def test_dashboard_has_no_delete_operation(client):
+    paths = {route.path for route in client.app.routes}
+    assert not any("delete" in path for path in paths)
+    assert client.post("/api/tasks/task-1/delete", json={}).status_code == 404
+
+
+def test_dashboard_exposes_observability_and_operation_controls(client):
     response = client.get("/")
 
     assert response.status_code == 200
     html = response.text
     for control in ("themeSelect", "pollToggle", "interval", "refreshButton", "searchInput",
-                    "pageSize", "prevPage", "nextPage", "exportButton", "errorBanner"):
+                    "pageSize", "prevPage", "nextPage", "exportButton", "errorBanner",
+                    "tokenControl", "tokenInput", "tokenSave", "dialogActions", "toast"):
         assert f'id="{control}"' in html
     assert "if (!response.ok)" in html
-    assert "此页面不会创建、修改或取消任务" in html
-    assert all("POST" not in getattr(route, "methods", set()) for route in client.app.routes)
+    assert "此页面不会创建、修改或取消任务" not in html
+    assert "写操作仅限信号 / 取消 / 重试" in html
+    assert "X-NeoTask-Token" in html
+    assert 'const webuiConfig = {"token_required": false};' in html
+    post_routes = {route.path for route in client.app.routes
+                   if "POST" in getattr(route, "methods", set())}
+    assert {"/api/tasks/{task_id}/signal", "/api/tasks/{task_id}/cancel",
+            "/api/tasks/{task_id}/retry"} <= post_routes
+
+
+def test_dashboard_announces_token_requirement_without_leaking_it(scheduler):
+    server = WebUIServer(scheduler, token="secret")
+    with TestClient(server._create_app()) as client:
+        html = client.get("/").text
+
+    assert 'const webuiConfig = {"token_required": true};' in html
+    assert "secret" not in html
 
 
 def test_dashboard_theme_selector_is_accessible_and_persistent(client):

@@ -19,6 +19,12 @@ from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.task import Task, TaskStatus
 
 
+def recent_task_sort_key(task: Task) -> Tuple[float, str]:
+    """稳定的新到旧排序键；同时间戳按 task_id 升序。"""
+    timestamp = task.created_at.timestamp() if task.created_at else float("-inf")
+    return -timestamp, task.task_id
+
+
 def waiting_timeout_at(task: Task) -> Optional[float]:
     """等待到期时刻（epoch 秒）。
 
@@ -278,6 +284,16 @@ class TaskRepository(ABC):
     async def list_by_status(self, status: TaskStatus, limit: int = 100, offset: int = 0) -> List[Task]:
         """List tasks by status."""
         pass
+
+    async def list_recent(self, limit: int = 100, offset: int = 0) -> List[Task]:
+        """按 ``created_at DESC, task_id ASC`` 列出全部状态的任务。"""
+        if limit <= 0:
+            return []
+        matched: List[Task] = []
+        for status in TaskStatus:
+            matched.extend(await self.list_by_status(status, offset + limit, 0))
+        matched.sort(key=recent_task_sort_key)
+        return matched[offset:offset + limit]
 
     async def count_by_status(self, status: TaskStatus) -> int:
         """统计指定状态的任务数量。

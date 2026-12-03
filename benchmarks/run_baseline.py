@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 from neotask import report_progress, save_checkpoint
 from neotask.api.task_pool import TaskPool
 from neotask.event.bus import EventBus, TaskEvent
-from neotask.models.config import TaskPoolConfig
+from neotask.models.config import TaskPoolConfig, StorageType
 
 DEFAULT_TASKS = 1000
 DEFAULT_SINGLE = 200
@@ -50,7 +50,7 @@ def _new_pool(
     concurrency: int,
     queue_size: int,
     executor: Any = noop_executor,
-    storage_type: str = "memory",
+    storage_type: StorageType = StorageType.MEMORY,
     sqlite_path: Optional[str] = None,
 ) -> TaskPool:
     config = TaskPoolConfig(
@@ -432,7 +432,7 @@ async def measure_progress_reporting(
 
 
 async def _measure_checkpoint_once(
-    backend: str,
+    backend: StorageType,
     writes: int,
     tasks: int,
     concurrency: int,
@@ -493,7 +493,7 @@ async def measure_checkpoint_overhead(
     tasks: int,
     rounds: int,
     concurrency: int,
-    backends: List[str],
+    backends: List[StorageType],
     write_counts: List[int],
     payload_bytes: int,
 ) -> Dict[str, Any]:

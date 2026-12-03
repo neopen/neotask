@@ -240,6 +240,7 @@ class TaskPool:
         self._waiting_count = 0
         self._completed_count = 0
         self._failed_count = 0
+        self._cancelled_count = 0
 
         # on_metrics 订阅句柄（推送任务可能运行在调用方循环）
         self._metrics_subscriptions: set = set()
@@ -453,6 +454,7 @@ class TaskPool:
                 self._failed_count += 1
             elif event.event_type == EventType.CANCELLED:
                 self._decrement_counter_locked(old_status or "pending")
+                self._cancelled_count += 1
             elif event.event_type == EventType.RETRY:
                 self._decrement_counter_locked(old_status or "running")
                 self._pending_count += 1
@@ -526,6 +528,23 @@ class TaskPool:
     def _unenqueued_count(self) -> int:
         with self._counter_lock:
             return len(self._unenqueued_pending)
+
+    async def _restore_unenqueued_pending(self) -> None:
+        offset = 0
+        batch_size = 1000
+        task_ids: List[str] = []
+        while True:
+            tasks = await self._task_repo.list_by_status(
+                TaskStatus.PENDING, limit=batch_size, offset=offset
+            )
+            task_ids.extend(
+                task.task_id for task in tasks if not task.restore_pending
+            )
+            if len(tasks) < batch_size:
+                break
+            offset += len(tasks)
+        with self._counter_lock:
+            self._unenqueued_pending.update(task_ids)
 
     def _ensure_running(self):
         """确保服务正在运行"""
@@ -612,6 +631,7 @@ class TaskPool:
                     self._queue_scheduler.restore,
                     contains=self._queue_scheduler.contains,
                 )
+                await self._restore_unenqueued_pending()
                 await self._worker_pool.start()
                 await self._supervisor.start()
 
@@ -1712,6 +1732,8 @@ class TaskPool:
     async def get_metrics_async(self) -> Dict[str, Any]:
         """获取轻量监控快照（异步）"""
         counters = self._counter_snapshot()
+        with self._counter_lock:
+            cancelled_count = self._cancelled_count
 
         queue_depth: Dict[int, int] = {}
         try:
@@ -1758,6 +1780,8 @@ class TaskPool:
             "waiting": counters["waiting_count"],
             "completed": counters["completed_count"],
             "failed": counters["failed_count"],
+            "cancelled": cancelled_count,
+            "unenqueued_pending": self._unenqueued_count(),
             "worker_concurrency": self._config.worker_concurrency,
             "active_workers": self._worker_pool.active_count(),
             "queue_depth_by_priority": queue_depth,

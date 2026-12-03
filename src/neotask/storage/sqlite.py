@@ -768,9 +768,12 @@ class SQLiteTaskRepository(TaskRepository):
         return cursor.rowcount
 
     async def list_by_status(self, status: TaskStatus, limit: int = 100, offset: int = 0) -> List[Task]:
+        if limit <= 0:
+            return []
         await self._ensure_init()
         cursor = await self._conn.execute(
-            "SELECT * FROM tasks WHERE status = ? LIMIT ? OFFSET ?",
+            "SELECT * FROM tasks WHERE status = ? "
+            "ORDER BY created_at DESC, task_id ASC LIMIT ? OFFSET ?",
             (status.value, limit, offset)
         )
         try:
@@ -784,6 +787,22 @@ class SQLiteTaskRepository(TaskRepository):
             tasks.append(_row_to_task(dict(zip(columns, row))))
 
         return tasks
+
+    async def list_recent(self, limit: int = 100, offset: int = 0) -> List[Task]:
+        if limit <= 0:
+            return []
+        await self._ensure_init()
+        assert self._conn is not None
+        cursor = await self._conn.execute(
+            "SELECT * FROM tasks ORDER BY created_at DESC, task_id ASC LIMIT ? OFFSET ?",
+            (limit, offset)
+        )
+        try:
+            rows = await cursor.fetchall()
+            columns = [desc[0] for desc in cursor.description]
+        finally:
+            await cursor.close()
+        return [_row_to_task(dict(zip(columns, row))) for row in rows]
 
     async def count_by_status(self, status: TaskStatus) -> int:
         await self._ensure_init()

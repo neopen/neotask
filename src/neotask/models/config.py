@@ -188,6 +188,7 @@ class WebUIConfig:
     port: int = 8080
     auto_open: bool = False
     enable_websocket: bool = True
+    token: Optional[str] = None
 
     @classmethod
     def disable(cls) -> "WebUIConfig":
@@ -195,9 +196,10 @@ class WebUIConfig:
         return cls(enabled=False)
 
     @classmethod
-    def enable(cls, port: int = 8080, auto_open: bool = False) -> "WebUIConfig":
-        """创建启用Web UI配置"""
-        return cls(enabled=True, port=port, auto_open=auto_open)
+    def enable(cls, port: int = 8080, auto_open: bool = False,
+               host: str = "127.0.0.1", token: Optional[str] = None) -> "WebUIConfig":
+        """创建启用 Web UI 的配置；写接口可选启用 token。"""
+        return cls(enabled=True, host=host, port=port, auto_open=auto_open, token=token)
 
 
 @dataclass
@@ -532,10 +534,12 @@ class TaskConfig:
         return config
 
     @classmethod
-    def with_webui(cls, port: int = 8080, auto_open: bool = False, **kwargs) -> "TaskConfig":
-        """创建启用Web UI的配置"""
+    def with_webui(cls, port: int = 8080, auto_open: bool = False,
+                   host: str = "127.0.0.1", token: Optional[str] = None,
+                   **kwargs) -> "TaskConfig":
+        """创建启用 Web UI 的配置。"""
         config = cls(**kwargs)
-        config.webui = WebUIConfig.enable(port, auto_open)
+        config.webui = WebUIConfig.enable(port, auto_open, host, token)
         return config
 
 

@@ -78,6 +78,11 @@ monitor = [
     "psutil>=5.9.0",
 ]
 
+# Prometheus 文本导出与 FastAPI /metrics 端点
+metrics = [
+    "fastapi>=0.100.0",
+]
+
 # Windows 控制台颜色支持（缺失时自动回退 ANSI 转义）
 color = [
     "colorama>=0.4.6",
@@ -85,7 +90,7 @@ color = [
 
 # 完整功能
 full = [
-    "neotask[ui,redis,sqlite,monitor,color]",
+    "neotask[ui,redis,sqlite,monitor,color,metrics]",
 ]
 
 # 开发依赖

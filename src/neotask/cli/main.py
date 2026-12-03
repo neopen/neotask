@@ -16,6 +16,7 @@ from typing import Optional, Sequence
 _HELP = """NeoTask CLI
 
 用法：
+  neotask webui --executor M:F    启动单节点任务操作台（查看任务、signal/cancel/retry）
   neotask --benchmark [参数...]   运行轻量性能自测（用自己的 executor 验证吞吐/延迟）
   neotask benchmark [参数...]     同上（子命令写法）
   neotask --version               显示版本号
@@ -46,6 +47,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print(f"neotask {__version__}")
         return 0
+
+    if args[0] in ("webui", "--webui"):
+        # 延迟导入：仅在启动操作台时加载 Web UI 依赖
+        from neotask.cli.commands.webui import main as webui_main
+
+        return webui_main(args[1:])
 
     if args[0] in ("--benchmark", "benchmark"):
         # 延迟导入：只有真正跑基准时才加载任务池依赖

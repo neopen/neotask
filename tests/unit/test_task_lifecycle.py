@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -324,50 +325,47 @@ class TestTaskLifecycleManager:
         assert all(isinstance(t, Task) for t in tasks)
 
     @pytest.mark.asyncio
-    async def test_list_tasks_round_robin_honors_small_limit(self, lifecycle_manager):
-        """未指定状态时必须跨状态合并，且小 limit 不能因整除而返回空列表"""
-        pending = await lifecycle_manager.create_task(
-            data={"kind": "pending"}, task_id="rr_pending"
-        )
-        running = await lifecycle_manager.create_task(
-            data={"kind": "running"}, task_id="rr_running"
-        )
-        await lifecycle_manager.start_task(running.task_id, "worker")
-        success = await lifecycle_manager.create_task(
-            data={"kind": "success"}, task_id="rr_success"
-        )
-        await lifecycle_manager.start_task(success.task_id, "worker")
-        await lifecycle_manager.complete_task(success.task_id, {"ok": True})
+    async def test_list_tasks_uses_stable_recent_order(self, lifecycle_manager, task_repo):
+        """混合状态按新到旧排序，同一时间戳按任务 ID 升序。"""
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        specs = [
+            ("order-old", base, TaskStatus.PENDING),
+            ("order-tie-z", base + timedelta(seconds=1), TaskStatus.SUCCESS),
+            ("order-new", base + timedelta(seconds=2), TaskStatus.RUNNING),
+            ("order-tie-a", base + timedelta(seconds=1), TaskStatus.FAILED),
+        ]
+        for task_id, created_at, status in specs:
+            await task_repo.save(Task(
+                task_id=task_id, data={}, status=status, created_at=created_at
+            ))
 
         tasks = await lifecycle_manager.list_tasks(limit=2)
 
-        assert len(tasks) == 2
-        assert len({task.status for task in tasks}) == 2
-        assert {task.task_id for task in tasks} <= {
-            pending.task_id, running.task_id, success.task_id
-        }
+        assert [task.task_id for task in tasks] == ["order-new", "order-tie-a"]
 
     @pytest.mark.asyncio
-    async def test_list_tasks_offset_applies_after_status_merge(self, lifecycle_manager):
-        """混合状态分页必须在交错合并后切片，不能把全局 offset 下推"""
-        for index in range(3):
-            await lifecycle_manager.create_task(
-                data={"index": index}, task_id=f"page-p{index}"
-            )
-            running = await lifecycle_manager.create_task(
-                data={"index": index}, task_id=f"page-r{index}"
-            )
-            await lifecycle_manager.start_task(running.task_id, "worker")
+    async def test_list_tasks_pages_do_not_overlap_or_skip(self, lifecycle_manager, task_repo):
+        """全局 offset 在跨状态稳定排序后生效。"""
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        specs = [
+            ("page-p0", base, TaskStatus.PENDING),
+            ("page-r0", base + timedelta(seconds=1), TaskStatus.RUNNING),
+            ("page-p1", base + timedelta(seconds=2), TaskStatus.PENDING),
+            ("page-r1", base + timedelta(seconds=3), TaskStatus.RUNNING),
+            ("page-s0", base + timedelta(seconds=4), TaskStatus.SUCCESS),
+            ("page-f0", base + timedelta(seconds=5), TaskStatus.FAILED),
+        ]
+        for task_id, created_at, status in specs:
+            await task_repo.save(Task(
+                task_id=task_id, data={}, status=status, created_at=created_at
+            ))
 
         first = await lifecycle_manager.list_tasks(limit=4)
         second = await lifecycle_manager.list_tasks(limit=4, offset=4)
         combined = [task.task_id for task in first + second]
 
-        assert len(combined) == 6
-        assert len(set(combined)) == 6
-        assert set(combined) == {
-            f"page-p{index}" for index in range(3)
-        } | {f"page-r{index}" for index in range(3)}
+        assert combined == [task_id for task_id, _, _ in reversed(specs)]
+        assert len(set(combined)) == len(specs)
 
     @pytest.mark.asyncio
     async def test_list_tasks_by_status(self, lifecycle_manager):

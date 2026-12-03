@@ -53,6 +53,8 @@ class FakeScheduler:
              "progress": 1, "created_at": "2026-11-16T10:00:00", "duration_ms": 20}
             for index in range(205)
         ]
+        self.children = {"task-0": ["task-1", "task-2"]}
+        self.checkpoints = {"task-0": {"step": 2, "cursor": "abc"}}
 
     def get_stats(self):
         raise AssertionError("Web 层不得调用同步 get_stats")
@@ -77,6 +79,12 @@ class FakeScheduler:
 
     async def get_task_async(self, task_id):
         return next((task for task in self.tasks if task["task_id"] == task_id), None)
+
+    async def get_children_async(self, task_id):
+        return list(self.children.get(task_id, []))
+
+    async def load_checkpoint_async(self, task_id):
+        return self.checkpoints.get(task_id)
 
     async def signal_async(self, task_id, payload=None):
         self.operations.append(("signal", task_id, payload))
@@ -256,6 +264,35 @@ def test_task_detail_returns_normalized_payload(client):
     assert response.status_code == 200
     assert response.json()["data"] == {"type": "needle"}
     assert client.get("/api/tasks/missing").status_code == 404
+
+
+def test_task_detail_includes_children_and_checkpoint_preview(client):
+    payload = client.get("/api/tasks/task-0").json()
+
+    assert payload["children"] == ["task-1", "task-2"]
+    assert payload["checkpoint_preview"] == {
+        "content": {"step": 2, "cursor": "abc"},
+        "truncated": False,
+    }
+
+    other = client.get("/api/tasks/task-1").json()
+    assert other["children"] == []
+    assert other["checkpoint_preview"] is None
+
+
+def test_task_detail_degrades_when_enrichment_fails(scheduler, monkeypatch):
+    async def broken(*args):
+        raise RuntimeError("backend unavailable")
+
+    monkeypatch.setattr(scheduler, "get_children_async", broken)
+    monkeypatch.setattr(scheduler, "load_checkpoint_async", broken)
+    server = WebUIServer(scheduler)
+    with TestClient(server._create_app()) as client:
+        payload = client.get("/api/tasks/task-0").json()
+
+    assert payload["task_id"] == "task-0"
+    assert payload["children"] == []
+    assert payload["checkpoint_preview"] is None
 
 
 def test_tasks_accept_all_status_as_recent_list(client, scheduler):

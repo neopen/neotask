@@ -508,8 +508,9 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 
 #### 2. 优雅停机（配置已存在，补文档与边界用例）
 - `drain_delayed_on_shutdown`（默认 `False`）已提供：停机时是否立即执行未到期延时任务。
-- 剩余工作：补齐周期任务/Cron 与 `waiting` 任务在停机期间的行为矩阵与回归用例
-  （等待任务不会被 drain、也不会被取消）。
+- 周期任务、Cron 与 `waiting` 任务在停机期间的行为矩阵已由
+  `tests/integration/test_shutdown_recovery_matrix.py` 覆盖：等待任务不会被 drain、
+  不会被取消，Cron 定义跨重启保留且不补跑。
 
 #### 3. 重试语义（已定稿）
 - 自动重试、手动重试、Checkpoint 续跑三者交互见契约文档第 9 节：

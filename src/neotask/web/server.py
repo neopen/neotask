@@ -250,20 +250,60 @@ class WebUIServer:
         return [self._normalize_task(task) for task in matches[offset:offset + limit]], len(matches)
 
     def _task_provider(self, method: str):
+        provider = self._optional_provider(method)
+        if provider is None:
+            raise RuntimeError(f"调度器未提供异步任务接口: {method}")
+        return provider
+
+    def _optional_provider(self, method: str):
         provider = getattr(self.scheduler, method, None)
         if callable(provider):
             return provider
         pool = getattr(self.scheduler, "_pool", None)
         provider = getattr(pool, method, None)
-        if callable(provider):
-            return provider
-        raise RuntimeError(f"调度器未提供异步任务接口: {method}")
+        return provider if callable(provider) else None
+
+    async def _children_of(self, task_id: str) -> List[str]:
+        """读取直接子任务；后端未提供该方法时按无子任务处理。"""
+        provider = self._optional_provider("get_children_async")
+        if provider is None:
+            return []
+        try:
+            children = await provider(task_id)
+        except Exception as exc:
+            warning("Web UI 子任务读取失败: %s", exc)
+            return []
+        return [str(child) for child in children]
+
+    async def _checkpoint_preview(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """读取最新 checkpoint 并限制预览体积，读取失败时不影响详情其余字段。"""
+        provider = self._optional_provider("load_checkpoint_async")
+        if provider is None:
+            return None
+        try:
+            state = await provider(task_id)
+        except Exception as exc:
+            warning("Web UI checkpoint 读取失败: %s", exc)
+            return None
+        if state is None:
+            return None
+        try:
+            text = json.dumps(state, ensure_ascii=False, default=str, indent=2)
+        except (TypeError, ValueError):
+            text = str(state)
+        if len(text) > 16384:
+            return {"content": text[:16384] + "\n…（已截断）", "truncated": True}
+        content: Any = state if isinstance(state, dict) else text
+        return {"content": content, "truncated": False}
 
     async def _get_task(self, task_id: str) -> Dict[str, Any]:
         task = await self._task_provider("get_task_async")(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="任务不存在")
-        return self._normalize_task(task)
+        normalized = self._normalize_task(task)
+        normalized["children"] = await self._children_of(task_id)
+        normalized["checkpoint_preview"] = await self._checkpoint_preview(task_id)
+        return normalized
 
     @staticmethod
     def _audit(action: str, task_id: str, outcome: str, reason: str = "") -> None:

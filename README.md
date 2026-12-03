@@ -542,6 +542,13 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   `SchedulerConfig.scan_interval` (default `1.0s`). `submit_interval` with an
   interval smaller than `scan_interval` may skip fires; lower `scan_interval` or
   enable the time wheel (`enable_time_wheel=True`) for finer granularity.
+- **Operations panel & metrics**: `neotask webui --executor module:func` serves the
+  single-node panel — status filter, search, pagination and page size stay in the URL,
+  rows can be cancelled or retried in batches, and the detail drawer shows the event
+  timeline, checkpoint preview and parent/child links. Add `--metrics` to expose
+  Prometheus text at `/metrics` (`--metrics-path` to relocate it); embedding users
+  pass `WebUIServer(..., enable_metrics=True)` or attach a `MetricsExporter` to their
+  own FastAPI app.
 - **Cross-node waiting**: `wait_for_result` / `wait_for_result_async` work for
   tasks executed on another node — the wait uses future notification plus a
   low-frequency repository check, so a result persisted by a remote worker is

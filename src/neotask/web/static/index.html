@@ -183,10 +183,12 @@ __THEME_CSS__
         dialog { width: min(760px,calc(100vw - 30px)); max-height: 86vh; padding: 0; overflow: hidden; color: var(--text);
             background: var(--surface); border: 1px solid var(--border); border-radius: 17px; box-shadow: var(--shadow); }
         dialog::backdrop { background: rgba(7,12,25,.52); backdrop-filter: blur(3px); }
-        .dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px; border-bottom: 1px solid var(--border); }
+        dialog[open] { display: flex; flex-direction: column; }
+        .dialog-head { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 18px 20px;
+            border-bottom: 1px solid var(--border); }
         .dialog-head h3 { margin: 0; font-size: 14px; }
-        .dialog-body { max-height: calc(86vh - 170px); overflow: auto; padding: 20px; }
-        .dialog-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding: 16px 20px 20px;
+        .dialog-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 20px; }
+        .dialog-actions { flex: none; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding: 16px 20px 20px;
             border-top: 1px solid var(--border); background: var(--soft); }
         .dialog-actions .action-field { display: flex; flex-direction: column; gap: 5px; }
         .dialog-actions label { color: var(--muted); font-size: 10px; font-weight: 600; }

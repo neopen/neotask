@@ -45,12 +45,17 @@ class WebUIServer:
 
     def __init__(self, scheduler: Any, host: str = "127.0.0.1",
                  port: int = 8080, auto_open: bool = False,
-                 token: Optional[str] = None):
+                 token: Optional[str] = None, enable_metrics: bool = False,
+                 metrics_path: str = "/metrics"):
+        if not metrics_path.startswith("/"):
+            raise ValueError("metrics_path 必须以 / 开头")
         self.scheduler = scheduler
         self.host = host
         self.port = port
         self.auto_open = auto_open
         self.token = token
+        self.enable_metrics = enable_metrics
+        self.metrics_path = metrics_path
         self._thread: Optional[threading.Thread] = None
         self._server: Optional[uvicorn.Server] = None
         self._running = False
@@ -311,7 +316,12 @@ class WebUIServer:
         return payload
 
     def _create_app(self) -> FastAPI:
-        return create_app(self, _load_dashboard_html(), bool(self.token))
+        app = create_app(self, _load_dashboard_html(), bool(self.token))
+        if self.enable_metrics:
+            from neotask.contrib.prometheus import MetricsExporter
+
+            MetricsExporter(self.scheduler).attach(app, path=self.metrics_path)
+        return app
 
     def stop(self) -> None:
         """请求优雅停机并等待后台线程收敛。"""

@@ -147,6 +147,19 @@ class TestCliWebui:
             webui_main(["--executor", "tasks:handle", "--storage", "redis"])
         assert excinfo.value.code == 2
 
+    def test_webui_metrics_flags(self):
+        from neotask.cli.commands.webui import _build_parser
+
+        parser = _build_parser()
+        default = parser.parse_args(["--executor", "tasks:handle"])
+        custom = parser.parse_args([
+            "--executor", "tasks:handle", "--metrics", "--metrics-path", "/prom"
+        ])
+        assert default.metrics is False
+        assert default.metrics_path == "/metrics"
+        assert custom.metrics is True
+        assert custom.metrics_path == "/prom"
+
     def test_build_config_selects_backend(self):
         from neotask.cli.commands.webui import _build_config, _build_parser
 

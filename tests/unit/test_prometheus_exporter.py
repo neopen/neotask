@@ -22,6 +22,7 @@ METRIC_NAMES = (
     "neotask_failed",
     "neotask_cancelled",
     "neotask_queue_size",
+    "neotask_queue_depth",
     "neotask_active_workers",
     "neotask_worker_concurrency",
     "neotask_retry_queue_size",
@@ -108,6 +109,7 @@ def test_render_exports_all_metrics_with_help_type_and_labels(snapshot):
         "neotask_failed": "2",
         "neotask_cancelled": "1",
         "neotask_queue_size": "5",
+        "neotask_queue_depth": "2",
         "neotask_active_workers": "2",
         "neotask_worker_concurrency": "4",
         "neotask_retry_queue_size": "2",
@@ -210,7 +212,29 @@ def test_label_values_escape_backslash_quote_and_newline():
 
     expected_labels = 'node_id="node\\"\\\\\\nnext",storage_backend="mem\\"\\\\\\nory"'
     assert f"neotask_pending{{{expected_labels}}} 2" in output
-    assert len(output.splitlines()) == len(METRIC_NAMES) * 3
+    assert len(output.splitlines()) == len(METRIC_NAMES) * 3 + 3
+
+
+def test_queue_depth_is_exported_per_priority(snapshot):
+    output = MetricsExporter(FakeProvider(snapshot)).render()
+
+    assert "priority=\"0\"} 2" in output
+    assert "priority=\"1\"} 0" in output
+    assert "priority=\"2\"} 3" in output
+    assert "priority=\"3\"} 0" in output
+
+
+def test_queue_depth_accepts_string_keys_and_missing_values():
+    with_string_keys = MetricsExporter(
+        FakeProvider({"pending": 1, "queue_depth_by_priority": {"0": 4, "2": 1}})
+    ).render()
+    assert "priority=\"0\"} 4" in with_string_keys
+    assert "priority=\"1\"} 0" in with_string_keys
+    assert "priority=\"2\"} 1" in with_string_keys
+
+    without_depth = MetricsExporter(FakeProvider({"pending": 1})).render()
+    for priority in range(4):
+        assert f"priority=\"{priority}\"}} NaN" in without_depth
 
 
 def test_explicit_queue_size_takes_precedence_over_priority_depth(snapshot):

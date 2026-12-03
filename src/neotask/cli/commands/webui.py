@@ -49,6 +49,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sqlite-path", default=None, help="--storage sqlite 时的数据库路径")
     parser.add_argument("--redis-url", default=None, help="--storage redis 时的连接 URL")
     parser.add_argument("--token", default=None, help="写操作访问令牌（可选）")
+    parser.add_argument("--metrics", action="store_true", help="同时暴露 Prometheus 文本端点")
+    parser.add_argument("--metrics-path", default="/metrics", help="Prometheus 端点路径（默认 /metrics）")
     parser.add_argument("-o", "--open", action="store_true", help="启动后自动打开浏览器")
     return parser
 
@@ -82,6 +84,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         port=args.port,
         auto_open=args.open,
         token=args.token,
+        enable_metrics=args.metrics,
+        metrics_path=args.metrics_path,
     )
     exit_code = 0
     try:

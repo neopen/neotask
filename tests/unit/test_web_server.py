@@ -373,6 +373,26 @@ def test_operation_failure_is_structured_and_audited(client, scheduler, monkeypa
     assert "private" not in audits[0]
 
 
+def test_webui_metrics_endpoint_is_opt_in(scheduler):
+    default_server = WebUIServer(scheduler)
+    with TestClient(default_server._create_app()) as client:
+        assert client.get("/metrics").status_code == 404
+
+    enabled = WebUIServer(scheduler, enable_metrics=True, metrics_path="/prom")
+    with TestClient(enabled._create_app()) as client:
+        response = client.get("/prom")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/plain")
+        assert "neotask_worker_concurrency" in response.text
+        assert "neotask_queue_depth{" in response.text
+        assert client.get("/metrics").status_code == 404
+
+
+def test_webui_rejects_invalid_metrics_path(scheduler):
+    with pytest.raises(ValueError, match="metrics_path"):
+        WebUIServer(scheduler, metrics_path="metrics")
+
+
 def test_dashboard_has_no_delete_operation(client):
     paths = {route.path for route in client.app.routes}
     assert not any("delete" in path for path in paths)

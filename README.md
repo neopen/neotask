@@ -197,14 +197,14 @@ timeline
                           : Automatic Fault Recovery
 
     section v1.1
-        Local Capability (Delivered) : Checkpoint & Resume
+        Local Capability : Checkpoint & Resume
                                      : Cost Tracking
                                      : Parent-Child Association
                                      : Local Context Store
                                      : Custom Failure Reason
 
     section v1.2
-        Performance & Monitoring (Delivered) : Batch Write Optimization
+        Performance & Monitoring : Batch Write Optimization
                                 : Query Indexing
                                 : Progress Throttling
                                 : Event Dispatch Batching
@@ -212,7 +212,7 @@ timeline
                                 : Benchmark Suite
 
     section v1.3
-        Human-in-the-Loop (Delivered) : Waiting Status (durable)
+        Human-in-the-Loop : Waiting Status (durable)
                           : task.waiting / task.signal_received
                           : Suspend & Resume via Checkpoint
 

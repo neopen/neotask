@@ -510,7 +510,7 @@ __THEME_CSS__
             $('prevPage').disabled = true; $('nextPage').disabled = true; $('exportButton').disabled = true;
         }
         function renderDetail(task) {
-            const details = [['状态',labels[task.status]||task.status],['优先级',task.priority],['节点',task.node_id],['重试次数',task.retry_count],
+            const details = [['状态',labels[task.status]||task.status],['优先级',task.priority],['节点',task.node_id],['自动重试次数',task.retry_count],
                 ['创建时间',formatTime(task.created_at)],['开始时间',formatTime(task.started_at)],['完成时间',formatTime(task.completed_at)]];
             $('dialogBody').innerHTML = `<div class="detail-grid">${details.map(([label,value]) =>
                 `<div class="detail-item"><label>${label}</label><span>${escapeHtml(missing(value)?'--':value)}</span></div>`).join('')}</div>

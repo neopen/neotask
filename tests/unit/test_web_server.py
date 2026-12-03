@@ -210,6 +210,23 @@ def test_search_scans_all_pages_and_paginates_matches(client, scheduler):
     assert scheduler.list_calls == [(None, 200, 0), (None, 200, 200)]
 
 
+def test_search_matches_non_ascii_data_stored_as_ascii_json(client, scheduler):
+    scheduler.tasks.append({
+        "task_id": "task-cn",
+        "status": "success",
+        "priority": 2,
+        "data": json.dumps({"name": "子任务 A"}, ensure_ascii=True),
+        "progress": 1,
+    })
+
+    response = client.get("/api/tasks", params={"search": "子任务"})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [task["task_id"] for task in data["tasks"]] == ["task-cn"]
+    assert data["tasks"][0]["data"] == {"name": "子任务 A"}
+
+
 def test_tasks_service_error_is_not_an_empty_result(client, scheduler):
     scheduler.list_error = RuntimeError("storage offline")
     response = client.get("/api/tasks")

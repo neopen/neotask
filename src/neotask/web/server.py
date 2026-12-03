@@ -220,7 +220,13 @@ class WebUIServer:
 
     @staticmethod
     def _matches_search(task: Dict[str, Any], search: str) -> bool:
-        values = (task.get("task_id"), task.get("data"), task.get("error"),
+        data = task.get("data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                pass
+        values = (task.get("task_id"), data, task.get("error"),
                   task.get("failure_reason"), task.get("progress_message"))
         haystack = json.dumps(values, ensure_ascii=False, default=str).casefold()
         return search.casefold() in haystack

@@ -570,6 +570,48 @@ class TestQueueScheduler:
         await scheduler.stop()
 
     @pytest.mark.asyncio
+    async def test_pause_prevents_inflight_pop_from_taking_new_task(self):
+        """pause 返回后，已进入 pop 的消费者不得取走暂停期间提交的任务"""
+        scheduler = QueueScheduler()
+        await scheduler.start()
+        try:
+            release = asyncio.Event()
+            real_lock = asyncio.Lock()
+
+            class GateLock:
+                """首次进入时挂起，模拟已通过暂停检查、尚未取锁的 pop。"""
+
+                def __init__(self):
+                    self._gated = False
+
+                async def __aenter__(self):
+                    if not self._gated:
+                        self._gated = True
+                        await release.wait()
+                    await real_lock.acquire()
+                    return self
+
+                async def __aexit__(self, *exc_info):
+                    real_lock.release()
+
+            gate = GateLock()
+            scheduler._get_pop_lock = lambda: gate
+
+            pop_task = asyncio.create_task(scheduler.pop(1))
+            await asyncio.sleep(0)
+            await scheduler.pause()
+            await scheduler.push("late", 1)
+            release.set()
+
+            assert await pop_task == []
+            assert await scheduler.size() == 1
+
+            await scheduler.resume()
+            assert await scheduler.pop(1) == ["late"]
+        finally:
+            await scheduler.stop()
+
+    @pytest.mark.asyncio
     async def test_disable_enable(self):
         """测试禁用/启用入队"""
         scheduler = QueueScheduler()

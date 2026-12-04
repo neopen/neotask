@@ -283,6 +283,22 @@ failed  → pending   （手动重试）
 
 安装方式上，2.0 的能力作为可选依赖提供，未安装 2.0 的 1.x 用户使用 Memory / SQLite / Redis 本地能力不受任何影响。
 
+### 12.1 沙箱与信任字段（v1.8 规划）
+
+v1.8 起任务可通过 `data.__helpenx__` 携带以下可选字段，与 Shared Contracts 的 Task 结构一致：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `execution_trust` | string | `TRUSTED` / `UNTRUSTED`；由提交方声明，执行方不得推断 |
+| `sandbox_policy` | object | 隔离强度、网络、文件系统、凭证、资源与输出配额要求 |
+
+规则：
+
+- `UNTRUSTED` 必须携带 `sandbox_policy`；缺失或非法时拒绝任务。
+- 带 `sandbox_policy` 的任务只能由沙箱执行器执行；无沙箱能力时 fail-closed，不回退普通执行器。
+- 沙箱任务成功后上报 `sandbox_attestation`，字段与 Shared Contracts 一致。
+- 未启用沙箱的 1.x 实例收到带策略任务时必须拒绝，不得忽略字段后执行。
+
 ---
 
 ## 13. 实现检查清单

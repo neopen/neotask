@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.4.2](https://github.com/neopen/neotask/compare/v1.4.1...v1.4.2) (2026-12-04)
+
+
+### 🐛 Bug Fixes (问题修复)
+
+* **queue:** pause 屏障修复与 v1.8 沙箱文档补全 ([#73](https://github.com/neopen/neotask/issues/73)) ([b13fbfd](https://github.com/neopen/neotask/commit/b13fbfd5f5ccad7beede874eaf2bdbcdba0977ff))
+
 ## [1.4.1](https://github.com/neopen/neotask/compare/v1.4.0...v1.4.1) (2026-12-04)
 
 

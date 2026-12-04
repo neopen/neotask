@@ -6,6 +6,26 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.4.2](https://github.com/neopen/neotask/compare/v1.4.1...v1.4.2) (2026-12-04)
+
+
+### 🐛 Bug Fixes (问题修复)
+
+* **queue:** pause 屏障修复与 v1.8 沙箱文档补全 ([#73](https://github.com/neopen/neotask/issues/73)) ([b13fbfd](https://github.com/neopen/neotask/commit/b13fbfd5f5ccad7beede874eaf2bdbcdba0977ff))
+
+## [1.4.1](https://github.com/neopen/neotask/compare/v1.4.0...v1.4.1) (2026-12-04)
+
+
+### ✨ Features (新功能)
+
+* **webui:** v1.4 操作台收尾与可观测性完善 ([#69](https://github.com/neopen/neotask/issues/69)) ([1331a6c](https://github.com/neopen/neotask/commit/1331a6cae1571938f2f6bfe360e9854302e837db))
+
+
+### 📝 Documentation (文档更新)
+
+* **roadmap:** 标记 1.4.0 已发布并同步路线图状态 ([#67](https://github.com/neopen/neotask/issues/67)) ([f4606f3](https://github.com/neopen/neotask/commit/f4606f3a886c2392773e2df393b0a7eef910ea67))
+* **roadmap:** 规划 v1.8 可选沙箱执行器与不可信内容隔离 ([#70](https://github.com/neopen/neotask/issues/70)) ([9414dce](https://github.com/neopen/neotask/commit/9414dcea4e8b1ac66f98f1e284074691de665e6b))
+
 ## [1.4.0](https://github.com/neopen/neotask/compare/v1.3.3...v1.4.0) (2026-12-03)
 
 

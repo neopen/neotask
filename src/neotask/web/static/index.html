@@ -134,7 +134,7 @@ __THEME_CSS__
         .toolbar-spacer { flex: 1; }
         .result-count { color: var(--muted); font-size: 11px; white-space: nowrap; }
         .table-wrap { position: relative; min-height: 260px; overflow-x: auto; }
-        table { width: 100%; min-width: 940px; border-collapse: collapse; table-layout: fixed; }
+        table { width: 100%; min-width: 980px; border-collapse: collapse; table-layout: fixed; }
         th { padding: 12px 16px; color: var(--muted); background: var(--surface); border-bottom: 1px solid var(--border);
             text-align: left; text-transform: uppercase; letter-spacing: .6px; font-size: 10px; }
         th:first-child,td:first-child { padding-left: 22px; } th:last-child,td:last-child { padding-right: 22px; }
@@ -180,13 +180,15 @@ __THEME_CSS__
         .page-number { min-width: 68px; text-align: center; }
         .footer { display: flex; justify-content: space-between; gap: 12px; margin-top: 18px; color: var(--faint); font-size: 10px; }
         .footer span { display: inline-flex; align-items: center; gap: 6px; }
-        dialog { width: min(620px,calc(100vw - 30px)); max-height: 80vh; padding: 0; color: var(--text); background: var(--surface);
-            border: 1px solid var(--border); border-radius: 17px; box-shadow: var(--shadow); }
+        dialog { width: min(760px,calc(100vw - 30px)); max-height: 86vh; padding: 0; overflow: hidden; color: var(--text);
+            background: var(--surface); border: 1px solid var(--border); border-radius: 17px; box-shadow: var(--shadow); }
         dialog::backdrop { background: rgba(7,12,25,.52); backdrop-filter: blur(3px); }
-        .dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px; border-bottom: 1px solid var(--border); }
+        dialog[open] { display: flex; flex-direction: column; }
+        .dialog-head { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 18px 20px;
+            border-bottom: 1px solid var(--border); }
         .dialog-head h3 { margin: 0; font-size: 14px; }
-        .dialog-body { max-height: calc(80vh - 170px); overflow: auto; padding: 20px; }
-        .dialog-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding: 16px 20px 20px;
+        .dialog-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 20px; }
+        .dialog-actions { flex: none; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding: 16px 20px 20px;
             border-top: 1px solid var(--border); background: var(--soft); }
         .dialog-actions .action-field { display: flex; flex-direction: column; gap: 5px; }
         .dialog-actions label { color: var(--muted); font-size: 10px; font-weight: 600; }
@@ -196,11 +198,33 @@ __THEME_CSS__
             font: 11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
         .dialog-actions input { width: 110px; }
         .dialog-actions .result-count { margin-left: auto; }
+        #confirmDialog { width: min(400px,calc(100vw - 30px)); }
+        .confirm-body { padding: 20px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+        .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px 18px;
+            border-top: 1px solid var(--border); background: var(--soft); }
         .detail-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
         .detail-item label { display: block; margin-bottom: 4px; color: var(--muted); font-size: 10px; }
         .detail-item span { font-size: 12px; word-break: break-word; }
         .detail-section { margin-top: 18px; }
         .detail-section h4 { margin: 0 0 8px; color: var(--muted); font-size: 11px; }
+        .row-select { width: 14px; height: 14px; accent-color: var(--primary); cursor: pointer; }
+        .row-select:disabled { cursor: not-allowed; opacity: .35; }
+        .batch-hint { color: var(--muted); font-size: 11px; white-space: nowrap; }
+        .detail-link { padding: 0; color: var(--primary); background: transparent; border: 0; font: inherit; text-align: left;
+            text-decoration: underline; cursor: pointer; word-break: break-all; }
+        .detail-children { display: flex; flex-wrap: wrap; gap: 6px; }
+        .detail-chip { padding: 3px 7px; color: var(--primary); background: var(--primary-soft); border: 1px solid var(--border);
+            border-radius: 6px; font: 10px ui-monospace,SFMono-Regular,Consolas,monospace; cursor: pointer; }
+        .detail-chip:hover { border-color: var(--primary); }
+        .timeline { position: relative; margin: 0; padding: 0 0 0 16px; list-style: none; }
+        .timeline::before { content: ""; position: absolute; left: 3px; top: 5px; bottom: 5px; width: 1px; background: var(--border); }
+        .timeline li { position: relative; display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; font-size: 11px; }
+        .timeline li::before { content: ""; position: absolute; left: -16px; top: 9px; width: 7px; height: 7px;
+            border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 3px var(--surface); }
+        .timeline .tl-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+        .section-head h4 { margin: 0; }
+        .section-head .btn { min-height: 25px; padding: 3px 8px; font-size: 10px; }
         pre { max-height: 250px; overflow: auto; margin: 0; padding: 13px; color: var(--text); background: var(--soft);
             border: 1px solid var(--border); border-radius: 10px; font: 11px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; white-space: pre-wrap; word-break: break-word; }
         .spin { animation: spin .8s linear infinite; }
@@ -304,12 +328,15 @@ __THEME_CSS__
             <div class="toolbar"><div class="search"><svg class="icon"><use href="#i-search"/></svg><input id="searchInput" type="search" maxlength="120" placeholder="搜索任务 ID、类型或数据…" aria-label="搜索任务" autocomplete="off">
                 <button class="search-clear" id="searchClear" type="button" aria-label="清除搜索"><svg class="icon" style="width:13px;height:13px"><use href="#i-close"/></svg></button></div>
                 <div class="toolbar-spacer"></div><span class="result-count" id="resultCount">等待数据</span>
+                <span class="batch-hint" id="selectedCount"></span>
+                <button class="btn danger" id="batchCancel" type="button" disabled title="对选中的待执行/运行中/等待中任务执行取消">批量取消</button>
+                <button class="btn primary" id="batchRetry" type="button" disabled title="对选中的失败/已取消任务执行重试">批量重试</button>
                 <div class="select-wrap"><select id="pageSize" aria-label="每页条数"><option value="10">10 条 / 页</option><option value="25" selected>25 条 / 页</option><option value="50">50 条 / 页</option><option value="100">100 条 / 页</option></select></div>
                 <button class="btn" id="exportButton" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>导出本页</button></div>
             <div class="table-wrap" id="tableWrap"><table aria-label="任务列表">
-                <colgroup><col style="width:25%"><col style="width:11%"><col style="width:11%"><col style="width:18%"><col style="width:16%"><col style="width:19%"></colgroup>
-                <thead><tr><th>任务</th><th>状态</th><th>优先级</th><th>进度</th><th>创建时间</th><th>耗时 / 信息</th></tr></thead>
-                <tbody id="taskRows"><tr class="state-row"><td colspan="6"><div class="state"><div class="state-icon"><svg class="icon"><use href="#i-refresh"/></svg></div><h3>正在读取任务</h3><p>首次加载通常只需要一瞬间</p></div></td></tr></tbody>
+                <colgroup><col style="width:4%"><col style="width:24%"><col style="width:11%"><col style="width:11%"><col style="width:17%"><col style="width:14%"><col style="width:19%"></colgroup>
+                <thead><tr><th><input class="row-select" id="selectAll" type="checkbox" aria-label="选择当前页可批量操作的任务"></th><th>任务</th><th>状态</th><th>优先级</th><th>进度</th><th>创建时间</th><th>耗时 / 信息</th></tr></thead>
+                <tbody id="taskRows"><tr class="state-row"><td colspan="7"><div class="state"><div class="state-icon"><svg class="icon"><use href="#i-refresh"/></svg></div><h3>正在读取任务</h3><p>首次加载通常只需要一瞬间</p></div></td></tr></tbody>
             </table></div>
             <div class="pagination"><span class="page-info" id="pageInfo">第 0–0 条</span><div class="page-actions">
                 <button class="btn" id="prevPage" type="button" disabled><svg class="icon"><use href="#i-left"/></svg>上一页</button><span class="page-number" id="pageNumber">0 / 0</span>
@@ -321,13 +348,41 @@ __THEME_CSS__
     <dialog id="taskDialog" aria-labelledby="dialogTitle"><div class="dialog-head"><h3 id="dialogTitle">任务详情</h3>
         <button class="icon-btn" id="dialogClose" type="button" aria-label="关闭详情"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="dialog-body" id="dialogBody"></div>
         <div class="dialog-actions" id="dialogActions"></div></dialog>
+    <dialog id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmBody"><div class="dialog-head">
+        <h3 id="confirmTitle">确认操作</h3></div><div class="confirm-body" id="confirmBody"></div>
+        <div class="confirm-actions"><button class="btn" id="confirmCancel" type="button">取消</button>
+        <button class="btn primary" id="confirmOk" type="button">确认</button></div></dialog>
     <script>
         'use strict';
         const $ = id => document.getElementById(id);
         const state = { status: '', search: '', limit: 25, offset: 0, total: 0, stats: null, tasks: [],
             loaded: false, failed: false, paused: false, interval: 5000, loading: false,
-            timer: null, controller: null, requestId: 0 };
+            timer: null, controller: null, requestId: 0, selected: new Set() };
         const labels = { pending: '待执行', running: '运行中', waiting: '等待中', success: '已成功', failed: '失败', cancelled: '已取消' };
+        const batchStatuses = { cancel: new Set(['pending','running','waiting']), retry: new Set(['failed','cancelled']) };
+        const priorityNames = ['紧急','高','普通','低'];
+        function priorityName(value) { return priorityNames[Math.max(0,Math.min(3,Number(value)||0))]; }
+        const pageSizes = [10,25,50,100];
+        function syncUrl() {
+            const params = new URLSearchParams();
+            if (state.status) params.set('status', state.status);
+            if (state.search) params.set('q', state.search);
+            if (state.limit !== 25) params.set('limit', String(state.limit));
+            if (state.offset) params.set('offset', String(state.offset));
+            const query = params.toString();
+            try { history.replaceState(null, '', query ? `${location.pathname}?${query}` : location.pathname); } catch (_) {}
+        }
+        function restoreFromUrl() {
+            const params = new URLSearchParams(location.search);
+            const status = params.get('status') || '';
+            if (Object.prototype.hasOwnProperty.call(labels, status)) state.status = status;
+            const query = (params.get('q') || '').trim();
+            if (query.length <= 120) state.search = query;
+            const limit = Number(params.get('limit'));
+            if (pageSizes.includes(limit)) state.limit = limit;
+            const offset = Number(params.get('offset'));
+            if (Number.isInteger(offset) && offset > 0) state.offset = offset;
+        }
         const countIds = { all: 'countAll', pending: 'countPending', running: 'countRunning', waiting: 'countWaiting',
             success: 'countSuccess', failed: 'countFailed', cancelled: 'countCancelled' };
         const missing = value => value === null || value === undefined || value === '';
@@ -366,6 +421,27 @@ __THEME_CSS__
             toast.textContent = message; toast.className = `toast visible ${kind || ''}`.trim();
             clearTimeout(toastTimer);
             toastTimer = setTimeout(() => { toast.classList.remove('visible'); }, 4200);
+        }
+        function confirmAction(message, options = {}) {
+            return new Promise(resolve => {
+                const dialog = $('confirmDialog'), ok = $('confirmOk'), cancel = $('confirmCancel');
+                $('confirmBody').textContent = message;
+                ok.textContent = options.confirmText || '确认';
+                ok.className = options.danger ? 'btn danger' : 'btn primary';
+                let settled = false;
+                function finish(value) {
+                    if (settled) return; settled = true;
+                    ok.removeEventListener('click', onOk); cancel.removeEventListener('click', onCancel);
+                    dialog.removeEventListener('cancel', onCancel); dialog.removeEventListener('close', onClose);
+                    if (dialog.open) dialog.close();
+                    resolve(value);
+                }
+                const onOk = () => finish(true), onCancel = () => finish(false), onClose = () => finish(false);
+                ok.addEventListener('click', onOk); cancel.addEventListener('click', onCancel);
+                dialog.addEventListener('cancel', onCancel); dialog.addEventListener('close', onClose);
+                if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
+                (options.danger ? cancel : ok).focus();
+            });
         }
         const tokenStore = {
             read() { try { return sessionStorage.getItem('neotask-token') || ''; } catch (_) { return ''; } },
@@ -430,7 +506,7 @@ __THEME_CSS__
                 state.total = Number(data.total) || 0;
                 if (state.offset > 0 && state.offset >= state.total) {
                     state.offset = state.total ? Math.max(0,(Math.ceil(state.total/state.limit)-1)*state.limit) : 0;
-                    return loadData();
+                    syncUrl(); return loadData();
                 }
                 state.loaded = true; state.failed = false; $('errorBanner').classList.remove('visible');
                 renderStats(data.stats); renderTasks();
@@ -462,11 +538,39 @@ __THEME_CSS__
             const td = document.createElement('td'); td.dataset.label = label; if (className) td.className = className;
             td.textContent = text ?? '--'; return td;
         }
+        function selectedTasks() { return state.tasks.filter(task => state.selected.has(task.task_id)); }
+        function updateBatchSelection() {
+            const selected = selectedTasks();
+            $('selectedCount').textContent = selected.length ? `已选 ${selected.length} 项` : '';
+            $('batchCancel').disabled = !selected.length || !selected.every(task => batchStatuses.cancel.has(task.status));
+            $('batchRetry').disabled = !selected.length || !selected.every(task => batchStatuses.retry.has(task.status));
+            const eligible = state.tasks.filter(task => batchStatuses.cancel.has(task.status) || batchStatuses.retry.has(task.status));
+            const all = $('selectAll');
+            all.checked = eligible.length > 0 && selected.length === eligible.length;
+            all.indeterminate = selected.length > 0 && selected.length < eligible.length;
+        }
+        function toggleAllRows(checked) {
+            state.selected.clear();
+            if (checked) for (const task of state.tasks)
+                if (batchStatuses.cancel.has(task.status) || batchStatuses.retry.has(task.status)) state.selected.add(task.task_id);
+            renderTasks();
+        }
         function renderTasks() {
             $('taskRows').replaceChildren();
+            const visible = new Set(state.tasks.map(task => task.task_id));
+            for (const taskId of [...state.selected]) if (!visible.has(taskId)) state.selected.delete(taskId);
             if (!state.tasks.length) renderState(state.search ? 'search' : state.status ? 'filtered' : 'empty');
             else for (const task of state.tasks) {
-                const row = document.createElement('tr'); const taskCell = cell('', '任务', 'task-cell');
+                const eligible = batchStatuses.cancel.has(task.status) || batchStatuses.retry.has(task.status);
+                const selectCell = cell('', '选择', 'select-cell'); const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox'; checkbox.className = 'row-select'; checkbox.checked = state.selected.has(task.task_id);
+                checkbox.disabled = !eligible; checkbox.setAttribute('aria-label', `选择任务 ${task.task_id}`);
+                checkbox.addEventListener('change', () => {
+                    if (checkbox.checked) state.selected.add(task.task_id); else state.selected.delete(task.task_id);
+                    updateBatchSelection();
+                });
+                selectCell.appendChild(checkbox);
+                const row = document.createElement('tr'); row.appendChild(selectCell); const taskCell = cell('', '任务', 'task-cell');
                 const button = document.createElement('button'); button.type = 'button'; button.className = 'task-link';
                 button.textContent = task.task_id || '--'; button.addEventListener('click', () => openTask(task)); taskCell.appendChild(button);
                 const name = document.createElement('div'); name.className = 'task-name'; name.textContent = taskName(task) || '未命名任务'; taskCell.appendChild(name);
@@ -476,7 +580,7 @@ __THEME_CSS__
                 statusCell.appendChild(badge); row.appendChild(statusCell);
                 const priority = Math.max(0,Math.min(3,Number(task.priority)||0)); const priorityCell = cell('', '优先级');
                 const priorityWrap = document.createElement('span'); priorityWrap.className = 'priority';
-                priorityWrap.innerHTML = `<span class="priority-bars">${[1,2,3].map(level => `<i class="${level <= priority ? 'on' : ''}"></i>`).join('')}</span>${['紧急','高','普通','低'][priority]}`;
+                priorityWrap.innerHTML = `<span class="priority-bars">${[1,2,3].map(level => `<i class="${level <= priority ? 'on' : ''}"></i>`).join('')}</span>${priorityName(priority)}`;
                 priorityCell.appendChild(priorityWrap); row.appendChild(priorityCell);
                 const progress = Math.max(0,Math.min(1,Number(task.progress)||0)); const progressCell = cell('', '进度');
                 const meta = document.createElement('div'); meta.className = 'progress-meta';
@@ -496,6 +600,7 @@ __THEME_CSS__
             const pages = Math.max(1,Math.ceil(state.total/state.limit)); const current = state.total ? Math.floor(state.offset/state.limit)+1 : 0;
             $('pageNumber').textContent = `${current} / ${pages}`; $('prevPage').disabled = state.offset <= 0;
             $('nextPage').disabled = state.offset+state.limit >= state.total; $('exportButton').disabled = !state.tasks.length;
+            updateBatchSelection();
         }
         function renderState(kind) {
             const content = {
@@ -504,22 +609,124 @@ __THEME_CSS__
                 search: ['search','没有找到匹配任务','试试更短的关键词，或清除当前状态筛选。'],
                 error: ['alert','暂时无法读取任务','这不是空列表。请检查服务连接后点击重试。']
             }[kind];
-            $('taskRows').innerHTML = `<tr class="state-row"><td colspan="6"><div class="state"><div class="state-icon">${icon(content[0])}</div>
+            $('taskRows').innerHTML = `<tr class="state-row"><td colspan="7"><div class="state"><div class="state-icon">${icon(content[0])}</div>
                 <h3>${content[1]}</h3><p>${content[2]}</p>${kind === 'error' ? `<button class="btn" type="button" id="stateRetry">${icon('refresh')}重新读取</button>` : ''}</div></td></tr>`;
             if (kind === 'error') $('stateRetry').addEventListener('click',loadData);
             $('prevPage').disabled = true; $('nextPage').disabled = true; $('exportButton').disabled = true;
+            state.selected.clear(); $('selectedCount').textContent = ''; $('batchCancel').disabled = true;
+            $('batchRetry').disabled = true; $('selectAll').checked = false; $('selectAll').indeterminate = false;
+        }
+        function detailItem(label, value) {
+            const item = document.createElement('div'); item.className = 'detail-item';
+            const name = document.createElement('label'); name.textContent = label;
+            const text = document.createElement('span');
+            if (value instanceof Node) text.appendChild(value);
+            else text.textContent = missing(value) ? '--' : String(value);
+            item.append(name, text); return item;
+        }
+        function detailButton(taskId, className) {
+            const button = document.createElement('button'); button.type = 'button'; button.className = className;
+            button.textContent = taskId; button.title = `打开任务 ${taskId}`;
+            button.addEventListener('click', () => openTask({ task_id: taskId }));
+            return button;
+        }
+        function detailSection(title, copyText) {
+            const section = document.createElement('div'); section.className = 'detail-section';
+            const head = document.createElement('div'); head.className = 'section-head';
+            const heading = document.createElement('h4'); heading.textContent = title; head.appendChild(heading);
+            if (copyText !== undefined) {
+                const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'btn';
+                copy.textContent = '复制'; copy.addEventListener('click', () => copyValue(copyText));
+                head.appendChild(copy);
+            }
+            const pre = document.createElement('pre'); section.append(head, pre);
+            return { section, pre };
+        }
+        async function copyValue(value) {
+            const text = String(value ?? '');
+            try { await navigator.clipboard.writeText(text); showToast('已复制到剪贴板', 'success'); return; }
+            catch (_) {}
+            const area = document.createElement('textarea'); area.value = text;
+            area.style.position = 'fixed'; area.style.opacity = '0'; document.body.appendChild(area);
+            area.select(); let ok = false;
+            try { ok = document.execCommand('copy'); } catch (_) {}
+            area.remove(); showToast(ok ? '已复制到剪贴板' : '复制失败，请手动选择文本', ok ? 'success' : 'error');
         }
         function renderDetail(task) {
-            const details = [['状态',labels[task.status]||task.status],['优先级',task.priority],['节点',task.node_id],['自动重试次数',task.retry_count],
-                ['创建时间',formatTime(task.created_at)],['开始时间',formatTime(task.started_at)],['完成时间',formatTime(task.completed_at)]];
-            $('dialogBody').innerHTML = `<div class="detail-grid">${details.map(([label,value]) =>
-                `<div class="detail-item"><label>${label}</label><span>${escapeHtml(missing(value)?'--':value)}</span></div>`).join('')}</div>
-                <div class="detail-section"><h4>任务数据</h4><pre></pre></div><div class="detail-section"><h4>执行结果</h4><pre></pre></div>
-                <div class="detail-section"><h4>失败原因</h4><pre></pre></div>`;
-            const pres = $('dialogBody').querySelectorAll('pre');
-            pres[0].textContent = JSON.stringify(parseJson(task.data),null,2) ?? '--';
-            pres[1].textContent = JSON.stringify(parseJson(task.result),null,2) ?? '--';
-            pres[2].textContent = task.error || task.failure_reason || '--';
+            const body = $('dialogBody'); body.replaceChildren();
+            const grid = document.createElement('div'); grid.className = 'detail-grid';
+            grid.append(
+                detailItem('状态', labels[task.status] || task.status),
+                detailItem('优先级', priorityName(task.priority)),
+                detailItem('节点', task.node_id),
+                detailItem('自动重试次数', task.retry_count),
+                detailItem('Checkpoint 版本', task.checkpoint_version),
+                detailItem('父任务', task.parent_task_id ? detailButton(task.parent_task_id, 'detail-link') : null),
+                detailItem('创建时间', formatTime(task.created_at)),
+                detailItem('开始时间', formatTime(task.started_at)),
+                detailItem('完成时间', formatTime(task.completed_at)),
+                detailItem('排队耗时', missing(task.queue_wait_ms) ? null : `${number(task.queue_wait_ms)} ms`),
+                detailItem('执行耗时', missing(task.duration_ms) ? null : `${number(task.duration_ms)} ms`)
+            );
+            body.appendChild(grid);
+
+            const childSection = document.createElement('div'); childSection.className = 'detail-section';
+            const children = Array.isArray(task.children) ? task.children : [];
+            const childHead = document.createElement('h4');
+            childHead.textContent = children.length ? `子任务（${children.length}）` : '子任务';
+            childSection.appendChild(childHead);
+            if (children.length) {
+                const list = document.createElement('div'); list.className = 'detail-children';
+                for (const child of children.slice(0, 50)) list.appendChild(detailButton(child, 'detail-chip'));
+                if (children.length > 50) {
+                    const more = document.createElement('span'); more.className = 'batch-hint';
+                    more.textContent = `另有 ${children.length - 50} 个`; list.appendChild(more);
+                }
+                childSection.appendChild(list);
+            } else {
+                const empty = document.createElement('span'); empty.className = 'batch-hint';
+                empty.textContent = '无子任务'; childSection.appendChild(empty);
+            }
+            body.appendChild(childSection);
+
+            const timelineSection = document.createElement('div'); timelineSection.className = 'detail-section';
+            const timelineHead = document.createElement('h4'); timelineHead.textContent = '事件时间线';
+            timelineSection.appendChild(timelineHead);
+            const timeline = document.createElement('ol'); timeline.className = 'timeline';
+            const events = [['创建', task.created_at]];
+            if (task.started_at) events.push(['开始执行', task.started_at]);
+            if (task.completed_at) events.push([labels[task.status] || '完成', task.completed_at]);
+            else if (task.status === 'waiting') events.push(['等待信号', null, '进行中']);
+            else if (task.status === 'running') events.push(['执行中', null, '进行中']);
+            else if (task.status === 'pending') events.push(['排队中', null, '进行中']);
+            for (const [label, time, fallback] of events) {
+                const item = document.createElement('li'); const name = document.createElement('span');
+                name.textContent = label; const when = document.createElement('span');
+                when.className = 'tl-time'; when.textContent = time ? formatTime(time) : fallback;
+                item.append(name, when); timeline.appendChild(item);
+            }
+            timelineSection.appendChild(timeline); body.appendChild(timelineSection);
+
+            const dataText = JSON.stringify(parseJson(task.data), null, 2) ?? '--';
+            const dataSection = detailSection('任务数据'); dataSection.pre.textContent = dataText;
+            body.appendChild(dataSection.section);
+            const resultText = JSON.stringify(parseJson(task.result), null, 2) ?? '--';
+            const resultSection = detailSection('执行结果', resultText); resultSection.pre.textContent = resultText;
+            body.appendChild(resultSection.section);
+            const errorSection = detailSection('失败原因');
+            errorSection.pre.textContent = task.error || task.failure_reason || '--';
+            body.appendChild(errorSection.section);
+            if (task.checkpoint_preview) {
+                const checkpointSection = detailSection('Checkpoint 预览');
+                const content = task.checkpoint_preview.content;
+                checkpointSection.pre.textContent = typeof content === 'string' ? content : (JSON.stringify(content, null, 2) ?? '--');
+                if (task.checkpoint_preview.truncated) {
+                    const note = document.createElement('span'); note.className = 'batch-hint';
+                    note.textContent = '内容过大，仅展示前 16 KiB';
+                    checkpointSection.section.insertBefore(note, checkpointSection.pre);
+                }
+                body.appendChild(checkpointSection.section);
+            }
             renderActions(task);
         }
         function actionField(label, node) {
@@ -553,9 +760,10 @@ __THEME_CSS__
                 }));
             }
             if (['pending','running','waiting'].includes(status)) {
-                target.appendChild(actionButton('取消任务','danger', button => {
-                    if (window.confirm(`确认取消任务 ${task.task_id}？取消后不可恢复。`))
-                        performAction(task, 'cancel', {}, button);
+                target.appendChild(actionButton('取消任务','danger', async button => {
+                    const ok = await confirmAction(`确认取消任务 ${task.task_id}？取消后不可恢复。`,
+                        { confirmText: '取消任务', danger: true });
+                    if (ok) performAction(task, 'cancel', {}, button);
                 }));
             }
             if (['failed','cancelled'].includes(status)) {
@@ -591,7 +799,7 @@ __THEME_CSS__
             $('dialogBody').innerHTML = `<div class="state"><div class="state-icon">${icon('refresh')}</div>
                 <h3>正在读取任务详情</h3><p>操作按钮会在详情加载后出现</p></div>`;
             $('dialogActions').replaceChildren();
-            if (typeof $('taskDialog').showModal === 'function') $('taskDialog').showModal();
+            if (!$('taskDialog').open && typeof $('taskDialog').showModal === 'function') $('taskDialog').showModal();
             if (!task.task_id) { renderDetail(task); return; }
             try {
                 const detail = await fetchJson(`/api/tasks/${encodeURIComponent(task.task_id)}`);
@@ -614,23 +822,51 @@ __THEME_CSS__
             link.href = url; link.download = `neotask-tasks-${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.csv`;
             document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url),1000);
         }
-        function resetPage() { state.offset = 0; loadData(); }
+        function resetPage() { state.offset = 0; syncUrl(); loadData(); }
+        function applyStatusChips() {
+            document.querySelectorAll('.chip').forEach(item => {
+                const active = item.dataset.status === state.status;
+                item.classList.toggle('active', active); item.setAttribute('aria-pressed', String(active));
+            });
+        }
+        async function runBatch(action) {
+            const ids = selectedTasks().map(task => task.task_id);
+            if (!ids.length) return;
+            const noun = action === 'cancel' ? '取消' : '重试';
+            const ok = await confirmAction(`确认批量${noun} ${ids.length} 个任务？`, {
+                confirmText: `批量${noun}`, danger: action === 'cancel'
+            });
+            if (!ok) return;
+            $('batchCancel').disabled = true; $('batchRetry').disabled = true;
+            try {
+                const result = await writeJson('/api/tasks/batch', { action, task_ids: ids });
+                state.selected.clear();
+                const failed = Number(result.failed) || 0;
+                showToast(`批量${noun}：成功 ${number(result.succeeded)} 个${failed ? `，失败 ${number(failed)} 个` : ''}`, failed ? 'error' : 'success');
+                loadData();
+            } catch (err) {
+                showToast(err.message || '批量操作失败，请稍后重试。', 'error');
+                updateBatchSelection();
+            }
+        }
         $('themeSelect').addEventListener('change',event => applyTheme(event.target.value, true));
         $('pollToggle').addEventListener('click',() => { state.paused = !state.paused; updatePollUI(); if (state.paused) clearTimeout(state.timer); else loadData(); });
         $('interval').addEventListener('change',event => { state.interval = Number(event.target.value); schedulePoll(); });
         $('refreshButton').addEventListener('click',loadData); $('retryButton').addEventListener('click',loadData);
         $('statusChips').addEventListener('click',event => { const chip = event.target.closest('.chip'); if (!chip) return;
-            state.status = chip.dataset.status; document.querySelectorAll('.chip').forEach(item => { const active = item === chip;
-                item.classList.toggle('active',active); item.setAttribute('aria-pressed',String(active)); }); resetPage(); });
+            state.status = chip.dataset.status; applyStatusChips(); resetPage(); });
         let searchTimer;
         $('searchInput').addEventListener('input',event => { state.search = event.target.value.trim();
             $('searchClear').classList.toggle('visible',Boolean(event.target.value)); clearTimeout(searchTimer); searchTimer = setTimeout(resetPage,300); });
         $('searchClear').addEventListener('click',() => { $('searchInput').value = ''; state.search = '';
             $('searchClear').classList.remove('visible'); resetPage(); });
         $('pageSize').addEventListener('change',event => { state.limit = Number(event.target.value); resetPage(); });
-        $('prevPage').addEventListener('click',() => { state.offset = Math.max(0,state.offset-state.limit); loadData(); });
-        $('nextPage').addEventListener('click',() => { if (state.offset+state.limit < state.total) { state.offset += state.limit; loadData(); } });
+        $('prevPage').addEventListener('click',() => { state.offset = Math.max(0,state.offset-state.limit); syncUrl(); loadData(); });
+        $('nextPage').addEventListener('click',() => { if (state.offset+state.limit < state.total) { state.offset += state.limit; syncUrl(); loadData(); } });
         $('exportButton').addEventListener('click',exportCsv); $('dialogClose').addEventListener('click',() => $('taskDialog').close());
+        $('selectAll').addEventListener('change',event => toggleAllRows(event.target.checked));
+        $('batchCancel').addEventListener('click',() => runBatch('cancel'));
+        $('batchRetry').addEventListener('click',() => runBatch('retry'));
         if (webuiConfig && webuiConfig.token_required) {
             $('tokenControl').hidden = false; $('tokenInput').value = tokenStore.read();
         }
@@ -641,7 +877,11 @@ __THEME_CSS__
         $('taskDialog').addEventListener('click',event => { if (event.target === $('taskDialog')) $('taskDialog').close(); });
         document.addEventListener('visibilitychange',() => { if (document.hidden) { clearTimeout(state.timer); if (state.controller) state.controller.abort(); }
             else if (!state.paused) loadData(); });
-        loadData();
+        restoreFromUrl(); applyStatusChips();
+        $('searchInput').value = state.search;
+        $('searchClear').classList.toggle('visible', Boolean(state.search));
+        $('pageSize').value = String(state.limit);
+        syncUrl(); loadData();
     </script>
 </body>
 </html>

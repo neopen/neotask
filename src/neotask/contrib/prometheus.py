@@ -96,6 +96,17 @@ def _queue_size(snapshot: Mapping) -> Any:
     return total
 
 
+def _queue_depth(snapshot: Mapping, priority: int) -> Any:
+    """读取单个优先级队列深度；快照未提供该维度时返回 None。"""
+    depth = snapshot.get("queue_depth_by_priority")
+    if not isinstance(depth, Mapping):
+        return None
+    value = depth.get(priority, depth.get(str(priority), 0))
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return None
+    return value
+
+
 def _success_rate(snapshot: Mapping) -> Any:
     """兼容尚未直接提供 success_rate 的旧版轻量快照。"""
     if "success_rate" in snapshot:
@@ -151,6 +162,14 @@ class MetricsExporter:
             lines.append(f"# HELP {name} {help_text}")
             lines.append(f"# TYPE {name} gauge")
             lines.append(f"{name}{{{labels}}} {_format_number(values.get(key))}")
+
+        lines.append("# HELP neotask_queue_depth Number of queued tasks by priority")
+        lines.append("# TYPE neotask_queue_depth gauge")
+        for priority in range(4):
+            lines.append(
+                f"neotask_queue_depth{{{labels},priority=\"{priority}\"}} "
+                f"{_format_number(_queue_depth(snapshot, priority))}"
+            )
         return "\n".join(lines) + "\n"
 
     def render(self) -> str:

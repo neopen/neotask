@@ -502,6 +502,11 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
 - **周期任务最小间隔**：周期任务由扫描循环驱动，粒度取决于 `SchedulerConfig.scan_interval`
   （默认 `1.0s`）。`submit_interval` 的间隔小于 `scan_interval` 时可能漏跑；如需更高精度，
   请调小 `scan_interval` 或启用时间轮（`enable_time_wheel=True`）。
+- **操作台与指标导出**：`neotask webui --executor 模块:函数` 启动单节点操作台——状态筛选、
+  搜索、分页与每页条数同步到 URL，列表支持批量取消/重试，详情抽屉展示事件时间线、
+  checkpoint 预览与父子任务跳转。加 `--metrics` 会在 `/metrics` 暴露 Prometheus 文本
+  （`--metrics-path` 可改路径）；嵌入式使用可传 `WebUIServer(..., enable_metrics=True)`，
+  或把 `MetricsExporter` 挂到自己的 FastAPI 应用。
 
 
 ## 配置示例

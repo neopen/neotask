@@ -35,6 +35,21 @@ _OPERATION_STATUSES = {
     "retry": {"failed", "cancelled"},
 }
 
+_BATCH_ACTIONS = ("cancel", "retry")
+_BATCH_LIMIT = 100
+
+
+def _parse_retry_delay(value: Any) -> float:
+    """校验重试延迟，单位秒。"""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0 <= value <= 86400
+    ):
+        raise HTTPException(status_code=400, detail="delay 必须在 0..86400 秒之间")
+    return value
+
 
 def build_router(ops: Any) -> APIRouter:
     """基于运行态适配器构建任务路由。"""
@@ -96,15 +111,11 @@ def build_router(ops: Any) -> APIRouter:
             if action == "signal":
                 argument = payload.get("payload")
             elif action == "retry":
-                argument = payload.get("delay", 0)
-                if (
-                    isinstance(argument, bool)
-                    or not isinstance(argument, (int, float))
-                    or not math.isfinite(argument)
-                    or not 0 <= argument <= 86400
-                ):
+                try:
+                    argument = _parse_retry_delay(payload.get("delay", 0))
+                except HTTPException:
                     ops._audit(action, task_id, "rejected", "invalid delay")
-                    raise HTTPException(status_code=400, detail="delay 必须在 0..86400 秒之间")
+                    raise
             else:
                 argument = None
             provider = ops._task_provider(f"{action}_async")
@@ -134,5 +145,68 @@ def build_router(ops: Any) -> APIRouter:
     @router.post("/api/tasks/{task_id}/retry")
     async def retry_task(request: Request, task_id: str):
         return await operate(request, task_id, "retry")
+
+    @router.post("/api/tasks/batch")
+    async def batch_operate(request: Request):
+        payload = await ops._validate_write_request(request)
+        action = payload.get("action")
+        if action not in _BATCH_ACTIONS:
+            raise HTTPException(status_code=400, detail="action 仅支持 cancel / retry")
+        raw_ids = payload.get("task_ids")
+        if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= _BATCH_LIMIT:
+            raise HTTPException(
+                status_code=400, detail=f"task_ids 必须为 1..{_BATCH_LIMIT} 个任务"
+            )
+        task_ids: list = []
+        for raw_id in raw_ids:
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise HTTPException(status_code=400, detail="task_ids 只能包含非空字符串")
+            if raw_id not in task_ids:
+                task_ids.append(raw_id)
+        delay = _parse_retry_delay(payload.get("delay", 0)) if action == "retry" else None
+
+        get_task = ops._task_provider("get_task_async")
+        provider = ops._task_provider(f"{action}_async")
+        results = []
+        for task_id in task_ids:
+            task = await get_task(task_id)
+            if task is None:
+                results.append({"task_id": task_id, "ok": False, "detail": "任务不存在"})
+                continue
+            status = str(task.get("status", ""))
+            if status not in _OPERATION_STATUSES[action]:
+                reason = f"status={status} 不允许执行 {action}"
+                ops._audit(action, task_id, "rejected", reason)
+                results.append(
+                    {"task_id": task_id, "ok": False, "status": status, "detail": reason}
+                )
+                continue
+            try:
+                changed = provider(task_id, delay) if delay is not None else provider(task_id)
+                changed = await changed
+            except Exception as exc:
+                ops._audit(action, task_id, "failed", type(exc).__name__)
+                error("Web UI 批量操作失败: action=%s, error=%s", action, exc)
+                results.append(
+                    {"task_id": task_id, "ok": False, "status": status, "detail": "操作暂时不可用"}
+                )
+                continue
+            if not changed:
+                reason = "任务状态已变化或操作未生效"
+                ops._audit(action, task_id, "rejected", reason)
+                results.append(
+                    {"task_id": task_id, "ok": False, "status": status, "detail": reason}
+                )
+            else:
+                ops._audit(action, task_id, "success")
+                results.append({"task_id": task_id, "ok": True, "status": status})
+
+        succeeded = sum(1 for item in results if item["ok"])
+        return {
+            "action": action,
+            "results": results,
+            "succeeded": succeeded,
+            "failed": len(results) - succeeded,
+        }
 
     return router

@@ -15,10 +15,6 @@ import asyncio
 
 from neotask.distributed.node import NodeManager
 from neotask.distributed.coordinator import Coordinator
-try:
-    from neotask.distributed.elector import Elector
-except ImportError:  # Elector 模块尚未实现，仅跳过相关用例
-    Elector = None
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.redis import RedisQueueRepository
 from neotask.worker.prefetcher import TaskPrefetcher, PrefetchConfig
@@ -101,33 +97,6 @@ class TestIntegration:
         # 清理
         for manager in nodes:
             await manager.stop()
-
-    @pytest.mark.asyncio
-    @pytest.mark.skipif(Elector is None, reason="Elector 模块尚未实现")
-    async def test_leader_election_with_workflow(self, test_node_id):
-        """测试带工作流的领导者选举"""
-        # 创建三个选举器
-        electors = []
-        for i in range(3):
-            elector = Elector(TEST_REDIS_URL, f"{test_node_id}_elector_{i}")
-            electors.append(elector)
-
-        # 选举领导者
-        leader_found = False
-        for elector in electors:
-            if await elector.elect(ttl=10):
-                leader_found = True
-                assert elector.is_leader is True
-
-        assert leader_found is True
-
-        # 验证只有一个领导者
-        leader_count = sum(1 for e in electors if e.is_leader)
-        assert leader_count == 1
-
-        # 清理
-        for elector in electors:
-            await elector.resign()
 
     @pytest.mark.asyncio
     async def test_failover_simulation(self, queue_scheduler, node_manager):

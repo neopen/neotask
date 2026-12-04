@@ -140,6 +140,36 @@ def test_periodic_schedule_is_not_executed_by_shutdown_and_survives_restart(tmp_
     assert calls == []
 
 
+def test_cron_schedule_is_not_executed_by_shutdown_and_survives_restart(tmp_path):
+    """Cron 任务停机时不补跑；重启后定义仍存在且不立即触发。"""
+    calls = []
+
+    async def work(data):
+        calls.append(data)
+        return data
+
+    db = str(tmp_path / "shutdown-cron.db")
+    first = TaskScheduler(work, config=SchedulerConfig.sqlite(db))
+    first.start()
+    try:
+        first.submit_cron({"job": "yearly"}, "0 0 1 1 *", name="yearly")
+        first.shutdown(graceful=True, timeout=10)
+    finally:
+        if first._running:
+            first.shutdown(graceful=False)
+
+    assert calls == []
+
+    recovered = TaskScheduler(work, config=SchedulerConfig.sqlite(db))
+    recovered.start()
+    try:
+        restored = recovered.get_periodic_tasks()
+        assert any(task["name"] == "yearly" for task in restored)
+    finally:
+        recovered.shutdown(graceful=False)
+    assert calls == []
+
+
 def test_unenqueued_pending_is_visible_in_metrics_after_restart(tmp_path):
     """显式创建但从未入队的 pending 需在重启后计数可见且不被自动执行。"""
     db = str(tmp_path / "unenqueued-pending.db")

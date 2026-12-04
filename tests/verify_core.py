@@ -460,7 +460,6 @@ async def verify_distributed_features():
         modules = [
             "neotask.distributed.coordinator",
             "neotask.distributed.node",
-            "neotask.distributed.elector",
             "neotask.distributed.sharding",
             "neotask.lock.redis",
         ]

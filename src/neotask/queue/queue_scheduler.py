@@ -58,11 +58,19 @@ class QueueScheduler:
         # 避免在消费循环之外构造 asyncio.Event（3.8 会在构造时绑定循环）。
         self._task_event: Optional[asyncio.Event] = None
         self._enqueue_lock: Optional[asyncio.Lock] = None
+        # 出队串行锁：pause() 必须等已进入 pop 的消费者完成，否则暂停后提交的
+        # 任务仍可能被「检查时未暂停」的在途 pop 取走执行（见 pause 注释）。
+        self._pop_lock: Optional[asyncio.Lock] = None
 
     def _get_enqueue_lock(self) -> asyncio.Lock:
         if self._enqueue_lock is None:
             self._enqueue_lock = asyncio.Lock()
         return self._enqueue_lock
+
+    def _get_pop_lock(self) -> asyncio.Lock:
+        if self._pop_lock is None:
+            self._pop_lock = asyncio.Lock()
+        return self._pop_lock
 
     async def start(self) -> None:
         """启动调度器"""
@@ -74,6 +82,7 @@ class QueueScheduler:
         # 事件可能绑定在旧事件循环上，重启时丢弃，等待侧会重新创建
         self._task_event = None
         self._enqueue_lock = None
+        self._pop_lock = None
 
         # 包装回调以匹配 delayed_queue 期望的签名 (task_id, priority, data)
         async def wrapped_callback(task_id: str, priority: int, data: Dict = None):
@@ -355,14 +364,22 @@ class QueueScheduler:
         if self._paused:
             return []
 
-        return await self._priority_queue.pop(count)
+        # 与 pause() 互斥：持锁后二次检查暂停标志，保证 pause() 返回后不再有
+        # 在途 pop 把暂停期间提交的任务取走。
+        async with self._get_pop_lock():
+            if self._paused:
+                return []
+            return await self._priority_queue.pop(count)
 
     async def pop_with_priority(self, count: int = 1) -> List[tuple]:
         """弹出任务并返回优先级（同 pop，不受 disable 约束）"""
         if self._paused:
             return []
 
-        return await self._priority_queue.pop_with_priority(count)
+        async with self._get_pop_lock():
+            if self._paused:
+                return []
+            return await self._priority_queue.pop_with_priority(count)
 
     async def remove(self, task_id: str) -> bool:
         """从队列移除任务"""
@@ -446,8 +463,15 @@ class QueueScheduler:
         return await self._delayed_queue.contains(task_id)
 
     async def pause(self) -> None:
-        """暂停出队（但可以继续入队）"""
+        """暂停出队（但可以继续入队）
+
+        等待已进入 pop 的消费者完成后再返回：`_paused` 是普通标志，若仅置位，
+        某个在设置前通过检查的 pop 仍会在稍后真正查询存储，把暂停期间提交的
+        任务取走。pop 持串行锁并二次检查标志，pause 获取同一把锁即形成屏障。
+        """
         self._paused = True
+        async with self._get_pop_lock():
+            pass
 
     async def resume(self) -> None:
         """恢复出队"""

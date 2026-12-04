@@ -240,6 +240,11 @@ timeline
                                        : Per-Task Retry & Timeout
                                        : Structured Errors & Parallel Wait
 
+    section v1.8
+        Optional Sandbox : Sandbox Executor (container / process)
+                         : Trust Level & Policy Enforcement
+                         : Attestation & Capability Report
+
     section v2.0
         NeoFlow Execution Plane: Task Consumer (pull)
                                           : Remote Event Reporting

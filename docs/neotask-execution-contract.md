@@ -170,7 +170,10 @@ failed  → pending   （手动重试）
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `event_type` | string | 事件名，见 8.2 |
-| `task_id` | string | 关联任务 ID |
+| `task_id` | string | 关联任务 ID；仅沙箱级事件允许为空字符串 |
+| `execution_id` | string \| null | 关联执行记录 ID（v1.8） |
+| `sandbox_id` | string \| null | 关联沙箱 ID（v1.8） |
+| `workspace_id` | string \| null | 关联 Workspace ID（v1.8） |
 | `data` | any | 事件负载，见 8.2 |
 | `timestamp` | float | 事件产生时刻（epoch 秒） |
 | `node_id` | string | 产生事件的实例标识；EventBus 未配置节点时保留事件自带值 |
@@ -203,7 +206,35 @@ failed  → pending   （手动重试）
 - 1.x 事件总线是**进程内尽力而为**的发布订阅：单个消费协程按投递顺序处理，跨任务不保证全局顺序。
 - 同一任务的人工介入事件顺序固定为 `task.waiting` → `task.signal_received` → `task.started` → `task.completed`（或 `task.failed` / `task.cancelled`）；唤醒后入队失败时紧随 `task.signal_received` 发布 `task.signal_reverted`，任务保持 `waiting`。
 - 待处理队列默认不设上限；配置 `event_queue_max_size` 后按 `drop` 策略丢弃新事件并计数告警。因此 1.x 事件**不承诺不丢**。
-- 2.0 上报到控制面时由上报端与控制面共同保证可靠性，建议至少一次投递 + 控制面按 `task_id` 与状态机幂等推进（见第 12 节）。
+- 2.0 上报到控制面时由上报端与控制面共同保证可靠性，建议至少一次投递 + 控制面按
+  `task_id` / `sandbox_id` / `execution_id` 与状态机幂等推进（见第 12 节）。
+
+### 8.4 沙箱与执行事件（v1.8 规划）
+
+信封沿用 8.1，并携带可选 `sandbox_id` / `execution_id` / `workspace_id`。沙箱级事件允许
+`task_id` 为空；1.x 只在本地 EventBus 发布，2.0 再上报控制面。
+
+| `event_type` | `data` |
+| :--- | :--- |
+| `sandbox.created` | `{sandbox_id, status, owner, backend?}` |
+| `sandbox.ready` | `{sandbox_id, backend, runtime_class, isolation}` |
+| `sandbox.bound` | `{sandbox_id, execution_id, lease_id, lease_generation}` |
+| `sandbox.unbound` | `{sandbox_id, execution_id, reason}` |
+| `sandbox.paused` | `{sandbox_id, reason}` |
+| `sandbox.resumed` | `{sandbox_id}` |
+| `sandbox.destroyed` | `{sandbox_id, reason}` |
+| `sandbox.failed` | `{sandbox_id, error_code, reason}` |
+| `execution.created` | `{execution_id, task_id, sandbox_id?}` |
+| `execution.bound` | `{execution_id, sandbox_id, lease_generation}` |
+| `execution.started` | `{execution_id, sandbox_id}` |
+| `execution.suspended` | `{execution_id, reason}` |
+| `execution.resumed` | `{execution_id, sandbox_id, lease_generation}` |
+| `execution.completed` | `{execution_id, exit_code, usage}` |
+| `execution.failed` | `{execution_id, error_code, usage?}` |
+| `execution.cancelled` | `{execution_id, reason?}` |
+
+事件名由 `neotask.EventType` 提供；仅启用沙箱时派发。事件不携带容器 ID、runtime 参数、
+Socket 或挂载路径。
 
 ---
 
@@ -223,6 +254,8 @@ failed  → pending   （手动重试）
 - 自动重试、手动重试与信号唤醒都会把最近 checkpoint 注入 `task.data["__checkpoint__"]`。
 - 等待唤醒是**可重入重放**：Handler 从最近 checkpoint 恢复后从头执行，`wait_for_signal` 命中已到达的信号时直接返回 payload 而不再次挂起。与自动重试同一约定——Handler 必须在挂起前保存 checkpoint，并保证重复执行不产生重复副作用。
 - `resume_from_checkpoint=True` 只作用于新的提交（`submit` / `create_pending_task`），与 `max_retries` 相互独立：前者决定首次执行前是否注入历史状态，后者只决定异常后的重试次数。
+- 沙箱任务进入 `waiting` 时 Execution 置 `SUSPENDED` 并释放租约；signal 唤醒后恢复同一
+  `execution_id`。自动/手动重试仍新建 Execution。
 
 ---
 
@@ -283,23 +316,64 @@ failed  → pending   （手动重试）
 
 安装方式上，2.0 的能力作为可选依赖提供，未安装 2.0 的 1.x 用户使用 Memory / SQLite / Redis 本地能力不受任何影响。
 
-### 12.1 沙箱与信任字段（v1.8 规划）
+### 12.1 沙箱资源与信任字段（v1.8 规划）
 
-v1.8 起任务可通过 `data.__helpenx__` 携带以下可选字段，与 Shared Contracts 的 Task 结构一致：
+v1.8 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts 的 Task / Sandbox 结构一致：
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `execution_trust` | string | `TRUSTED` / `UNTRUSTED`；由提交方声明，执行方不得推断 |
-| `sandbox_policy` | object | 隔离强度、网络、文件系统、凭证、资源与输出配额要求 |
+| `sandbox_policy` | object | 隔离等级、网络、文件系统、凭证、权限、资源与输出配额要求 |
+| `sandbox_spec` | object | 命令模型输入：命令/脚本、输入引用与输出配额；与 `sandbox_id` 二选一 |
+| `sandbox_id` | string | 绑定已有 managed 沙箱；与 `sandbox_spec` 二选一 |
+| `workspace_id` | string | 关联 Workspace；销毁 Sandbox 不删除 Workspace |
+| `owner` | object | `{kind, id}`；kind 为 `tenant` / `project` / `task` / `execution` / `manual` |
+| `lease_ttl` | int | 独占租约秒数；缺省由实例配置决定 |
+
+`sandbox_policy.isolation` 取值：`PROCESS` / `CONTAINER` / `CONTAINER_HARDENED` /
+`MICROVM` / `WASM` / `REMOTE`。后端族由 Adapter 声明；等级比较只允许"大于等于"，
+网络、文件系统、凭证、权限、输出配额每个维度必须被显式支持，不得降级。
+
+执行结果与事件额外包含：
+
+| 字段 | 位置 | 说明 |
+| :--- | :--- | :--- |
+| `execution_id` | 结果与 `execution.*` 事件 | 每个 Execution 唯一；等待恢复沿用同一 ID；v1.8 只读 |
+| `sandbox_id` | 结果与事件 | 实际使用的沙箱；不暴露容器 ID |
+| `sandbox_status` | `sandbox.*` 事件 | `CREATING` / `READY` / `RUNNING` / `PAUSED` / `DESTROYED` / `FAILED` |
+| `lease_generation` | 结果与事件 | 本次执行持有的租约代次；旧代次写入拒绝 |
+| `sandbox_usage` | 结果与证明 | 墙钟、CPU、内存峰值、磁盘、输出字节与产物数量 |
+| `sandbox_attestation` | 结果 | backend、runtime class、隔离等级、各维度模式、策略与镜像摘要 |
 
 规则：
 
-- `UNTRUSTED` 必须携带 `sandbox_policy`；缺失或非法时拒绝任务，错误码 `SANDBOX_UNAVAILABLE`。
-- 带 `sandbox_policy` 的任务只能由沙箱执行器执行；无沙箱能力时 fail-closed，不回退普通执行器。
-- 沙箱任务成功后上报 `sandbox_attestation`，字段与 Shared Contracts 一致。
+- `UNTRUSTED` 必须携带 `sandbox_policy`；缺失或非法时拒绝任务，错误码 `SANDBOX_POLICY_INVALID`。
+- 带 `sandbox_policy` 的任务必须携带 `sandbox_id` 或 `sandbox_spec`；缺失时拒绝，
+  不把宿主 Handler 当作沙箱任务执行。
+- 带策略任务只能走沙箱执行路径；无沙箱能力时 fail-closed，不回退普通执行器。
+- 沙箱是一级资源：可独立创建、暂停、恢复、销毁；Task `WAITING` 不强制 Sandbox 状态变化，
+  保持、暂停或销毁由策略决定。
+- 租约独占并带 generation；旧 generation 的 Execution 写入与事件必须拒绝。
+- Workspace 只以受管存储挂载，禁止宿主路径透传；跨信任与跨租户默认拒绝。
+- `sandbox_spec` 只描述命令模型；v1.8 不定义"把宿主 Handler 连同依赖送入沙箱"的线协议。
+- 容器 ID、runtime 参数、Adapter 句柄、Socket 与挂载路径等实现细节不进入结果、事件或证明。
 - 未启用沙箱的 1.x 实例收到带策略任务时必须拒绝，不得忽略字段后执行。
-- 2.0 实例在 `runtime-registration` 上报 `sandbox_support`（隔离强度、网络/文件系统/凭证模式与资源上限）；
-  未声明或不支持的维度按 fail-closed 拒绝，不由提交方推断。
+- 2.0 实例在 `runtime-registration` 上报 `sandbox_support`（backend、runtime class、
+  隔离等级、各维度模式与资源上限）；未声明或不支持的维度按 fail-closed 拒绝，不由提交方推断。
+
+错误码：
+
+| 错误码 | 含义 |
+| :--- | :--- |
+| `SANDBOX_UNAVAILABLE` | 无可用运行时、依赖缺失或权限不足 |
+| `SANDBOX_POLICY_INVALID` | 信任级别、策略或执行规格非法 |
+| `SANDBOX_BINDING_CONFLICT` | 沙箱已被占用、状态不可绑定或策略不匹配 |
+| `SANDBOX_LEASE_EXPIRED` | 租约过期或 generation 不匹配 |
+| `SANDBOX_LIMIT_EXCEEDED` | 资源或墙钟时间超限 |
+| `SANDBOX_OUTPUT_QUOTA_EXCEEDED` | 输出字节或产物数量超限 |
+| `SANDBOX_EXECUTION_ERROR` | 运行时异常终止或沙箱非正常退出 |
+| `WORKSPACE_UNAVAILABLE` | Workspace 不存在、不可挂载或配额不足 |
+| `WORKSPACE_TRUST_MISMATCH` | Workspace 与沙箱信任级别或归属不匹配 |
 
 ---
 
@@ -309,6 +383,7 @@ v1.8 起任务可通过 `data.__helpenx__` 携带以下可选字段，与 Shared
 
 - [ ] 只通过任务 JSON、`get_result()` 与事件消费数据，不直接读写 NeoTask 的存储表或 Redis 键。
 - [ ] 按 `task_id` 幂等推进状态，重复事件不产生二次副作用。
+- [ ] 沙箱与执行事件按 `sandbox_id` / `execution_id` + `lease_generation` 幂等，不按 `task_id` 推断。
 - [ ] 忽略不认识的字段；只在 `schema_version` 提升时调整解析。
 - [ ] 区分「业务失败（`failure_reason` 非空）」与「系统异常重试中」；`waiting_timeout` 是等待超时，不是业务失败。
 - [ ] 把 `waiting` 视为非终态：未识别时跳过，不重新入队、不回收、不按成功/失败统计。

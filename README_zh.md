@@ -45,12 +45,12 @@
 - **高可用** - 看门狗、超时检测、任务回收、死信队列
 - **事件回调** - 支持任务生命周期事件监听
 - **进度上报** - executor 内可发布进度，订阅者收到 `task.progress` 事件
-- **自定义失败原因** *(v1.1)* - executor 可通过 `report_failure(reason=...)` 标记业务级失败（如 `qa_failed`），`task.failed` 事件携带原因，与系统异常区分
-- **成本采集** *(v1.1)* - executor 通过 `report_cost()` 上报 token / API 调用次数 / 预估费用，`get_cost_summary()` 可按任务或批次聚合，多币种标记为 `MIXED`
-- **父子关联** *(v1.1)* - 任务携带 `parent_task_id`，提供 `get_children()` / `get_parent()` 查询；自动汇总交由调用方或编排层，不在 NeoTask 内实现
-- **断点续跑** *(v1.1)* - 执行器用 `save_checkpoint()` / `load_checkpoint()` 保存中间状态（进程执行器用 `pool.save_checkpoint(task_id, ...)`），发布 `task.checkpointed`；重试与 `resume_from_checkpoint=True` 自动从最近版本恢复
-- **本地上下文** *(v1.1，仅 Memory)* - `context_set()` / `context_get()` / `context_delete()` 共享进程内数据（可选 TTL）；非 Memory 后端抛 `UnsupportedFeatureError`，不静默降级
-- **人工介入** *(v1.3)* - Handler 内 `await neotask.wait_for_signal("approval")` 进入 `waiting` 并释放 worker 槽位；`pool.signal(task_id, payload)` 从最近 checkpoint 恢复执行（先到先得，重复 signal 返回 `False`）。等待状态三后端均可跨重启保留，支持 `waiting_timeout` 超时转 `failed`（`failure_reason="waiting_timeout"`）
+- **自定义失败原因** *(v1.1)* - 业务级失败原因，与系统异常区分
+- **成本采集** *(v1.1)* - 按任务或批次汇总 token、调用次数与预估费用
+- **父子关联** *(v1.1)* - 任务可关联父任务并查询父子关系
+- **断点续跑** *(v1.1)* - 保存中间状态，重试或恢复时从最近检查点继续
+- **本地上下文** *(v1.1，仅 Memory)* - 进程内共享键值数据，支持可选 TTL
+- **人工介入** *(v1.3)* - 任务可等待外部信号唤醒，并释放 worker 槽位
 
 ------
 
@@ -225,9 +225,16 @@ timeline
                          : 结构化错误与并行等待
 
     section v1.8
-        可选沙箱 : 沙箱执行器（容器 / 进程）
-                : 信任级别与策略强制
-                : 执行证明与能力上报
+        沙箱一级资源 : 创建 / 绑定 / 暂停 / 恢复 / 销毁
+                   : 独占租约与 Workspace
+                   : OCI 容器 / 进程隔离
+                   : 执行证明与能力上报
+
+    section v1.9
+        沙箱池化与复用 : 预热与自动分配
+                     : 共享租约与只读 Workspace
+                     : Workspace 快照
+                     : Execution API 与可观测
 
     section v2.0
         NeoFlow执行面接入 : 任务拉取（TaskConsumer）

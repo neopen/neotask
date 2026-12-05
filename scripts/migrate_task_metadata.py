@@ -13,8 +13,9 @@ See LICENSE File For Details.
 ----
 1.1.0 给 ``tasks`` 表新增了 ``failure_reason`` / ``checkpoint_version`` /
 ``parent_task_id`` / ``estimated_cost`` / ``cost_tracking`` / ``queue_wait_ms`` /
-``duration_ms`` 七列。新库由 ``SQLiteTaskRepository._init_db()`` 启动时自动补列，
-但以下两件事启动期 ALTER 不做，需要本脚本停机执行：
+``duration_ms`` 七列；1.3.0 / 1.5.0 又追加了 ``signal_timeout_at`` /
+``restore_pending`` / ``task_group``。新库由 ``SQLiteTaskRepository._init_db()``
+启动时自动补列，但以下两件事启动期 ALTER 不做，需要本脚本停机执行：
 
 1. **历史耗时回填**：``queue_wait_ms`` / ``duration_ms`` 在 1.0.x 任务上为 NULL，
    可由 ``started_at - created_at`` / ``completed_at - started_at`` 推导；

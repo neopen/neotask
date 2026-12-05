@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List, Any, Union
 
+from neotask.common.exceptions import TaskAlreadyExistsError
 from neotask.common.logger import debug, warning
 from neotask.models.schedule import PeriodicTaskDefinition, PeriodicTaskInstance, PeriodicTaskStatus, MissedExecutionPolicy, PeriodicExecutionRecord
 from neotask.scheduler.cron_parser import CronParser
@@ -92,6 +93,9 @@ class PeriodicTaskManager:
             "active_tasks": 0,
             "paused_tasks": 0,
             "total_executions": 0,
+            # 本实例遇到「slot 已被其它实例认领」的次数（去重生效的直接证据）
+            "claimed_elsewhere": 0,
+            "last_conflict_at": None,
             "last_scan": Optional[str]
         }
 
@@ -151,7 +155,8 @@ class PeriodicTaskManager:
             tags: List[str] = None,
             task_id: Optional[str] = None,
             missed_policy: Optional[Union[MissedExecutionPolicy, str]] = None,
-            run_immediately: bool = True
+            run_immediately: bool = True,
+            group: Optional[str] = None,
     ) -> str:
         """创建固定间隔周期任务
 
@@ -170,6 +175,7 @@ class PeriodicTaskManager:
             task_id: 任务ID（可选）
             missed_policy: 错过执行策略，默认 SKIP
             run_immediately: 是否立即执行第一次（start_at 为未来时间时以 start_at 为准）
+            group: 业务分组，每次执行重新准入
 
         Returns:
             周期任务ID
@@ -194,7 +200,8 @@ class PeriodicTaskManager:
             timeout=timeout,
             tags=tags or [],
             ttl=timeout or 3600,
-            missed_policy=self._coerce_policy(missed_policy)
+            missed_policy=self._coerce_policy(missed_policy),
+            group=group,
         )
 
         # 计算下次执行时间
@@ -230,7 +237,8 @@ class PeriodicTaskManager:
             tags: List[str] = None,
             task_id: Optional[str] = None,
             missed_policy: Optional[Union[MissedExecutionPolicy, str]] = None,
-            run_immediately: bool = False
+            run_immediately: bool = False,
+            group: Optional[str] = None,
     ) -> str:
         """创建Cron周期任务
 
@@ -249,6 +257,7 @@ class PeriodicTaskManager:
             task_id: 任务ID（可选）
             missed_policy: 错过执行策略，默认 SKIP
             run_immediately: 是否立即执行第一次（默认按 Cron 的下一个匹配时刻）
+            group: 业务分组，每次执行重新准入
 
         Returns:
             周期任务ID
@@ -273,7 +282,8 @@ class PeriodicTaskManager:
             timeout=timeout,
             tags=tags or [],
             ttl=timeout or 3600,
-            missed_policy=self._coerce_policy(missed_policy)
+            missed_policy=self._coerce_policy(missed_policy),
+            group=group,
         )
 
         # 计算下次执行时间
@@ -574,8 +584,16 @@ class PeriodicTaskManager:
             if not await self._submit_once(task_id, instance):
                 break
 
+    @staticmethod
+    def _slot_key(next_run: datetime) -> str:
+        """把计划时刻编码为 slot 片段（微秒精度，避免亚秒间隔碰撞）"""
+        return next_run.strftime("%Y%m%d%H%M%S%f")
+
     async def _submit_once(self, task_id: str, instance: PeriodicTaskInstance) -> bool:
         """提交一次周期任务执行并推进 next_run
+
+        执行任务的 task_id 由 ``(周期任务 ID, slot)`` 确定，同一 slot 在多个
+        实例上算出同一个 ID；靠存储层唯一性完成去重，冲突不是失败。
 
         Returns:
             是否成功提交（达到 max_runs 时返回 False）
@@ -585,24 +603,29 @@ class PeriodicTaskManager:
         if definition.max_runs and instance.run_count >= definition.max_runs:
             return False
 
+        scheduled_time = instance.next_run or datetime.now()
+        slot = self._slot_key(scheduled_time)
+        exec_task_id = f"PRD_{task_id}_{slot}"
         execution_id = self._generate_execution_id()
-        instance.run_count += 1
-        instance.last_run = datetime.now()
 
         try:
-            # 提交任务到TaskPool
             task_instance_id = await self._task_pool.submit_async(
                 data=definition.task_data,
+                task_id=exec_task_id,
                 priority=definition.priority,
-                ttl=definition.ttl
+                ttl=definition.ttl,
+                group=definition.group,
             )
+
+            instance.run_count += 1
+            instance.last_run = datetime.now()
 
             # 记录执行
             record = PeriodicExecutionRecord(
                 execution_id=execution_id,
                 task_id=task_id,
                 task_instance_id=task_instance_id,
-                scheduled_time=instance.next_run or datetime.now(),
+                scheduled_time=scheduled_time,
                 start_time=datetime.now()
             )
 
@@ -628,7 +651,25 @@ class PeriodicTaskManager:
 
             await self._save_execution_record(record)
 
+        except TaskAlreadyExistsError:
+            # 该 slot 已被其它实例认领：收编存储态，不提交、不记失败，
+            # 也不写执行记录（记录由 winning 实例写入）
+            self._stats["claimed_elsewhere"] = (
+                int(self._stats.get("claimed_elsewhere", 0)) + 1
+            )
+            self._stats["last_conflict_at"] = datetime.now().isoformat()
+            node_id = getattr(
+                getattr(self._task_pool, "_config", None), "node_id", ""
+            )
+            debug(
+                f"Periodic slot already claimed: task_id={task_id}, "
+                f"slot={slot}, node_id={node_id}"
+            )
+            await self._adopt_claimed_slot(task_id, slot)
+            return True
+
         except Exception as e:
+            instance.run_count += 1
             instance.failed_count += 1
             instance.last_error = str(e)
 
@@ -642,6 +683,49 @@ class PeriodicTaskManager:
         # 持久化
         await self._save_task(instance)
         return True
+
+    async def _adopt_claimed_slot(self, task_id: str, slot: str) -> None:
+        """认领失败后以存储为准收敛本地状态（不写执行记录）"""
+        stored = None
+        if self._storage:
+            try:
+                stored = await self._storage.load_task(task_id)
+            except Exception as e:
+                debug(f"Failed to load claimed periodic task {task_id}: {e}")
+
+        adopted = self._deserialize_instance(stored) if stored else None
+
+        # winner 已把 next_run 推进到本 slot 之后：完全以存储为准
+        if (
+                adopted is not None
+                and adopted.task_id == task_id
+                and adopted.next_run is not None
+                and self._slot_key(adopted.next_run) > slot
+        ):
+            with self._lock:
+                self._tasks[task_id] = adopted
+            self._update_stats()
+            return
+
+        with self._lock:
+            instance = self._tasks.get(task_id)
+        if instance is None:
+            return
+
+        # winner 在提交后、保存前崩溃：以存储中的 run_count 为基准推进一次；
+        # 多个失败方得到同一个结果，重复保存是幂等的
+        base_run_count = (
+            adopted.run_count
+            if adopted is not None and adopted.task_id == task_id
+            else instance.run_count
+        )
+        instance.run_count = base_run_count + 1
+        instance.last_run = datetime.now()
+        instance.next_run = self._calculate_next_run(
+            instance.definition, after=datetime.now()
+        )
+        instance.updated_at = datetime.now()
+        await self._save_task(instance)
 
     def _count_missed_slots(self, instance: PeriodicTaskInstance, now: datetime) -> int:
         """统计当前待执行槽位之前还有多少个槽位已经错过
@@ -952,6 +1036,7 @@ class PeriodicTaskManager:
             "priority": d.priority,
             "task_data": d.task_data,
             "ttl": d.ttl,
+            "group": d.group,
             "max_runs": d.max_runs,
             "start_at": _dt(d.start_at),
             "end_at": _dt(d.end_at),
@@ -994,6 +1079,7 @@ class PeriodicTaskManager:
                 priority=payload.get("priority", 2),
                 task_data=payload.get("task_data") or {},
                 ttl=payload.get("ttl", 3600),
+                group=payload.get("group") or None,
                 max_runs=payload.get("max_runs"),
                 start_at=self._parse_dt(payload.get("start_at")),
                 end_at=self._parse_dt(payload.get("end_at")),

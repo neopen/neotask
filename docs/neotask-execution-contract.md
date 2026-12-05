@@ -58,6 +58,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 ## 4. 任务标识与幂等
 
 - `task_id` 可由外部指定，NeoTask 原样使用；未指定时生成 `TSK{YYMMDDHHmmssffff}{random6}`。
+- 周期任务每次执行使用确定性 ID `PRD_{periodic_task_id}_{slot}`（`slot` 为计划时刻的 `%Y%m%d%H%M%S%f`），用于单节点 slot 去重；该 ID 不应被解析。
 - `pool.task_exists(task_id)` 判断 ID 是否被占用。
 - 以相同 `task_id` 再次提交会抛 `TaskAlreadyExistsError`（不覆盖、不排队）。
 - 控制面下发建议：用 DAG 节点的执行 ID 作为 `task_id`，先 `task_exists()` 再决定提交；捕获 `TaskAlreadyExistsError` 同样视为幂等成功。
@@ -127,6 +128,7 @@ failed  → pending   （手动重试）
 | `result` | string | 执行结果，JSON 字符串；无结果为 `""` |
 | `error` | string | 错误文本，无错误为 `""` |
 | `failure_reason` | string | 业务失败原因，无则为 `""` |
+| `task_group` | string | 业务分组（v1.5），未分组为 `""`；仅本进程调度使用 |
 | `checkpoint_version` | int | 最近 checkpoint 版本，`0` 表示没有 |
 | `parent_task_id` | string | 父任务 ID，无则为 `""` |
 | `estimated_cost` | float | 成本金额，未上报为 `0.0` |

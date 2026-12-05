@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List, Callable, Union
 
 from neotask.common.constants import EventType
-from neotask.common.exceptions import UnsupportedFeatureError
+from neotask.common.exceptions import UnsupportedFeatureError, UnknownGroupError
 from neotask.common.logger import error, debug, info, warning, critical
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
@@ -181,6 +181,9 @@ class TaskPool:
             enable_prefetch=self._config.enable_prefetch,
             node_id=self._config.node_id,
             waiting_timeout=self._config.waiting_timeout,
+            group_limits=self._config.group_limits,
+            group_limit_default=self._config.group_limit_default,
+            rate_limit_defer_interval=self._config.rate_limit_defer_interval,
         )
 
         # 设置重试配置
@@ -241,6 +244,10 @@ class TaskPool:
         self._completed_count = 0
         self._failed_count = 0
         self._cancelled_count = 0
+
+        # 未登记的分组只告警一次（strict_groups=False 时继续不限流执行）
+        self._group_warned: set = set()
+        self._group_warn_lock = threading.Lock()
 
         # on_metrics 订阅句柄（推送任务可能运行在调用方循环）
         self._metrics_subscriptions: set = set()
@@ -913,6 +920,26 @@ class TaskPool:
 
     # ========== 任务提交 API ==========
 
+    def _check_group(self, group: Optional[str]) -> None:
+        """校验分组登记状态：strict 模式报错，否则每个未知分组只告警一次"""
+        if not group:
+            return
+        if group in self._config.group_limits:
+            return
+        if self._config.group_limit_default is not None:
+            return
+        if self._config.strict_groups:
+            raise UnknownGroupError(group)
+
+        with self._group_warn_lock:
+            if group in self._group_warned:
+                return
+            self._group_warned.add(group)
+        warning(
+            f"Task group '{group}' has no group_limits entry; "
+            "tasks in this group are not rate-limited"
+        )
+
     def submit(
             self,
             data: Dict[str, Any],
@@ -922,17 +949,19 @@ class TaskPool:
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
             resume_from_checkpoint: bool = False,
+            group: Optional[str] = None,
     ) -> str:
         """提交任务（同步）
 
         ``resume_from_checkpoint=True`` 时（需显式 ``task_id``），会把该 ID
         遗留的最近 checkpoint 注入 ``data["__checkpoint__"]`` 后入队。
         """
+        self._check_group(group)
         self._ensure_running()
         result = self._run_coroutine(
             self._dispatcher.dispatch(
                 data, task_id, priority, delay, ttl, parent_task_id,
-                resume_from_checkpoint,
+                resume_from_checkpoint, group,
             )
         )
         return result.task_id if hasattr(result, 'task_id') else result
@@ -946,12 +975,14 @@ class TaskPool:
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
             resume_from_checkpoint: bool = False,
+            group: Optional[str] = None,
     ) -> str:
         """提交任务（异步）"""
+        self._check_group(group)
         self._ensure_running()
         result = await self._dispatcher.dispatch(
             data, task_id, priority, delay, ttl, parent_task_id,
-            resume_from_checkpoint,
+            resume_from_checkpoint, group,
         )
         return result.task_id if hasattr(result, 'task_id') else result
 
@@ -959,7 +990,8 @@ class TaskPool:
             self,
             tasks: List[Dict[str, Any]],
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
-            ttl: int = 3600
+            ttl: int = 3600,
+            group: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -974,20 +1006,23 @@ class TaskPool:
         Returns:
             实际提交成功的 task_id 列表
         """
+        self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
-            self._dispatcher.dispatch_many(tasks, priority, ttl)
+            self._dispatcher.dispatch_many(tasks, priority, ttl, group)
         )
 
     async def submit_many_async(
             self,
             tasks: List[Dict[str, Any]],
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
-            ttl: int = 3600
+            ttl: int = 3600,
+            group: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步）"""
+        self._check_group(group)
         self._ensure_running()
-        return await self._dispatcher.dispatch_many(tasks, priority, ttl)
+        return await self._dispatcher.dispatch_many(tasks, priority, ttl, group)
 
     def create_pending_task(
             self,
@@ -996,16 +1031,18 @@ class TaskPool:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             resume_from_checkpoint: bool = False,
+            group: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
         供外部调度组件（如时间轮）自行决定入队时机：任务先落库为 PENDING，
         到期后再调用 :meth:`enqueue_task` 推进队列。
         """
+        self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
             self.create_pending_task_async(
-                data, task_id, priority, ttl, resume_from_checkpoint
+                data, task_id, priority, ttl, resume_from_checkpoint, group
             )
         )
 
@@ -1016,8 +1053,10 @@ class TaskPool:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             resume_from_checkpoint: bool = False,
+            group: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
+        self._check_group(group)
         self._ensure_running()
         task = await self._lifecycle.create_task(
             data=data,
@@ -1026,6 +1065,7 @@ class TaskPool:
             node_id=self._config.node_id,
             ttl=ttl,
             restore_pending=False,
+            group=group,
         )
         if resume_from_checkpoint:
             await self._lifecycle.apply_checkpoint_resume(task)
@@ -1065,7 +1105,8 @@ class TaskPool:
             tasks: List[Dict[str, Any]],
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
-            partial_on_error: bool = False
+            partial_on_error: bool = False,
+            group: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（同步）
 
@@ -1074,10 +1115,12 @@ class TaskPool:
         成功，返回包含 ``succeeded`` / ``failed`` 的
         :class:`BatchSubmitResult`。
         """
+        self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
             self.submit_batch_async(
-                tasks, priority=priority, ttl=ttl, partial_on_error=partial_on_error
+                tasks, priority=priority, ttl=ttl,
+                partial_on_error=partial_on_error, group=group,
             )
         )
 
@@ -1086,12 +1129,15 @@ class TaskPool:
             tasks: List[Dict[str, Any]],
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
-            partial_on_error: bool = False
+            partial_on_error: bool = False,
+            group: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（异步，默认全有或全无）"""
+        self._check_group(group)
         self._ensure_running()
         return await self._dispatcher.dispatch_batch_atomic(
-            tasks, priority=priority, ttl=ttl, partial_on_error=partial_on_error
+            tasks, priority=priority, ttl=ttl,
+            partial_on_error=partial_on_error, group=group,
         )
 
     # ========== 任务等待 API ==========
@@ -1669,6 +1715,7 @@ class TaskPool:
             "cancelled": stats.cancelled,
             "success_rate": stats.success_rate if stats.total > 0 else 1.0,
             "node_id": self._config.node_id,
+            "group_running": self._worker_pool.get_group_running(),
             **self._counter_snapshot(),
         }
 
@@ -1703,6 +1750,7 @@ class TaskPool:
             "cancelled": stats.cancelled,
             "success_rate": stats.success_rate if stats.total > 0 else 1.0,
             "node_id": self._config.node_id,
+            "group_running": self._worker_pool.get_group_running(),
             **self._counter_snapshot(),
         }
 
@@ -1794,6 +1842,9 @@ class TaskPool:
             "storage_healthy": storage_healthy,
             "checkpoint_count": checkpoint_count,
             "context_key_count": context_key_count,
+            "group_running": self._worker_pool.get_group_running(),
+            "group_deferrals": self._worker_pool.get_group_deferrals(),
+            "group_deferrals_total": self._worker_pool.group_deferrals_total(),
         }
 
     def on_metrics(

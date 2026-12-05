@@ -107,6 +107,14 @@ def _queue_depth(snapshot: Mapping, priority: int) -> Any:
     return value
 
 
+def _group_counts(snapshot: Mapping, key: str) -> Dict[str, Any]:
+    """读取按分组拆分的指标；快照未提供时返回空字典。"""
+    value = snapshot.get(key)
+    if not isinstance(value, Mapping):
+        return {}
+    return {str(group): count for group, count in value.items()}
+
+
 def _success_rate(snapshot: Mapping) -> Any:
     """兼容尚未直接提供 success_rate 的旧版轻量快照。"""
     if "success_rate" in snapshot:
@@ -170,6 +178,29 @@ class MetricsExporter:
                 f"neotask_queue_depth{{{labels},priority=\"{priority}\"}} "
                 f"{_format_number(_queue_depth(snapshot, priority))}"
             )
+
+        group_specs = (
+            (
+                "neotask_group_running",
+                "group_running",
+                "gauge",
+                "Current number of running tasks by group",
+            ),
+            (
+                "neotask_group_deferrals_total",
+                "group_deferrals",
+                "counter",
+                "Total number of group rate-limit deferrals by group",
+            ),
+        )
+        for name, key, metric_type, help_text in group_specs:
+            lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} {metric_type}")
+            for group, count in _group_counts(snapshot, key).items():
+                lines.append(
+                    f'{name}{{{labels},group="{_escape_label(group)}"}} '
+                    f"{_format_number(count)}"
+                )
         return "\n".join(lines) + "\n"
 
     def render(self) -> str:

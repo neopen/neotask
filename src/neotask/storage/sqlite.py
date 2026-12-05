@@ -42,6 +42,7 @@ _TASK_COLUMNS = {
     "progress", "progress_message", "failure_reason",
     "checkpoint_version", "parent_task_id", "estimated_cost",
     "cost_tracking", "queue_wait_ms", "duration_ms", "restore_pending",
+    "task_group",
 }
 
 #: v1.1.0 起新增的任务列：老库文件在启动期按此表自动补列。
@@ -57,6 +58,8 @@ _NEW_TASK_COLUMNS = (
     # v1.3.0：WAITING 任务的到期时刻，供超时扫描走索引；非等待任务为 NULL
     ("signal_timeout_at", "REAL"),
     ("restore_pending", "INTEGER NOT NULL DEFAULT 1"),
+    # v1.5.0：业务分组，仅用于进程内分组限流
+    ("task_group", "TEXT"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -137,6 +140,7 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "progress": row.get("progress", 0.0),
         "progress_message": row.get("progress_message", ""),
         "failure_reason": row.get("failure_reason"),
+        "task_group": row.get("task_group"),
         "checkpoint_version": row.get("checkpoint_version", 0),
         "parent_task_id": row.get("parent_task_id"),
         "estimated_cost": row.get("estimated_cost", 0.0),
@@ -338,6 +342,7 @@ class SQLiteTaskRepository(TaskRepository):
             getattr(task, 'duration_ms', None),
             waiting_timeout_at(task),
             int(task.restore_pending),
+            getattr(task, 'group', None),
         )
 
     @staticmethod
@@ -362,8 +367,8 @@ class SQLiteTaskRepository(TaskRepository):
              created_at, started_at, completed_at, result, error, progress, progress_message,
              failure_reason, checkpoint_version, parent_task_id, estimated_cost,
              cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-             restore_pending)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             restore_pending, task_group)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, self._task_values(task))
         await self._conn.commit()
 
@@ -376,8 +381,8 @@ class SQLiteTaskRepository(TaskRepository):
              created_at, started_at, completed_at, result, error, progress, progress_message,
              failure_reason, checkpoint_version, parent_task_id, estimated_cost,
              cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-             restore_pending)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             restore_pending, task_group)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, self._task_values(task))
         inserted = cursor.rowcount > 0
         await cursor.close()
@@ -414,8 +419,8 @@ class SQLiteTaskRepository(TaskRepository):
                  created_at, started_at, completed_at, result, error, progress, progress_message,
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                 restore_pending)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 restore_pending, task_group)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 self._task_values(task),
             )
@@ -477,9 +482,9 @@ class SQLiteTaskRepository(TaskRepository):
                      created_at, started_at, completed_at, result, error,
                      progress, progress_message, failure_reason, checkpoint_version,
                      parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
-                     duration_ms, signal_timeout_at, restore_pending)
+                     duration_ms, signal_timeout_at, restore_pending, task_group)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?)
+                            ?, ?, ?, ?, ?, ?, ?)
                     """,
                     self._task_values(task),
                 )
@@ -607,8 +612,8 @@ class SQLiteTaskRepository(TaskRepository):
                      created_at, started_at, completed_at, result, error, progress, progress_message,
                      failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                      cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                     restore_pending)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     restore_pending, task_group)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, values)
                 inserted = cursor.rowcount > 0
                 await cursor.close()

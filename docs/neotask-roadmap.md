@@ -48,6 +48,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.4.0 | 单节点操作台、任务列表语义与监控导出 | 已发布（2026-12-03）       |
 | v1.4.1 | v1.4 操作台收尾与发布验证        | 已发布（2026-12-04）       |
 | v1.4.2 | pause 屏障修复（在途 pop 与恢复竞态） | 已发布（2026-12-04）   |
+| v1.5.0 | 周期任务单节点 slot 去重与分组限流 | 已实现（2026-12-05） |
 | v1.5.0 | 周期任务单节点去重、分组并发与限流 | 规划中                     |
 | v1.6.0 | 单节点可靠事件、持久化 Outbox 与终态重放 | 规划中                  |
 | v1.7.0 | 幂等提交、结构化任务查询与执行策略 | 规划中                     |
@@ -546,6 +547,10 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 
 ## 五点一、v1.5.0 — 周期任务单节点去重与分组限流
 
+> 状态：✅ 已实现（2026-12-05）。示例：`examples/25_group_limits.py`；
+> 设计：[周期 slot 认领](./neotask-v1.5-periodic-slot-claim-design.md)、
+> [分组限流](./neotask-v1.5-group-limits-design.md)。
+
 **目标**：保证单节点内重启、补跑和重复扫描时周期任务同一 slot 最多提交一次；补上
 分组的并发上限与速率限制，让 API / LLM / 爬虫类任务可以独立节流。
 
@@ -582,7 +587,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 2. slot helper + `_submit_once` 重复提交处理 + 单节点状态收敛。
 3. `Task` 字段与三后端持久化（memory / SQLite / Redis）。
 4. `GroupLimit` / `GroupGate` + worker 准入 + 回退路径。
-5. API 透传、指标与日志、示例（`examples/24_group_limits.py`）、文档与 CHANGELOG。
+5. API 透传、指标与日志、示例（`examples/25_group_limits.py`）、文档与 CHANGELOG。
 
 ### 验收标准
 
@@ -956,14 +961,14 @@ Sandbox / Workspace / Execution / Lease 四类记录与三后端持久化；默�
   事件订阅、配置对象），不内置 function-calling / tool schema；面向 LLM 的工具描述与
   MCP 封装放到 2.0 的 NeoFlow 适配层，避免核心 SDK 绑定宿主协议。
 
-**v1.5 周期去重与分组限流（规划中）**：
+**v1.5 周期去重与分组限流（已实现 2026-12-05）**：
 
-- 当前范围收敛为单节点：重启、补跑和重复扫描的 slot 去重 + 进程内分组限流。
-- [周期任务 slot 去重](./neotask-v1.5-periodic-slot-claim-design.md) 只保留确定性
-  task_id 与单节点状态收敛；跨实例认领后移，不作为当前版本验收。
-- [分组并发与限流](./neotask-v1.5-group-limits-design.md) 维持进程内精确限制。
-- 前置动作：先补执行契约的 `task_group` 可选字段；周期执行 task_id 格式变化写入
-  CHANGELOG 与升级说明。
+- 范围按计划收敛为单节点：确定性 slot task_id 去重 + 进程内分组并发/速率限制。
+- 周期执行 task_id 改为 `PRD_{periodic_id}_{slot}`，重复认领只计数不记失败；
+  `examples/25_group_limits.py` 演示并发上限、速率限制与分组指标。
+- `GroupLimit` / `GroupGate` 已覆盖 pool / scheduler / engine / batch / 周期任务；
+  挂起释放名额、取消不泄漏、队列拒绝时回退阻塞等待。
+- 执行契约已补 `task_group`；三后端持久化与旧 SQLite 自动补列已补齐测试。
 
 **v1.6 单节点可靠事件（规划中）**：
 

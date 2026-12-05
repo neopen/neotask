@@ -10,9 +10,10 @@ See LICENSE File For Details.
 @Time: 2026/4/1 18:23
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, Literal, Union
+from typing import Any, Dict, Optional, Literal, Union
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,
@@ -236,6 +237,64 @@ class DistributedConfig:
     shard_count: int = 1
 
 
+@dataclass(frozen=True)
+class GroupLimit:
+    """单个任务分组的准入上限。
+
+    ``max_concurrency`` 与 ``rate`` 可单独或同时配置；两者都为 None 时等价于
+    不限流。``rate`` 统计的是「启动次数」，``burst`` 默认等于 ``rate``。
+    """
+
+    max_concurrency: Optional[int] = None
+    rate: Optional[int] = None
+    per_seconds: float = 1.0
+    burst: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.max_concurrency is not None and self.max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
+        if self.rate is not None:
+            if self.rate < 1:
+                raise ValueError("rate must be >= 1")
+            if self.per_seconds <= 0:
+                raise ValueError("per_seconds must be > 0")
+            if self.burst is not None and self.burst < 1:
+                raise ValueError("burst must be >= 1")
+            if self.burst is None:
+                object.__setattr__(self, "burst", self.rate)
+
+    @property
+    def enabled(self) -> bool:
+        """是否真正限制执行（两个维度都为 None 时不参与门控）"""
+        return self.max_concurrency is not None or self.rate is not None
+
+
+def coerce_group_limit(value: Any) -> GroupLimit:
+    """把 ``GroupLimit`` 或同名字典归一化为 ``GroupLimit``"""
+    if isinstance(value, GroupLimit):
+        return value
+    if isinstance(value, Mapping):
+        try:
+            return GroupLimit(**value)
+        except TypeError as exc:
+            raise TypeError(f"Invalid group limit: {value!r}") from exc
+    raise TypeError(f"group limit must be GroupLimit or mapping, got {type(value)!r}")
+
+
+def coerce_group_limits(
+        value: Optional[Mapping[str, Any]]
+) -> Dict[str, GroupLimit]:
+    """归一化分组上限映射，并拒绝空分组名"""
+    if not value:
+        return {}
+    limits: Dict[str, GroupLimit] = {}
+    for name, spec in value.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("group name must be a non-empty string")
+        limits[name] = coerce_group_limit(spec)
+    return limits
+
+
 @dataclass
 class TaskPoolConfig:
     """TaskPool配置 - 专注于即时任务"""
@@ -255,6 +314,15 @@ class TaskPoolConfig:
     worker_concurrency: int = 10
     prefetch_size: int = 20
     task_timeout: Optional[float] = None  # 任务默认超时时间（秒）
+
+    # 分组限流（进程内）：任务按 group 限制执行并发与启动速率
+    group_limits: Dict[str, GroupLimit] = field(default_factory=dict)
+    #: 未在 group_limits 中登记的分组使用的默认上限；None 表示不限流
+    group_limit_default: Optional[GroupLimit] = None
+    #: True 时提交未登记分组直接抛 UnknownGroupError；False 时告警一次后不限流
+    strict_groups: bool = False
+    #: 准入失败后重新入队的延迟（秒），避免饱和分组占住 worker
+    rate_limit_defer_interval: float = 0.05
 
     # 队列配置
     queue_max_size: int = 10000
@@ -336,6 +404,11 @@ class TaskPoolConfig:
 
     def __post_init__(self):
         self.storage_type = StorageType.coerce(self.storage_type)
+        self.group_limits = coerce_group_limits(self.group_limits)
+        if self.group_limit_default is not None:
+            self.group_limit_default = coerce_group_limit(self.group_limit_default)
+        if self.rate_limit_defer_interval <= 0:
+            raise ValueError("rate_limit_defer_interval must be > 0")
         if not self.node_id:
             import os
             import socket
@@ -397,6 +470,12 @@ class SchedulerConfig:
     # Worker配置
     worker_concurrency: int = 10
 
+    # 分组限流（进程内）：与 TaskPoolConfig 同名字段语义一致
+    group_limits: Dict[str, GroupLimit] = field(default_factory=dict)
+    group_limit_default: Optional[GroupLimit] = None
+    strict_groups: bool = False
+    rate_limit_defer_interval: float = 0.05
+
     # 重试配置
     max_retries: int = 3
     retry_delay: float = 1.0
@@ -449,6 +528,11 @@ class SchedulerConfig:
 
     def __post_init__(self) -> None:
         self.storage_type = StorageType.coerce(self.storage_type)
+        self.group_limits = coerce_group_limits(self.group_limits)
+        if self.group_limit_default is not None:
+            self.group_limit_default = coerce_group_limit(self.group_limit_default)
+        if self.rate_limit_defer_interval <= 0:
+            raise ValueError("rate_limit_defer_interval must be > 0")
 
     @classmethod
     def memory(cls) -> "SchedulerConfig":

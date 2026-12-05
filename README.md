@@ -63,6 +63,8 @@
 - **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
 - **Local Blackboard** *(v1.1, Memory backend)* - Share process-local key-value data with optional TTL
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
+- **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
+- **Periodic Slot Dedupe** *(v1.5)* - Multi-instance periodic runs are deduplicated by deterministic slot IDs
 
 
 

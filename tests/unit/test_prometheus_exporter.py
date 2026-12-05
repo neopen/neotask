@@ -30,6 +30,8 @@ METRIC_NAMES = (
     "neotask_oldest_pending_age_seconds",
     "neotask_storage_healthy",
     "neotask_unenqueued_pending",
+    "neotask_group_running",
+    "neotask_group_deferrals_total",
 )
 
 
@@ -80,6 +82,8 @@ def snapshot():
         "node_id": "node-1",
         "storage_backend": "memory",
         "unenqueued_pending": 7,
+        "group_running": {"llm": 2},
+        "group_deferrals": {"llm": 3},
     }
 
 
@@ -97,8 +101,9 @@ def test_render_exports_all_metrics_with_help_type_and_labels(snapshot):
     assert output.count("# HELP ") == len(METRIC_NAMES)
     assert output.count("# TYPE ") == len(METRIC_NAMES)
     for name in METRIC_NAMES:
+        expected_type = "counter" if name == "neotask_group_deferrals_total" else "gauge"
         assert f"# HELP {name} " in output
-        assert f"# TYPE {name} gauge\n" in output
+        assert f"# TYPE {name} {expected_type}\n" in output
         assert f"{name}{{" in output
 
     expected = {
@@ -117,6 +122,8 @@ def test_render_exports_all_metrics_with_help_type_and_labels(snapshot):
         "neotask_oldest_pending_age_seconds": "12.5",
         "neotask_storage_healthy": "1",
         "neotask_unenqueued_pending": "7",
+        "neotask_group_running": "2",
+        "neotask_group_deferrals_total": "3",
     }
     for name, value in expected.items():
         assert sample_value(output, name) == value
@@ -212,7 +219,8 @@ def test_label_values_escape_backslash_quote_and_newline():
 
     expected_labels = 'node_id="node\\"\\\\\\nnext",storage_backend="mem\\"\\\\\\nory"'
     assert f"neotask_pending{{{expected_labels}}} 2" in output
-    assert len(output.splitlines()) == len(METRIC_NAMES) * 3 + 3
+    # 每个指标一对 HELP/TYPE；14 个标量样本 + 4 个优先级队列样本
+    assert len(output.splitlines()) == len(METRIC_NAMES) * 2 + 14 + 4
 
 
 def test_queue_depth_is_exported_per_priority(snapshot):
@@ -222,6 +230,22 @@ def test_queue_depth_is_exported_per_priority(snapshot):
     assert "priority=\"1\"} 0" in output
     assert "priority=\"2\"} 3" in output
     assert "priority=\"3\"} 0" in output
+
+
+def test_group_metrics_are_exported_per_group():
+    output = MetricsExporter(
+        FakeProvider(
+            {
+                "group_running": {"llm": 2, "crawl": 1},
+                "group_deferrals": {"llm": 4},
+            }
+        )
+    ).render()
+
+    assert 'group="llm"} 2' in output
+    assert 'group="crawl"} 1' in output
+    assert 'neotask_group_deferrals_total{node_id="",storage_backend="",group="llm"} 4' in output
+    assert "# TYPE neotask_group_deferrals_total counter" in output
 
 
 def test_queue_depth_accepts_string_keys_and_missing_values():

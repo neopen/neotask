@@ -124,14 +124,14 @@ from neotask.monitor.reporter import (
 from neotask.models.task import Task, TaskStatus, TaskPriority, BatchSubmitResult
 from neotask.models.config import (
     StorageConfig, StorageType, LockConfig, WorkerConfig,
-    QueueConfig, ExecutorConfig, SchedulerConfig
+    QueueConfig, ExecutorConfig, SchedulerConfig, GroupLimit
 )
 
 # 异常
 from neotask.common.exceptions import (
     TaskSchedulerError, TaskNotFoundError, TaskError,
     TaskAlreadyExistsError, QueueFullError, BatchSubmitError, TimeoutError,
-    NeoTaskError, UnsupportedFeatureError,
+    NeoTaskError, UnsupportedFeatureError, UnknownGroupError,
 )
 
 #
@@ -253,6 +253,7 @@ __all__ = [
     "WorkerConfig",
     "QueueConfig",
     "ExecutorConfig",
+    "GroupLimit",
 
     # 异常
     "TaskSchedulerError",
@@ -263,4 +264,5 @@ __all__ = [
     "TimeoutError",
     "NeoTaskError",
     "UnsupportedFeatureError",
+    "UnknownGroupError",
 ]

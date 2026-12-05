@@ -104,6 +104,8 @@ class Task:
     #: 业务级失败原因（如 ``qa_failed``）。状态仍是 ``FAILED``，
     #: 仅用于与系统异常区分，不引入新状态。
     failure_reason: Optional[str] = None
+    #: 业务分组，仅用于本进程的分组并发/速率限制；None 表示不分组
+    group: Optional[str] = None
     #: checkpoint 版本号，0 表示没有 checkpoint
     checkpoint_version: int = 0
     #: 父任务 ID；仅建立关联，父子完成汇总由调用方负责
@@ -137,6 +139,7 @@ class Task:
             "result": json.dumps(self.result) if self.result is not None else "",
             "error": self.error or "",
             "failure_reason": self.failure_reason or "",
+            "task_group": self.group or "",
             "checkpoint_version": self.checkpoint_version,
             "parent_task_id": self.parent_task_id or "",
             "estimated_cost": self.estimated_cost,
@@ -201,6 +204,7 @@ class Task:
             result=parse_json(data.get("result")),
             error=data.get("error"),
             failure_reason=data.get("failure_reason") or None,
+            group=data.get("task_group") or None,
             checkpoint_version=int(data.get("checkpoint_version") or 0),
             parent_task_id=data.get("parent_task_id") or None,
             estimated_cost=float(data.get("estimated_cost") or 0.0),

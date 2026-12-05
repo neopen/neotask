@@ -62,6 +62,17 @@ class TaskAlreadyExistsError(TaskSchedulerError):
         self.task_id = task_id
 
 
+class UnknownGroupError(ValueError):
+    """提交了未登记的 ``group`` 且配置了 ``strict_groups=True``"""
+
+    def __init__(self, group: str):
+        super().__init__(
+            f"Unknown task group '{group}': register it in group_limits "
+            "or set group_limit_default"
+        )
+        self.group = group
+
+
 class QueueFullError(TaskSchedulerError):
     """Raised when queue is full."""
 

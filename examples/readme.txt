@@ -30,6 +30,7 @@ NeoTask 示例索引（examples/）
 22_metrics.py            轻量监控        get_metrics 快照（队列深度/最早等待/重试）、on_metrics 周期推送
 23_human_in_the_loop.py  人工介入        wait_for_signal/pool.signal、WAITING 状态、等待超时
 24_metrics_exporter.py   指标导出        MetricsExporter.render/render_async 与 attach 到 FastAPI（不监听端口）
+25_group_limits.py       分组限流        按 group 限制并发与启动速率、准入重新入队与分组指标
 99_all_features.py       完整演示        即时+优先级+批量+事件+进度+统计+定时（约 7 秒）
 
 说明：

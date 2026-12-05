@@ -138,6 +138,7 @@ class TaskLifecycleManager:
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
             restore_pending: bool = True,
+            group: Optional[str] = None,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -158,6 +159,7 @@ class TaskLifecycleManager:
             ttl=ttl,
             parent_task_id=parent_task_id,
             restore_pending=restore_pending,
+            group=group,
         )
 
         if not await self._task_repo.save_if_absent(task):
@@ -180,6 +182,7 @@ class TaskLifecycleManager:
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
+            group: Optional[str] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -201,6 +204,7 @@ class TaskLifecycleManager:
             ttl=ttl,
             parent_task_id=parent_task_id,
             restore_pending=False,
+            group=group,
         )
 
         queued = await self._task_repo.save_if_absent_and_enqueue(task, max_size)
@@ -239,13 +243,14 @@ class TaskLifecycleManager:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             node_id: str = "default",
             ttl: int = 3600,
+            group: Optional[str] = None,
     ) -> List[str]:
         """批量创建任务，返回实际创建成功的 task_id 列表。
 
         与逐条 :meth:`create_task` 的区别：落库只做一次批量写入（SQLite 单事务
         / Redis pipeline），且不逐条查询是否存在；已存在的 task_id 会被跳过。
         """
-        tasks = self.build_tasks(data_list, priority, node_id, ttl)
+        tasks = self.build_tasks(data_list, priority, node_id, ttl, group=group)
         return await self.persist_tasks(tasks)
 
     def build_tasks(
@@ -255,6 +260,7 @@ class TaskLifecycleManager:
             node_id: str = "default",
             ttl: int = 3600,
             restore_pending: bool = True,
+            group: Optional[str] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -281,6 +287,7 @@ class TaskLifecycleManager:
                 node_id=node_id,
                 ttl=ttl,
                 restore_pending=restore_pending,
+                group=group,
             ))
         return tasks
 

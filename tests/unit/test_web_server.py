@@ -488,8 +488,8 @@ def test_webui_rejects_invalid_metrics_path(scheduler):
 
 
 def test_dashboard_has_no_delete_operation(client):
-    paths = {route.path for route in client.app.routes}
-    assert not any("delete" in path for path in paths)
+    schema = client.get("/openapi.json").json()
+    assert not any("delete" in path for path in schema["paths"])
     assert client.post("/api/tasks/task-1/delete", json={}).status_code == 404
 
 
@@ -508,8 +508,10 @@ def test_dashboard_exposes_observability_and_operation_controls(client):
     assert "写操作仅限信号 / 取消 / 重试" in html
     assert "X-NeoTask-Token" in html
     assert 'const webuiConfig = {"token_required": false};' in html
-    post_routes = {route.path for route in client.app.routes
-                   if "POST" in getattr(route, "methods", set())}
+    schema = client.get("/openapi.json").json()
+    post_routes = {
+        path for path, operations in schema["paths"].items() if "post" in operations
+    }
     assert {"/api/tasks/{task_id}/signal", "/api/tasks/{task_id}/cancel",
             "/api/tasks/{task_id}/retry", "/api/tasks/batch"} <= post_routes
 

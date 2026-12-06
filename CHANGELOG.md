@@ -6,6 +6,23 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [Unreleased]
+
+### ✨ Features (新功能)
+
+* **scheduler:** 周期任务按确定性 slot ID 去重，同节点重启/补跑/重复扫描同一 slot 只提交一次；新增 `claimed_elsewhere` / `last_conflict_at` 统计
+* **worker:** 新增 `GroupLimit` 进程内分组并发与启动速率限制，覆盖 pool / scheduler / engine / batch / 周期任务，并提供 `group_running` / `group_deferrals_total` 指标
+
+### ⚠️ 行为变更
+
+* 周期任务执行 `task_id` 由随机格式改为 `PRD_{periodic_id}_{slot}`；请勿解析该 ID，跨版本混跑时旧实例可能产生重复执行
+* `Task` 新增可选字段 `task_group`；SQLite 老库启动时自动补列，旧行读出为 `None`
+
+### 📝 Documentation (文档更新)
+
+* README 特性列表补充 v1.5 分组限流与周期去重；路线图标记 v1.5 已实现
+* 新增示例 `examples/25_group_limits.py`
+
 ## [1.4.2](https://github.com/neopen/neotask/compare/v1.4.1...v1.4.2) (2026-12-04)
 
 

@@ -48,10 +48,12 @@ from neotask.core.signal import (
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.executor.base import TaskExecutor
 from neotask.models.task import Task, TaskPriority, TaskStatus
+from neotask.models.config import GroupLimit
 from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import TaskRepository
 from neotask.utils.async_utils import run_uninterruptibly
+from neotask.worker.group_gate import GroupGate
 from neotask.worker.prefetcher import TaskPrefetcher, PrefetchConfig, PrefetchStrategy
 
 # 任务失败重试会立即重新入队，而上一轮执行者此时可能仍在收尾、尚未释放任务
@@ -96,6 +98,9 @@ class WorkerPool:
             enable_prefetch: bool = True,  # 新增：是否启用预取器
             node_id: str = "default",
             waiting_timeout: Optional[float] = None,
+            group_limits: Optional[Dict[str, GroupLimit]] = None,
+            group_limit_default: Optional[GroupLimit] = None,
+            rate_limit_defer_interval: float = 0.05,
     ):
         self._executor = executor
         self._task_repo = task_repo
@@ -109,6 +114,9 @@ class WorkerPool:
         self._enable_prefetch = enable_prefetch
         self._node_id = node_id
         self._waiting_timeout = waiting_timeout
+        # 分组准入在进程内生效；空配置时每次执行只多一次字典查找
+        self._group_gate = GroupGate(group_limits, group_limit_default)
+        self._group_defer_interval = rate_limit_defer_interval
 
         # 死信队列（由 TaskPool 注入，仅 Redis 模式下存在）
         self._dead_letter: Optional[DeadLetterQueue] = None
@@ -311,6 +319,22 @@ class WorkerPool:
 
         return stats
 
+    def get_group_running(self) -> Dict[str, int]:
+        """当前各分组执行中数量"""
+        return self._group_gate.group_running()
+
+    def get_group_deferrals(self) -> Dict[str, int]:
+        """各分组累计因限流重新入队次数"""
+        return self._group_gate.group_deferrals()
+
+    def group_deferrals_total(self) -> int:
+        """累计因限流重新入队次数（全分组合计）"""
+        return self._group_gate.total_deferrals()
+
+    def get_group_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """分组门控调试快照"""
+        return self._group_gate.snapshot()
+
     async def _resolve_task_priority(self, task_id: str) -> int:
         """从存储还原任务的优先级，供 drain_back 重新入队使用"""
         task = await self._lifecycle.get_task(task_id)
@@ -480,6 +504,8 @@ class WorkerPool:
             lock_key = f"task:{task_id}"
             lock_acquired = False
             watchdog = None
+            group: Optional[str] = None
+            permit = False
             try:
                 if is_debug_enabled():
                     debug(f"Worker {worker_id} executing task {task_id}")
@@ -502,6 +528,25 @@ class WorkerPool:
                     if task.status != TaskStatus.PENDING:
                         warning(f"Task {task_id} status is {task.status}, not PENDING, skipping")
                         return
+
+                # ========== 分组的非阻塞准入 ==========
+                # 饱和时带短延迟重新入队，保持 PENDING 且不占用 worker；
+                # 重试/等待/超时口径均不受影响（执行阶段之外）。
+                group = task.group
+                if group and self._group_gate.has_limit(group):
+                    if self._group_gate.try_acquire(group):
+                        permit = True
+                    else:
+                        requeued = await self._queue.push(
+                            task_id, task.priority.value,
+                            delay=self._group_defer_interval,
+                        )
+                        if requeued:
+                            self._group_gate.record_deferral(group)
+                            return
+                        # 队列已满/禁用：不能让任务滞留在队列外，退化为阻塞等待
+                        await self._group_gate.acquire(group)
+                        permit = True
 
                 # ========== 获取分布式锁（防止重复执行）==========
 
@@ -671,6 +716,10 @@ class WorkerPool:
                     )
 
             finally:
+                # 分组名额必须在任何执行分支（成功/失败/取消/挂起/超时）释放
+                if permit and group:
+                    self._group_gate.release(group)
+
                 # 统计回收是同步的，先做，保证不会被后续 await 期间的取消打断
                 with self._lock:
                     stats = self._worker_stats[worker_id]

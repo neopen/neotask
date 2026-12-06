@@ -11,7 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List, Union
 
 from neotask.common.constants import (
@@ -22,13 +22,19 @@ from neotask.common.constants import (
     DEFAULT_RUNNING_PERSIST_DELAY,
 )
 from neotask.common.logger import info, warning
+from neotask.common.exceptions import UnknownGroupError
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.monitor.metrics import MetricsCollector
-from neotask.models.config import StorageType
+from neotask.models.config import (
+    GroupLimit,
+    StorageType,
+    coerce_group_limit,
+    coerce_group_limits,
+)
 from neotask.models.task import TaskPriority, TaskStatus
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import TaskRepository, QueueRepository
@@ -77,6 +83,12 @@ class EngineConfig:
     prefetch_size: int = 20
     task_timeout: int = 300
 
+    # 分组限流（进程内）：与 TaskPoolConfig 同名字段语义一致
+    group_limits: Dict[str, GroupLimit] = field(default_factory=dict)
+    group_limit_default: Optional[GroupLimit] = None
+    strict_groups: bool = False
+    rate_limit_defer_interval: float = 0.05
+
     # 队列配置
     queue_max_size: int = 10000
 
@@ -104,6 +116,11 @@ class EngineConfig:
 
     def __post_init__(self) -> None:
         self.storage_type = StorageType.coerce(self.storage_type)
+        self.group_limits = coerce_group_limits(self.group_limits)
+        if self.group_limit_default is not None:
+            self.group_limit_default = coerce_group_limit(self.group_limit_default)
+        if self.rate_limit_defer_interval <= 0:
+            raise ValueError("rate_limit_defer_interval must be > 0")
         if not self.node_id:
             import os
             import socket
@@ -162,6 +179,7 @@ class TaskEngine:
         self._waiting_scan_task: Optional[asyncio.Task] = None
         self._stop_task: Optional[asyncio.Task] = None
         self._lifecycle_lock: Optional[asyncio.Lock] = None
+        self._group_warned: set = set()
 
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         if self._lifecycle_lock is None:
@@ -240,6 +258,9 @@ class TaskEngine:
             prefetch_size=self.config.prefetch_size,
             task_timeout=self.config.task_timeout,
             waiting_timeout=self.config.waiting_timeout,
+            group_limits=self.config.group_limits,
+            group_limit_default=self.config.group_limit_default,
+            rate_limit_defer_interval=self.config.rate_limit_defer_interval,
         )
 
         # 8. 初始化Worker监督者（修复：WorkerSupervisor 只需要 worker_pool）
@@ -429,7 +450,8 @@ class TaskEngine:
             task_id: Optional[str] = None,
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             delay: float = 0,
-            ttl: int = 3600
+            ttl: int = 3600,
+            group: Optional[str] = None,
     ) -> str:
         """提交任务
 
@@ -439,17 +461,37 @@ class TaskEngine:
             priority: 优先级（0-3，数字越小优先级越高，默认 NORMAL=2）
             delay: 延迟执行时间（秒）
             ttl: 任务超时时间（秒）
+            group: 业务分组（可选），用于进程内分组并发/速率限制
 
         Returns:
             task_id
         """
+        self._check_group(group)
         return await self._dispatcher.dispatch(
             data=data,
             task_id=task_id,
             priority=priority,
             delay=delay,
-            ttl=ttl
+            ttl=ttl,
+            group=group,
         )
+
+    def _check_group(self, group: Optional[str]) -> None:
+        """校验分组登记状态（与 TaskPool 同口径）"""
+        if not group:
+            return
+        if group in self.config.group_limits:
+            return
+        if self.config.group_limit_default is not None:
+            return
+        if self.config.strict_groups:
+            raise UnknownGroupError(group)
+        if group not in self._group_warned:
+            self._group_warned.add(group)
+            warning(
+                f"Task group '{group}' has no group_limits entry; "
+                "tasks in this group are not rate-limited"
+            )
 
     async def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         """获取任务信息"""
@@ -534,12 +576,14 @@ class TaskEngine:
     async def submit_batch(
             self,
             tasks: List[Dict[str, Any]],
-            priority: Union[int, TaskPriority] = TaskPriority.NORMAL
+            priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
+            group: Optional[str] = None,
     ) -> List[str]:
         """批量提交任务"""
+        self._check_group(group)
         task_ids = []
         for task_data in tasks:
-            task_id = await self.submit(task_data, priority=priority)
+            task_id = await self.submit(task_data, priority=priority, group=group)
             task_ids.append(task_id)
         return task_ids
 
@@ -574,6 +618,9 @@ class TaskEngine:
             "completed": task_stats.completed,
             "failed": task_stats.failed,
             "cancelled": task_stats.cancelled,
+            "group_running": self._worker_pool.get_group_running(),
+            "group_deferrals": self._worker_pool.get_group_deferrals(),
+            "group_deferrals_total": self._worker_pool.group_deferrals_total(),
         }
 
         if self._metrics:

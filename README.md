@@ -57,12 +57,14 @@
 - **Distributed Support** - Redis shared queue, distributed lock, node heartbeat, and failed-task reclaim
 - **Event Callbacks** - Supports task lifecycle event listeners
 - **Progress Reporting** - Executors can publish progress updates; subscribers receive `task.progress` events
-- **Custom Failure Reason** *(v1.1)* - Executors can mark business-level failures (e.g. `qa_failed`) via `report_failure(reason=...)`; the `task.failed` event carries the reason, distinct from system exceptions
-- **Cost Tracking** *(v1.1)* - Executors report tokens / API calls / estimated cost via `report_cost()`; `get_cost_summary()` aggregates per task or across a batch, with mixed currencies flagged as `MIXED`
-- **Parent-Child Association** *(v1.1)* - Tasks carry `parent_task_id` with `get_children()` / `get_parent()` queries; auto-aggregation is intentionally left to the caller or orchestrator
-- **Checkpoint & Resume** *(v1.1)* - Executors save intermediate state via `save_checkpoint()` / `load_checkpoint()` (or `pool.save_checkpoint(task_id, ...)` for process executors); `task.checkpointed` is emitted, and retries / `resume_from_checkpoint=True` resume from the latest version
-- **Local Blackboard** *(v1.1, Memory backend)* - Share process-local values with `context_set()` / `context_get()` / `context_delete()` (optional TTL); non-Memory backends raise `UnsupportedFeatureError` instead of silently degrading
-- **Human-in-the-loop** *(v1.3)* - Handlers pause with `await neotask.wait_for_signal("approval")`; the task persists as `waiting` and releases its worker slot. `pool.signal(task_id, payload)` resumes from the latest checkpoint (first signal wins, duplicates return `False`). Waiting state survives restarts on all backends and can expire via `waiting_timeout` (`failure_reason="waiting_timeout"`)
+- **Custom Failure Reason** *(v1.1)* - Business-level failure reasons, distinct from system exceptions
+- **Cost Tracking** *(v1.1)* - Aggregate tokens, calls, and estimated cost per task or batch
+- **Parent-Child Association** *(v1.1)* - Link tasks to a parent and query the relationship
+- **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
+- **Local Blackboard** *(v1.1, Memory backend)* - Share process-local key-value data with optional TTL
+- **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
+- **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
+- **Periodic Slot Dedupe** *(v1.5)* - Multi-instance periodic runs are deduplicated by deterministic slot IDs
 
 
 
@@ -241,9 +243,16 @@ timeline
                                        : Structured Errors & Parallel Wait
 
     section v1.8
-        Optional Sandbox : Sandbox Executor (container / process)
-                         : Trust Level & Policy Enforcement
-                         : Attestation & Capability Report
+        Sandbox as First-Class Resource : Create / Bind / Pause / Resume / Destroy
+                                        : Exclusive Lease & Workspace
+                                        : OCI Container / Process Isolation
+                                        : Attestation & Capability Report
+
+    section v1.9
+        Sandbox Pool & Reuse : Prewarm & Auto Allocation
+                             : Shared Lease & Read-Only Workspace
+                             : Workspace Snapshots
+                             : Execution API & Observability
 
     section v2.0
         NeoFlow Execution Plane: Task Consumer (pull)

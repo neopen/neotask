@@ -44,6 +44,7 @@ class PeriodicTask:
     is_paused: bool = False
     created_at: datetime = field(default_factory=datetime.now)
     max_runs: Optional[int] = None  # 最大执行次数，None表示无限
+    group: Optional[str] = None  # 业务分组（进程内限流用）
 
 
 class PeriodicTaskStatus(str, Enum):
@@ -78,6 +79,7 @@ class PeriodicTaskDefinition:
     priority: int = 2  # 优先级 0-3
     task_data: Dict[str, Any] = field(default_factory=dict)
     ttl: int = 3600  # 任务超时时间
+    group: Optional[str] = None  # 业务分组（进程内限流用）
 
     # 生命周期配置
     max_runs: Optional[int] = None  # 最大执行次数

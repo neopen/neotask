@@ -49,6 +49,7 @@ class TaskDispatcher:
         ttl: int = 3600,
         parent_task_id: Optional[str] = None,
         resume_from_checkpoint: bool = False,
+        group: Optional[str] = None,
     ) -> str:
         """分发任务
 
@@ -61,6 +62,7 @@ class TaskDispatcher:
             parent_task_id: 父任务 ID（仅建立关联，不做自动汇总）
             resume_from_checkpoint: 是否把该 task_id 遗留的 checkpoint 注入
                 ``data["__checkpoint__"]`` 并落库（需显式 task_id）
+            group: 业务分组（可选），用于进程内分组并发/速率限制
 
         Returns:
             task_id
@@ -88,6 +90,7 @@ class TaskDispatcher:
                 ttl=ttl,
                 parent_task_id=parent_task_id,
                 restore_pending=False,
+                group=group,
             )
             await self._lifecycle.apply_checkpoint_resume(task)
             queued = False
@@ -113,6 +116,7 @@ class TaskDispatcher:
                 ttl=ttl,
                 parent_task_id=parent_task_id,
                 restore_pending=False,
+                group=group,
             )
             queued = False
             if not self._queue.is_disabled:
@@ -136,6 +140,7 @@ class TaskDispatcher:
                     ttl=ttl,
                     parent_task_id=parent_task_id,
                     restore_pending=False,
+                    group=group,
                 )
                 queued = False
             else:
@@ -148,6 +153,7 @@ class TaskDispatcher:
                     ttl=ttl,
                     parent_task_id=parent_task_id,
                     push=self._queue.push,
+                    group=group,
                 )
         task.restore_pending = bool(queued)
 
@@ -169,7 +175,8 @@ class TaskDispatcher:
         self,
         tasks: List[Dict[str, Any]],
         priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
-        partial_on_error: bool = False
+        partial_on_error: bool = False,
+        group: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发任务（默认全有或全无）
 
@@ -185,7 +192,8 @@ class TaskDispatcher:
             ``True`` 时返回包含成功/失败明细的 :class:`BatchSubmitResult`。
         """
         return await self.dispatch_batch_atomic(
-            tasks, priority=priority, partial_on_error=partial_on_error
+            tasks, priority=priority, partial_on_error=partial_on_error,
+            group=group,
         )
 
     async def dispatch_batch_atomic(
@@ -194,6 +202,7 @@ class TaskDispatcher:
         priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
         ttl: int = 3600,
         partial_on_error: bool = False,
+        group: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发即时任务，默认整批原子提交。
 
@@ -249,6 +258,7 @@ class TaskDispatcher:
                 node_id=self._node_id,
                 ttl=ttl,
                 restore_pending=False,
+                group=group,
             )
             outcome = await self._lifecycle.persist_tasks_and_enqueue(
                 tasks, self._queue.max_size,
@@ -320,6 +330,7 @@ class TaskDispatcher:
         items: List[Dict[str, Any]],
         priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
         ttl: int = 3600,
+        group: Optional[str] = None,
     ) -> List[str]:
         """批量分发即时任务。
 
@@ -345,7 +356,8 @@ class TaskDispatcher:
             raise QueueFullError(self._queue.max_size)
 
         result = await self.dispatch_batch_atomic(
-            items, priority=priority, ttl=ttl, partial_on_error=True
+            items, priority=priority, ttl=ttl, partial_on_error=True,
+            group=group,
         )
         assert isinstance(result, BatchSubmitResult)
         return result.succeeded

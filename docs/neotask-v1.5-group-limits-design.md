@@ -2,7 +2,8 @@
 
 **基线版本**：v1.4.0（已发布，2026-12-03）
 **目标版本**：v1.5.0
-**状态**：设计定稿，待实施
+**状态**：已实现（2026-12-05）
+**示例**：`examples/25_group_limits.py`
 **范围来源**：2026-11-28 功能讨论结论，已收录于 [neotask-roadmap.md](./neotask-roadmap.md) 的 v1.5.0 节
 
 本文档定义任务「分组（group）」以及分组级并发上限与速率限制。核心结论：**group 作为任务一等字段持久化；执行前做非阻塞准入（try-acquire），未准入则带短延迟重新入队，不在 worker 上阻塞等待。**
@@ -145,7 +146,7 @@ with TaskPool(config=config) as pool:
         pool.submit({"prompt": prompt}, group="llm")
 ```
 
-新增示例文件：`examples/24_group_limits.py`（并发上限 + 速率限制 + 指标读取）。
+新增示例文件：`examples/25_group_limits.py`（并发上限 + 速率限制 + 指标读取）。
 
 ---
 
@@ -349,4 +350,4 @@ Redis 实现草案（1.6 评估，不在本期实施）：
 2. `GroupLimit` / `GroupGate`（并发 + 令牌桶）与配置校验 + 单测。
 3. `WorkerPool` 准入、延迟重新入队、回退阻塞、各交互分支 + 单测。
 4. 公开 API 透传（pool / scheduler / engine / periodic definition）与指标/日志。
-5. `examples/24_group_limits.py`、README / roadmap / CHANGELOG 同步，全量回归与空配置基准抽查。
+5. `examples/25_group_limits.py`、README / roadmap / CHANGELOG 同步，全量回归与空配置基准抽查。

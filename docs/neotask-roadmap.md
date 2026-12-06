@@ -48,10 +48,12 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.4.0 | 单节点操作台、任务列表语义与监控导出 | 已发布（2026-12-03）       |
 | v1.4.1 | v1.4 操作台收尾与发布验证        | 已发布（2026-12-04）       |
 | v1.4.2 | pause 屏障修复（在途 pop 与恢复竞态） | 已发布（2026-12-04）   |
+| v1.5.0 | 周期任务单节点 slot 去重与分组限流 | 已实现（2026-12-05） |
 | v1.5.0 | 周期任务单节点去重、分组并发与限流 | 规划中                     |
 | v1.6.0 | 单节点可靠事件、持久化 Outbox 与终态重放 | 规划中                  |
 | v1.7.0 | 幂等提交、结构化任务查询与执行策略 | 规划中                     |
-| v1.8.0 | 可选沙箱执行器与不可信内容隔离   | 规划中                     |
+| v1.8.0 | 沙箱一级资源与不可信内容隔离     | 规划中                     |
+| v1.9.0 | 沙箱池化、复用与 Workspace 持久化 | 规划中                     |
 | v2.0.0 | NeoFlow 执行面接入               | 后移                       |
 
 ---
@@ -545,6 +547,10 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 
 ## 五点一、v1.5.0 — 周期任务单节点去重与分组限流
 
+> 状态：✅ 已实现（2026-12-05）。示例：`examples/25_group_limits.py`；
+> 设计：[周期 slot 认领](./neotask-v1.5-periodic-slot-claim-design.md)、
+> [分组限流](./neotask-v1.5-group-limits-design.md)。
+
 **目标**：保证单节点内重启、补跑和重复扫描时周期任务同一 slot 最多提交一次；补上
 分组的并发上限与速率限制，让 API / LLM / 爬虫类任务可以独立节流。
 
@@ -581,7 +587,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 2. slot helper + `_submit_once` 重复提交处理 + 单节点状态收敛。
 3. `Task` 字段与三后端持久化（memory / SQLite / Redis）。
 4. `GroupLimit` / `GroupGate` + worker 准入 + 回退路径。
-5. API 透传、指标与日志、示例（`examples/24_group_limits.py`）、文档与 CHANGELOG。
+5. API 透传、指标与日志、示例（`examples/25_group_limits.py`）、文档与 CHANGELOG。
 
 ### 验收标准
 
@@ -740,70 +746,149 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 
 ---
 
-## 七点五、v1.8.0 — 可选沙箱执行器与不可信内容隔离
+## 七点五、v1.8.0 — 沙箱一级资源与不可信内容隔离
 
 **目标**：让宿主在处理模型生成代码或命令、第三方文件、外部工具输出等不可信内容时，
-可以把任务放进受控环境执行，而不把安全责任推给 Handler 或宿主业务代码。
+可以把任务放进受控环境执行，同时让沙箱作为可独立创建、暂停、复用和销毁的资源存在。
 
-**为什么单独一个 minor**：新增执行器、策略字段与可选运行时依赖，均属于公开执行能力扩展；
-默认执行语义、三后端调度与现有 API 保持不变，不引入控制面。
+**定位**：Sandbox 与 Task 平级。Task 表示业务任务，Execution 表示一次具体执行过程，
+Sandbox 表示执行环境，Workspace 表示持久化数据。四者分别管理，Sandbox 生命周期不依附
+单个 Task；具体隔离技术与存储技术通过可插拔 Adapter 接入，核心包不绑定 Docker、
+gVisor、Firecracker 或云端沙箱 SDK。
 
-> 实施任务拆分、契约映射与验收矩阵见 [neotask-v1.8.0-sandbox-plan.md](./neotask-v1.8.0-sandbox-plan.md)。
+**为什么单独一个 minor（范围已上调）**：v1.8 从"新增执行器"升级为"资源域"，新增
+Sandbox / Workspace / Execution / Lease 四类记录与三后端持久化；默认执行语义与现有
+三后端调度保持不变，仍不引入控制面。
 
-### P0 沙箱执行器
+> 模型、状态机、租约、Workspace 与验收矩阵见 [neotask-v1.8.0-sandbox-plan.md](./neotask-v1.8.0-sandbox-plan.md)。
 
-#### 1. 可选 extra 与执行器接入
+### P0 沙箱资源核心
 
-- 新增 `neotask[sandbox]` 可选 extra，核心包仍保持零额外运行时依赖。
-- 新增 `SandboxExecutor` 实现现有 `TaskExecutor` 接口，通过 `ExecutorFactory` 注册新类型。
-- 运行时后端以端口抽象：至少支持 `CONTAINER` 与 `PROCESS` 隔离，`MICROVM` 按部署能力扩展。
-- 无沙箱运行时（未安装 extra、内核/容器不可用、权限不足）时 fail-closed：拒绝任务，不回退到
-  `process`、`thread` 或 `async` 执行器。
-- 开发环境（Windows/macOS）与生产环境能力差异必须在文档中写明，不支持时明确拒绝而非降级。
+#### 1. 一级资源与生命周期
 
-#### 2. 策略强制
+- Sandbox 是独立资源：`create_sandbox` / `get_sandbox` / `list_sandboxes` /
+  `pause_sandbox` / `resume_sandbox` / `destroy_sandbox`，保持 sync/async 双入口。
+- 两种归属：任务提交携带 `SandboxSpec` 创建 ephemeral 沙箱，任务结束销毁；
+  公共 API 创建 managed 沙箱，任务结束后解绑但保留。
+- 状态：`CREATING → READY → RUNNING → PAUSED → DESTROYED`，异常进入 `FAILED`；
+  Task `WAITING` 不强制 Sandbox 状态变化，保持、暂停或销毁由策略决定。
+- 任务可用 `sandbox_id` 绑定已有沙箱；销毁 Sandbox 不删除 Workspace。
 
-- 文件系统：仅独立临时目录；`READ_ONLY_INPUTS` 才允许只读挂载输入，禁止暴露宿主路径。
+#### 2. 租约与绑定
+
+- v1.8 只支持独占租约：`lease_id`、`ttl`、`expires_at`、`generation`；执行期间按 `ttl/3` 续租。
+- 租约过期默认解绑 → `PAUSED`，超过 `paused_ttl` 后销毁。
+- 旧 generation 的 Execution 写入与事件必须拒绝；绑定冲突返回 `SANDBOX_BINDING_CONFLICT`，
+  不排队、不抢占。
+- Binding 保留执行与沙箱的绑定历史，供审计。
+
+#### 3. Workspace
+
+- Workspace 是受管存储，不是任意宿主路径；销毁 Sandbox 不影响 Workspace。
+- 模式：`EPHEMERAL` / `PERSISTENT`；挂载：`READ_ONLY` / `READ_WRITE`；
+  重置策略：`KEEP` / `RESET` / `SCRATCH`。
+- 可插拔 `WorkspaceBackend` 端口；v1.8 交付受管本地目录/卷后端，
+  对象存储与宿主路径后端在 v1.9。
+- 信任与归属校验：高信任 Workspace 默认禁止挂进低信任 Sandbox，跨租户拒绝。
+
+#### 4. Execution 内部记录
+
+- 每次重试新建 Execution，暴露 `execution_id`，记录 `sandbox_id`、`lease_generation`、状态与用量。
+- 等待唤醒恢复同一 Execution；自动/手动重试新建 Execution；取消与超时正确收尾；
+  Checkpoint 仍按 `task_id` 存取。
+- v1.8 只提供只读 `get_execution`，公共创建/取消接口在 v1.9。
+
+#### 5. 运行时 Adapter
+
+- `SandboxRuntime` 端口 + 注册表 + `probe()` 能力探测；按隔离等级与维度能力选择，不降级。
+- v1.8 支持 OCI 容器（docker / podman / nerdctl + runc / runsc / kata）与 Linux 进程沙箱
+  （bubblewrap / nsjail）；microVM、WASM 与远程服务后续接入，策略命中时明确拒绝。
+- OCI 与进程 Adapter 只调用宿主 CLI，不新增 Python 依赖；核心包保持零额外运行时依赖。
+- 无可用运行时（CLI 缺失、内核/容器不可用、权限不足）时 fail-closed。
+
+#### 6. 策略强制
+
+- 文件系统：受管临时目录与 Workspace；输入只读，禁止宿主路径透传。
 - 网络：`DENY_ALL` 或 `ALLOWLIST`；不得默认继承宿主网络。
-- 凭证：`NONE` 剥离全部环境凭证；`TASK_SCOPED` 只注入任务显式引用且为本执行签发的最小作用域凭证。
+- 凭证：`NONE` 剥离全部环境凭证；`TASK_SCOPED` 只注入任务引用且为本执行签发的最小作用域凭证。
+- 权限：非 root、capability 裁剪、no-new-privileges 与默认 seccomp。
 - 资源：CPU、内存、磁盘、进程数与墙钟时间上限；输出字节与产物数量配额。
-- 执行结束后销毁沙箱、临时目录与派生进程，不残留可复用状态。
 
-#### 3. 信任级别与策略输入
+#### 7. 执行模型（命令模型）
 
-- 从任务保留元数据读取 `execution_trust` 与 `sandbox_policy`，与 Shared Contracts 保持一致。
-- `UNTRUSTED` 缺少策略、策略非法或实例不支持时拒绝任务，拒绝原因使用 `SANDBOX_UNAVAILABLE`。
-- 信任级别由提交方声明，NeoTask 不按 `task_type`、Handler 名称或历史行为推断。
-- 1.x 本地 API 可提供等价的显式提交参数；不要求宿主接入 NeoFlow。
+- v1.8 只支持命令模型：声明命令/脚本、输入与输出配额，返回退出码、截断后的输出与产物。
+- 带 `sandbox_policy` 的任务必须携带 `sandbox_id` 或 `SandboxSpec`，否则以
+  `SANDBOX_POLICY_INVALID` 拒绝，不回落到宿主 Handler。
+- Handler-in-sandbox（把宿主可调用对象连同依赖送入沙箱）不在本版本范围，
+  避免把沙箱扩成第二个运行时。
 
-### P1 执行证明与能力上报
+#### 8. 存储与对账
 
-- 沙箱任务成功后生成 `sandbox_attestation`：实际隔离强度、网络/文件系统/凭证模式、
-  运行时名称与策略摘要，供 2.0 控制面审计。
-- 2.0 接入时在 `runtime-registration` 上报 `sandbox_support`；1.x 以实例元数据暴露同一能力集合。
-- 沙箱初始化失败、策略校验失败与运行时逃逸/异常终止必须产生明确事件与错误码。
+- Sandbox / Workspace / Execution / Lease 四类记录在 Memory / SQLite / Redis 三后端持久化。
+- SQLite 启动自动建表与补列；Redis 维护索引；启动时按租约与标签对账，回收孤儿沙箱。
+
+### P1 事件、证明与上报
+
+- 发布 `sandbox.*` 与 `execution.*` 事件；1.x 仅本地 EventBus，2.0 上报控制面。
+- 结果与证明包含 `sandbox_usage` 与 `sandbox_attestation`（backend、runtime class、
+  隔离等级、各维度模式、策略与镜像摘要）。
+- 对 Shared Contracts 只暴露创建配置、标识与状态、执行结果、绑定/租约、生命周期事件、
+  资源限制与用量、能力与错误；容器 ID、runtime 参数、Socket 与挂载路径留在内部。
+- 2.0 在 `runtime-registration` 上报 `sandbox_support`；1.x 以实例元数据暴露同一能力集合。
+- 沙箱初始化失败、租约过期、策略校验失败与运行时异常终止必须产生明确事件与错误码。
 
 ### P1 运行体验
 
-- 沙箱模板/镜像预热与本地缓存，避免每个任务重复拉取。
-- 允许名单代理或出口网关的接入点，不在 NeoTask 内实现 DNS pinning 或证书校验策略。
-- 资源上限、超时与取消语义复用 1.x 的任务取消、等待与 Checkpoint 边界。
+- 镜像/模板拉取与本地缓存，避免每次创建重复下载。
+- 允许名单代理或出口网关的接入点，不在 NeoTask 内实现 DNS pinning 或证书校验。
+- 超时与取消语义复用 1.x 任务取消、等待与 Checkpoint 边界；Task `WAITING` 将 Execution
+  置为 `SUSPENDED` 并释放租约，Sandbox 按策略保持、暂停或销毁，唤醒后同一 Execution 恢复。
 
 ### 验收标准
 
-- 不可信代码无法读取宿主文件、访问未授权网络、读取宿主环境凭证或逃逸到宿主进程。
-- 未安装沙箱 extra 或运行时不可用时，带策略任务被拒绝且不产生普通执行。
-- `UNTRUSTED` 缺少策略、策略非法、资源超限与输出超配额均返回稳定错误。
-- 沙箱任务成功后证明字段与实际措施一致；策略摘要可复核。
+- Sandbox 可独立创建、绑定、解绑、暂停、恢复、销毁；销毁 Sandbox 不删除 Workspace。
+- 一沙箱同时只有一个独占租约；旧 generation 无法写入。
+- 不可信代码无法读取宿主文件、访问未授权网络、读取宿主凭证或逃逸到宿主进程。
+- 未启用沙箱或运行时不可用时，带策略任务被拒绝且不产生普通执行。
+- `UNTRUSTED` 缺少策略、策略非法、带策略缺规格、资源超限与输出超配额均返回稳定错误。
+- 证明、用量与实际措施一致；`sandbox.*` / `execution.*` 事件不含实现细节。
+- 每次 Execution 都有 `execution_id`；重试新建、等待恢复同一；三后端重启后状态与租约可恢复。
 - Memory / SQLite / Redis 三后端在无策略任务上的行为与性能不回退。
 - Linux 容器与进程隔离后端至少各有一组端到端用例；平台不支持时有明确文档与拒绝行为。
 
 ### 非目标
 
-- 不做 DAG 编排、控制面调度、跨节点配额或多租户治理。
+- 不做池化、预热、自动分配、共享租约与 Workspace 快照：v1.9。
+- 不做 Execution 公共创建/取消 API：v1.9。
+- 不做 DAG 编排、控制面调度、跨节点配额、租户鉴权或多租户治理。
 - 不替宿主决定信任级别，不根据任务内容自动推断“是否危险”。
 - 不内置 Kubernetes、云厂商沙箱或特定商业运行时；只保留运行时端口与适配方式。
-- 不改变 1.x 默认执行器选择；沙箱必须显式启用。
+- v1.8 不实现 microVM、WASM 与远程沙箱服务。
+- 不把宿主 Handler 连同依赖送进沙箱（Handler-in-sandbox）；v1.8 只支持命令模型。
+
+## 七点六、v1.9.0 — 沙箱池化、复用与 Workspace 持久化
+
+**目标**：在 v1.8 资源核心之上降低沙箱创建成本并支持跨执行复用，仍限定单节点。
+
+### P0 沙箱池与复用
+
+- 预创建/预热、池水位、自动分配与回收；按 backend、runtime class 与 policy 分组。
+- 共享租约：只读 Workspace 可共享；读写默认仍独占。
+- 复用前按策略执行 `KEEP` / `RESET` / `SCRATCH` 重置，防止跨任务状态污染。
+
+### P0 Workspace 持久化
+
+- 对象存储后端、宿主路径白名单后端、快照与回滚。
+- Workspace 配额、过期与清理策略。
+
+### P1 Execution 公共 API 与可观测
+
+- `create_execution` / `cancel_execution` / `list_executions` 与详情查询。
+- 沙箱池、租约与 Workspace 用量指标，以及本地操作台视图。
+
+### 非目标
+
+- 不做跨节点池化、分布式租约、租户配额或多租户治理。
 
 ---
 
@@ -838,7 +923,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 - 线协议变更先改 [neotask-execution-contract.md](./neotask-execution-contract.md)，再改实现。
 - 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.4.2 已于 2026-12-04 发布、
   v1.5 为周期去重与分组限流、v1.6 为单节点可靠事件、v1.7 为幂等提交与结构化任务能力、
-  v1.8 为可选沙箱执行器、v2.0 为 NeoFlow 执行面接入）。
+  v1.8 为沙箱一级资源、v1.9 为沙箱池化与 Workspace 持久化、v2.0 为 NeoFlow 执行面接入）。
 - 每个发布版本同步 `examples/readme.txt` 索引与 CHANGELOG（由 release-please 生成）。
 
 ---
@@ -876,14 +961,14 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
   事件订阅、配置对象），不内置 function-calling / tool schema；面向 LLM 的工具描述与
   MCP 封装放到 2.0 的 NeoFlow 适配层，避免核心 SDK 绑定宿主协议。
 
-**v1.5 周期去重与分组限流（规划中）**：
+**v1.5 周期去重与分组限流（已实现 2026-12-05）**：
 
-- 当前范围收敛为单节点：重启、补跑和重复扫描的 slot 去重 + 进程内分组限流。
-- [周期任务 slot 去重](./neotask-v1.5-periodic-slot-claim-design.md) 只保留确定性
-  task_id 与单节点状态收敛；跨实例认领后移，不作为当前版本验收。
-- [分组并发与限流](./neotask-v1.5-group-limits-design.md) 维持进程内精确限制。
-- 前置动作：先补执行契约的 `task_group` 可选字段；周期执行 task_id 格式变化写入
-  CHANGELOG 与升级说明。
+- 范围按计划收敛为单节点：确定性 slot task_id 去重 + 进程内分组并发/速率限制。
+- 周期执行 task_id 改为 `PRD_{periodic_id}_{slot}`，重复认领只计数不记失败；
+  `examples/25_group_limits.py` 演示并发上限、速率限制与分组指标。
+- `GroupLimit` / `GroupGate` 已覆盖 pool / scheduler / engine / batch / 周期任务；
+  挂起释放名额、取消不泄漏、队列拒绝时回退阻塞等待。
+- 执行契约已补 `task_group`；三后端持久化与旧 SQLite 自动补列已补齐测试。
 
 **v1.6 单节点可靠事件（规划中）**：
 
@@ -896,6 +981,18 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 - 先交付业务幂等键与结构化元数据查询，再补单任务执行策略和并行等待。
 - 任意 JSON 可存储，但只有常用字段和白名单 metadata key 承诺索引查询。
 - 不引入跨节点一致性协议、fencing token 或跨系统事务。
+
+**v1.8 沙箱一级资源（规划中）**：
+
+- 先定稿执行契约的沙箱事件、资源字段与错误码，再落地领域模型与状态机；
+  顺序为契约与模型 → 策略/Workspace → 三后端仓储与对账 → 租约绑定 →
+  Adapter 端口 → OCI/进程 → Manager API → Execution 记录 → 强制/用量/证明。
+- 保持单节点与零额外 Python 依赖；microVM、WASM 与远程服务后移。
+
+**v1.9 沙箱池化与 Workspace 持久化（规划中）**：
+
+- 在 v1.8 资源核心验收通过后启动；池化、共享租约、Workspace 快照与
+  Execution 公共 API 作为独立验收项，不复用 v1.8 的版本范围。
 
 **中期**：
 

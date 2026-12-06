@@ -91,6 +91,8 @@ async def test_group_concurrency_cap_and_metrics():
 async def _running(engine: TaskEngine, group: str) -> int:
     stats = await engine.get_stats()
     return stats["group_running"].get(group, 0)
+
+
 async def test_rate_limit_defers_without_failing():
     async def work(data):
         await asyncio.sleep(0.01)

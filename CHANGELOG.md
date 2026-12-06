@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.5.1](https://github.com/neopen/neotask/compare/v1.5.0...v1.5.1) (2026-12-06)
+
+
+### 🐛 Bug Fixes (问题修复)
+
+* 1.5 收尾加固（生命周期缓存竞态与分组状态上界） ([#77](https://github.com/neopen/neotask/issues/77)) ([945edd9](https://github.com/neopen/neotask/commit/945edd9af74502f20735304101e282b6925dee3f))
+
 ## [Unreleased]
 
 ### 🐛 Bug Fixes (问题修复)

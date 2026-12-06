@@ -21,6 +21,13 @@
 
 * **group-limits:** 设计文档补充动态分组 LRU 淘汰、活跃分组保护与全局延迟计数语义
 
+## [1.5.0](https://github.com/neopen/neotask/compare/v1.4.2...v1.5.0) (2026-12-06)
+
+
+### ✨ Features (新功能)
+
+* **v1.5:** 周期任务 slot 去重与分组限流 ([#75](https://github.com/neopen/neotask/issues/75)) ([5b7700d](https://github.com/neopen/neotask/commit/5b7700db360da748928d9ff73b2ce57c36ab66aa))
+
 ## [1.4.2](https://github.com/neopen/neotask/compare/v1.4.1...v1.4.2) (2026-12-04)
 
 

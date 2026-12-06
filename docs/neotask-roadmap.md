@@ -761,6 +761,9 @@ Sandbox / Workspace / Execution / Lease 四类记录与三后端持久化；默�
 三后端调度保持不变，仍不引入控制面。
 
 > 模型、状态机、租约、Workspace 与验收矩阵见 [neotask-v1.8.0-sandbox-plan.md](./neotask-v1.8.0-sandbox-plan.md)。
+> 并行可靠性子项（独立验收，不计入沙箱范围）：分布式锁续期失败与锁丢失处理、内存锁免
+> 看门狗、fencing token，见 [neotask-v1.8.0-lock-hardening-plan.md](./neotask-v1.8.0-lock-hardening-plan.md)；
+> 版本归属以实际排期为准。
 
 ### P0 沙箱资源核心
 

@@ -670,6 +670,24 @@ class TestLifecycleWait:
 class TestLifecycleCache:
     """测试缓存功能"""
 
+    class _DelayedReadRepo(MemoryTaskRepository):
+        """可阻塞 get 读取的仓储，用于构造「读快照期间发生本地写」竞态"""
+
+        def __init__(self):
+            super().__init__()
+            self.delay_next_read = False
+            self.read_started = asyncio.Event()
+            self.release_read = asyncio.Event()
+
+        async def get(self, task_id):
+            if not self.delay_next_read:
+                return await super().get(task_id)
+            self.delay_next_read = False
+            snapshot = await super().get(task_id)
+            self.read_started.set()
+            await self.release_read.wait()
+            return snapshot
+
     @pytest.fixture
     async def lifecycle_with_cache(self):
         """创建带缓存的生命周期管理器"""
@@ -706,6 +724,36 @@ class TestLifecycleCache:
 
         # 应该是同一个对象
         assert retrieved1 is retrieved2
+
+    @pytest.mark.asyncio
+    async def test_stale_storage_read_does_not_overwrite_local_transition(self):
+        """慢读返回的旧 PENDING 快照不能覆盖本地已写入的 RUNNING"""
+        repo = self._DelayedReadRepo()
+        event_bus = EventBus()
+        await event_bus.start()
+        manager = TaskLifecycleManager(repo, event_bus, cache_enabled=True)
+        try:
+            task = await manager.create_task(data={"test": "stale-read"})
+            task_id = task.task_id
+            # 先缓存 PENDING，确保 start_task 走缓存而不是这次慢读
+            assert (await manager.get_task(task_id)).status == TaskStatus.PENDING
+
+            repo.delay_next_read = True
+            slow_read = asyncio.create_task(manager.get_task(task_id, refresh=True))
+            await repo.read_started.wait()
+
+            assert await manager.start_task(task_id, "test-node")
+            assert manager._cache[task_id].status == TaskStatus.RUNNING
+
+            repo.release_read.set()
+            await slow_read
+
+            assert manager._cache[task_id].status == TaskStatus.RUNNING
+            assert await manager.complete_task(task_id, {"ok": True})
+            assert (await manager.get_task(task_id)).status == TaskStatus.SUCCESS
+        finally:
+            await event_bus.stop()
+            await asyncio.sleep(0.1)
 
     @pytest.mark.asyncio
     async def test_cache_disabled(self, lifecycle_without_cache):

@@ -12,11 +12,6 @@
 ### 🐛 Bug Fixes (问题修复)
 
 * 1.5 收尾加固（生命周期缓存竞态与分组状态上界） ([#77](https://github.com/neopen/neotask/issues/77)) ([945edd9](https://github.com/neopen/neotask/commit/945edd9af74502f20735304101e282b6925dee3f))
-
-## [Unreleased]
-
-### 🐛 Bug Fixes (问题修复)
-
 * **lifecycle:** 修复共享队列下 `get_task` 的慢速仓储读取在本地状态转换之后回填旧 `PENDING` 快照，导致 `complete_task` 拒绝收尾、任务卡住的竞态
 * **worker:** 默认分组限流的动态状态按 LRU 限制为 1024 个空闲分组，避免高基数分组名导致内存无界增长
 

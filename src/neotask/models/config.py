@@ -10,10 +10,9 @@ See LICENSE File For Details.
 @Time: 2026/4/1 18:23
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Optional, Literal, Union
+from typing import Any, Dict, Mapping, Optional, Literal, Union
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,

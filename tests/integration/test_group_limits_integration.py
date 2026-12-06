@@ -122,6 +122,69 @@ async def test_rate_limit_defers_without_failing():
         await engine.stop()
 
 
+async def test_queue_rejection_falls_back_to_blocking_acquire():
+    """队列拒绝延迟重排时，worker 必须阻塞等待名额而不是丢弃任务"""
+    release = asyncio.Event()
+    rejected = asyncio.Event()
+    active = 0
+    peak = 0
+
+    async def work(data):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if data["index"] == 0:
+            await release.wait()
+        active -= 1
+        return data["index"]
+
+    engine = TaskEngine(
+        _engine_config(
+            work,
+            worker_concurrency=2,
+            group_limits={"llm": GroupLimit(max_concurrency=1)},
+        )
+    )
+    await engine.start()
+    queue = engine._queue_scheduler
+    original_push = queue.push
+
+    async def rejecting_push(task_id, priority, delay=0):
+        # 只拒绝分组饱和后的延迟重排，正常提交仍入队
+        if delay > 0:
+            rejected.set()
+            return False
+        return await original_push(task_id, priority, delay)
+
+    queue.push = rejecting_push
+    try:
+        first = await engine.submit({"index": 0}, group="llm")
+
+        async def one_running() -> bool:
+            return await _running(engine, "llm") == 1
+
+        await _await_until(one_running)
+
+        second = await engine.submit({"index": 1}, group="llm")
+        await asyncio.wait_for(rejected.wait(), timeout=5)
+
+        await asyncio.sleep(0.05)
+        assert await engine.get_status(second) == "pending"
+
+        release.set()
+        assert await engine.wait(first, timeout=5) == 0
+        assert await engine.wait(second, timeout=5) == 1
+
+        stats = await engine.get_stats()
+        assert peak == 1
+        assert stats["failed"] == 0
+        assert stats["group_deferrals_total"] == 0
+        assert stats["group_running"] == {}
+    finally:
+        release.set()
+        await engine.stop()
+
+
 async def test_admission_wait_is_not_counted_by_task_timeout():
     async def work(data):
         return data["index"]

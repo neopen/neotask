@@ -387,12 +387,26 @@ class TaskLifecycleManager:
                 if task_id in self._cache:
                     return self._cache[task_id]
 
+        # 读取期间本地可能完成状态转换（如 start_task 写入 RUNNING）。仓储快照
+        # 早于这些写入，直接回填会把新状态覆盖回 PENDING，随后 complete_task
+        # 会误判状态并拒绝收尾。读取前记录缓存对象身份，回填时若已被替换或
+        # 丢弃，则以缓存中的本地状态为准（它一定比本次读取更新）。
+        cached_before = None
+        if self._cache_enabled:
+            with self._lock:
+                cached_before = self._cache.get(task_id)
+
         # 从存储获取
         task = await self._task_repo.get(task_id)
 
         if task and self._cache_enabled:
             with self._lock:
                 cached = self._cache.get(task_id)
+                if cached is not cached_before:
+                    if cached is not None:
+                        return cached
+                    # 本地缓存已被丢弃：只返回本次快照，不再写回缓存
+                    return task
                 deferred = self._deferred_running.get(task_id)
                 if (
                     cached is not None

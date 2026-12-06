@@ -6,29 +6,27 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [Unreleased]
+
+### 🐛 Bug Fixes (问题修复)
+
+* **lifecycle:** 修复共享队列下 `get_task` 的慢速仓储读取在本地状态转换之后回填旧 `PENDING` 快照，导致 `complete_task` 拒绝收尾、任务卡住的竞态
+* **worker:** 默认分组限流的动态状态按 LRU 限制为 1024 个空闲分组，避免高基数分组名导致内存无界增长
+
+### 🧪 Tests (测试)
+
+* 新增队列拒绝延迟重排时的阻塞准入集成用例，以及慢读回填与动态分组状态上限的单元回归
+
+### 📝 Documentation (文档更新)
+
+* **group-limits:** 设计文档补充动态分组 LRU 淘汰、活跃分组保护与全局延迟计数语义
+
 ## [1.5.0](https://github.com/neopen/neotask/compare/v1.4.2...v1.5.0) (2026-12-06)
 
 
 ### ✨ Features (新功能)
 
 * **v1.5:** 周期任务 slot 去重与分组限流 ([#75](https://github.com/neopen/neotask/issues/75)) ([5b7700d](https://github.com/neopen/neotask/commit/5b7700db360da748928d9ff73b2ce57c36ab66aa))
-
-## [Unreleased]
-
-### ✨ Features (新功能)
-
-* **scheduler:** 周期任务按确定性 slot ID 去重，同节点重启/补跑/重复扫描同一 slot 只提交一次；新增 `claimed_elsewhere` / `last_conflict_at` 统计
-* **worker:** 新增 `GroupLimit` 进程内分组并发与启动速率限制，覆盖 pool / scheduler / engine / batch / 周期任务，并提供 `group_running` / `group_deferrals_total` 指标
-
-### ⚠️ 行为变更
-
-* 周期任务执行 `task_id` 由随机格式改为 `PRD_{periodic_id}_{slot}`；请勿解析该 ID，跨版本混跑时旧实例可能产生重复执行
-* `Task` 新增可选字段 `task_group`；SQLite 老库启动时自动补列，旧行读出为 `None`
-
-### 📝 Documentation (文档更新)
-
-* README 特性列表补充 v1.5 分组限流与周期去重；路线图标记 v1.5 已实现
-* 新增示例 `examples/25_group_limits.py`
 
 ## [1.4.2](https://github.com/neopen/neotask/compare/v1.4.1...v1.4.2) (2026-12-04)
 

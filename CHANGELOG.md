@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.5.0](https://github.com/neopen/neotask/compare/v1.4.2...v1.5.0) (2026-12-06)
+
+
+### ✨ Features (新功能)
+
+* **v1.5:** 周期任务 slot 去重与分组限流 ([#75](https://github.com/neopen/neotask/issues/75)) ([5b7700d](https://github.com/neopen/neotask/commit/5b7700db360da748928d9ff73b2ce57c36ab66aa))
+
 ## [Unreleased]
 
 ### ✨ Features (新功能)

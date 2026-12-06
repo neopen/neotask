@@ -157,6 +157,80 @@ class TestGroupGate:
         assert gate.total_deferrals() == 2
         assert gate.snapshot()["llm"]["deferrals"] == 2
 
+    def test_dynamic_group_states_are_bounded(self):
+        gate = GroupGate(
+            {},
+            default=GroupLimit(max_concurrency=1),
+            max_dynamic_groups=8,
+        )
+
+        for i in range(100):
+            group = f"dynamic-{i}"
+            assert gate.try_acquire(group) is True
+            gate.release(group)
+
+        assert len(gate._states) <= 8
+
+    def test_active_and_explicit_groups_are_never_evicted(self):
+        gate = GroupGate(
+            {"fixed": GroupLimit(max_concurrency=1)},
+            default=GroupLimit(max_concurrency=1),
+            max_dynamic_groups=2,
+        )
+        assert gate.try_acquire("active") is True
+
+        for i in range(10):
+            group = f"dynamic-{i}"
+            assert gate.try_acquire(group) is True
+            gate.release(group)
+
+        assert gate.try_acquire("fixed") is True
+        assert gate.try_acquire("active") is False
+        assert gate.group_running() == {"fixed": 1, "active": 1}
+
+    def test_total_deferrals_survives_state_eviction(self):
+        gate = GroupGate(
+            {},
+            default=GroupLimit(max_concurrency=1),
+            max_dynamic_groups=2,
+        )
+        assert gate.try_acquire("old") is True
+        gate.record_deferral("old")
+        gate.release("old")
+
+        for i in range(10):
+            group = f"dynamic-{i}"
+            assert gate.try_acquire(group) is True
+            gate.release(group)
+
+        assert "old" not in gate._states
+        assert gate.total_deferrals() == 1
+
+    async def test_waiting_group_state_is_not_evicted(self):
+        gate = GroupGate(
+            {},
+            default=GroupLimit(rate=1, per_seconds=60, burst=1),
+            max_dynamic_groups=4,
+        )
+        # 消耗唯一令牌后释放并发名额：该分组进入纯速率等待，只能靠 waiters 保活
+        assert gate.try_acquire("busy") is True
+        gate.release("busy")
+        waiter = asyncio.create_task(gate.acquire("busy"))
+        while True:
+            state = gate._states.get("busy")
+            if state is not None and state.event is not None:
+                break
+            await asyncio.sleep(0)
+
+        for i in range(10):
+            group = f"dynamic-{i}"
+            assert gate.try_acquire(group) is True
+            gate.release(group)
+
+        assert "busy" in gate._states
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
     async def test_blocking_acquire_waits_for_release(self):
         gate = GroupGate({"llm": GroupLimit(max_concurrency=1)})
         assert gate.try_acquire("llm") is True

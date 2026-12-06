@@ -192,6 +192,7 @@ class GroupGate:
   4. 通过：`running += 1`，`tokens -= 1`（未配置的维度不参与）。
 - `release` 只做 `running = max(0, running - 1)`，**不退还令牌**（令牌代表启动次数）。
 - 没有任何限流配置的分组不建档；`group=None` 或未命中的分组在 worker 里只做一次字典查找。
+- 仅由 `group_limit_default` 覆盖的分组按需建档，空闲动态状态按 LRU 限制在 1024 个以内；执行中或存在等待者的分组不会被淘汰。被淘汰分组的令牌桶与分项延迟计数会重置，全局延迟总数保留。
 - 锁内不做任何 `await`；与 `WorkerPool` 现有 `_lock` 风格一致（线程锁 + 协程内短临界区）。
 - `acquire()` 回退路径使用每分组 `asyncio.Condition` 等待 `release` 通知，仅在重新入队失败时使用（见 4.3）。
 

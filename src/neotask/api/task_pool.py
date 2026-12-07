@@ -251,6 +251,7 @@ class TaskPool:
         self._reporter_manager = None
         self._cleanup_task: Optional[asyncio.Task] = None
         self._waiting_scan_task: Optional[asyncio.Task] = None
+        self._event_prune_task: Optional[asyncio.Task] = None
 
         # 内部计数器（事件驱动维护，供 get_stats / 监控使用）
         self._counter_lock = threading.Lock()
@@ -698,6 +699,14 @@ class TaskPool:
                         self._waiting_timeout_loop()
                     )
 
+                if (
+                    self._event_repo is not None
+                    and self._config.event_store.prune_interval > 0
+                ):
+                    self._event_prune_task = asyncio.create_task(
+                        self._event_prune_loop()
+                    )
+
                 info(f"TaskPool started with node_id: {self._config.node_id}")
 
             try:
@@ -781,7 +790,9 @@ class TaskPool:
             await self._queue_scheduler.disable()
 
             # 停止终态清理与等待超时扫描循环
-            for task_attr in ("_cleanup_task", "_waiting_scan_task"):
+            for task_attr in (
+                "_cleanup_task", "_waiting_scan_task", "_event_prune_task",
+            ):
                 scan_task = getattr(self, task_attr)
                 if scan_task:
                     scan_task.cancel()
@@ -1272,6 +1283,87 @@ class TaskPool:
         """检查任务是否存在（异步）"""
         return await self._task_repo.exists(task_id)
 
+    def _require_event_repo(self):
+        if self._event_repo is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        return self._event_repo
+
+    def list_task_events(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件（同步）。
+
+        游标语义：``after_sequence`` 只返回序号更大的事件；早于该任务清理
+        水位时抛 ``EventCursorExpiredError``，不会静默跳过。
+        """
+        return self._run_coroutine(self.list_task_events_async(
+            task_id, after_sequence, limit, event_types
+        ))
+
+    async def list_task_events_async(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        repository = self._require_event_repo()
+        return await repository.list_by_task(
+            task_id, after_sequence, limit, event_types
+        )
+
+    def list_events(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件（同步）"""
+        return self._run_coroutine(self.list_events_async(
+            after_sequence, limit, event_types
+        ))
+
+    async def list_events_async(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        repository = self._require_event_repo()
+        return await repository.list_after(
+            after_sequence, limit, event_types
+        )
+
+    def get_event(self, event_id: str):
+        """按事件 ID 读取持久化事件（同步）；不存在返回 None"""
+        return self._run_coroutine(self.get_event_async(event_id))
+
+    async def get_event_async(self, event_id: str):
+        repository = self._require_event_repo()
+        return await repository.get(event_id)
+
+    def latest_event_sequence(self) -> int:
+        """已分配的最大事件序号（同步）"""
+        return self._run_coroutine(self.latest_event_sequence_async())
+
+    async def latest_event_sequence_async(self) -> int:
+        repository = self._require_event_repo()
+        return await repository.latest_sequence()
+
+    def purge_task_events(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件（同步），返回删除条数"""
+        return self._run_coroutine(self.purge_task_events_async(task_id))
+
+    async def purge_task_events_async(self, task_id: str) -> int:
+        repository = self._require_event_repo()
+        return await repository.purge_task(task_id)
+
     def list_tasks(
             self,
             status: Optional[Union[TaskStatus, str]] = None,
@@ -1694,6 +1786,20 @@ class TaskPool:
                 raise
             except Exception as e:
                 warning(f"Terminal task cleanup failed: {e}")
+
+    async def _event_prune_loop(self) -> None:
+        """按保留策略周期清理持久化事件与过期死信"""
+        interval = self._config.event_store.prune_interval
+        if self._event_repo is None or interval <= 0:
+            return
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await self._event_repo.prune()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                warning(f"Durable event prune failed: {e}")
 
     async def _waiting_timeout_loop(self) -> None:
         """周期把等待超时的任务转为 failed"""

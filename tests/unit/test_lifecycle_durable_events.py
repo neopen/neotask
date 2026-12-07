@@ -307,20 +307,39 @@ class TestSQLiteLifecycleEvents:
 
 def test_task_pool_sqlite_persists_lifecycle_events(tmp_path):
     config = TaskPoolConfig.sqlite(str(tmp_path / "pool.db"))
-    config.event_store = EventStoreConfig(enabled=True)
+    config.event_store = EventStoreConfig(
+        enabled=True, prune_interval=0.05
+    )
 
     with TaskPool(executor=lambda data: data, config=config) as pool:
         task_id = pool.submit({"n": 1})
         pool.wait_for_result(task_id, timeout=10)
-        records = pool._run_coroutine(
-            pool._event_repo.list_by_task(task_id)
-        )
 
-    assert [record.event_type for record in records] == [
-        EventType.CREATED,
-        EventType.STARTED,
-        EventType.COMPLETED,
-    ]
+        records = pool.list_task_events(task_id)
+        assert [record.event_type for record in records] == [
+            EventType.CREATED,
+            EventType.STARTED,
+            EventType.COMPLETED,
+        ]
+        assert pool.latest_event_sequence() == 3
+        assert pool.get_event(records[0].event_id).event_type == EventType.CREATED
+        assert [
+            record.event_type
+            for record in pool.list_events(event_types=[EventType.STARTED])
+        ] == [EventType.STARTED]
+        assert pool.purge_task_events(task_id) == 3
+        assert pool.list_task_events(task_id, after_sequence=3) == []
+
+
+def test_task_pool_event_queries_require_enabled_config():
+    import asyncio
+
+    pool = TaskPool(
+        executor=lambda data: data,
+        config=TaskPoolConfig.memory(),
+    )
+    with pytest.raises(UnsupportedFeatureError):
+        asyncio.run(pool.list_task_events_async("missing"))
 
 
 def test_task_pool_rejects_redis_durable_events():

@@ -1142,6 +1142,76 @@ class TaskScheduler:
         """
         return await self._pool.task_exists_async(task_id)
 
+    def list_task_events(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件（同步）"""
+        return self._pool.list_task_events(
+            task_id, after_sequence, limit, event_types
+        )
+
+    async def list_task_events_async(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件（异步）"""
+        return await self._pool.list_task_events_async(
+            task_id, after_sequence, limit, event_types
+        )
+
+    def list_events(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件（同步）"""
+        return self._pool.list_events(
+            after_sequence, limit, event_types
+        )
+
+    async def list_events_async(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件（异步）"""
+        return await self._pool.list_events_async(
+            after_sequence, limit, event_types
+        )
+
+    def get_event(self, event_id: str):
+        """按事件 ID 读取持久化事件（同步）"""
+        return self._pool.get_event(event_id)
+
+    async def get_event_async(self, event_id: str):
+        """按事件 ID 读取持久化事件（异步）"""
+        return await self._pool.get_event_async(event_id)
+
+    def latest_event_sequence(self) -> int:
+        """已分配的最大事件序号（同步）"""
+        return self._pool.latest_event_sequence()
+
+    async def latest_event_sequence_async(self) -> int:
+        """已分配的最大事件序号（异步）"""
+        return await self._pool.latest_event_sequence_async()
+
+    def purge_task_events(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件（同步）"""
+        return self._pool.purge_task_events(task_id)
+
+    async def purge_task_events_async(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件（异步）"""
+        return await self._pool.purge_task_events_async(task_id)
+
     def get_children(self, task_id: str) -> List[str]:
         """列出指定任务的子任务 ID（同步）"""
         return self._pool.get_children(task_id)

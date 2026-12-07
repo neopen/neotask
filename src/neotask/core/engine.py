@@ -191,6 +191,7 @@ class TaskEngine:
 
         self._background_tasks: List[asyncio.Task] = []
         self._waiting_scan_task: Optional[asyncio.Task] = None
+        self._event_prune_task: Optional[asyncio.Task] = None
         self._stop_task: Optional[asyncio.Task] = None
         self._lifecycle_lock: Optional[asyncio.Lock] = None
         self._group_warned: set = set()
@@ -395,6 +396,14 @@ class TaskEngine:
                     self._waiting_timeout_loop()
                 )
 
+            if (
+                self._event_repo is not None
+                and self.config.event_store.prune_interval > 0
+            ):
+                self._event_prune_task = asyncio.create_task(
+                    self._event_prune_loop()
+                )
+
             self._running = True
             info("TaskEngine started successfully")
 
@@ -453,6 +462,14 @@ class TaskEngine:
             except asyncio.CancelledError:
                 pass
             self._waiting_scan_task = None
+
+        if self._event_prune_task:
+            self._event_prune_task.cancel()
+            try:
+                await self._event_prune_task
+            except asyncio.CancelledError:
+                pass
+            self._event_prune_task = None
 
         # 关闭存储连接
         if hasattr(self._task_repo, 'close'):
@@ -543,6 +560,53 @@ class TaskEngine:
         """获取任务结果"""
         task = await self._lifecycle_manager.get_task(task_id)
         return task.result if task else None
+
+    def _require_event_repo(self):
+        if self._event_repo is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        return self._event_repo
+
+    async def list_task_events(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.list_by_task(
+            task_id, after_sequence, limit, event_types
+        )
+
+    async def list_events(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.list_after(
+            after_sequence, limit, event_types
+        )
+
+    async def get_event(self, event_id: str):
+        """按事件 ID 读取持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.get(event_id)
+
+    async def latest_event_sequence(self) -> int:
+        """已分配的最大事件序号"""
+        repository = self._require_event_repo()
+        return await repository.latest_sequence()
+
+    async def purge_task_events(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.purge_task(task_id)
 
     async def cancel(self, task_id: str) -> bool:
         """取消任务"""
@@ -683,6 +747,20 @@ class TaskEngine:
                 raise
             except Exception as e:
                 warning(f"Waiting timeout scan failed: {e}")
+
+    async def _event_prune_loop(self) -> None:
+        """按保留策略周期清理持久化事件与过期死信"""
+        interval = self.config.event_store.prune_interval
+        if self._event_repo is None or interval <= 0:
+            return
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await self._event_repo.prune()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                warning(f"Durable event prune failed: {e}")
 
     @property
     def event_bus(self) -> Optional[EventBus]:

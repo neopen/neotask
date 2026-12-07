@@ -1212,6 +1212,44 @@ class TaskScheduler:
         """删除某任务的全部持久化事件（异步）"""
         return await self._pool.purge_task_events_async(task_id)
 
+    def register_event_consumer(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者（同步）"""
+        self._pool.register_event_consumer(name, handler, start_from)
+
+    async def register_event_consumer_async(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者（异步）"""
+        await self._pool.register_event_consumer_async(
+            name, handler, start_from
+        )
+
+    def unregister_event_consumer(self, name: str) -> None:
+        """注销消费者（同步）；保留持久位点"""
+        self._pool.unregister_event_consumer(name)
+
+    async def unregister_event_consumer_async(self, name: str) -> None:
+        """注销消费者（异步）；保留持久位点"""
+        await self._pool.unregister_event_consumer_async(name)
+
+    def reset_event_consumer(self, name: str, sequence: int) -> None:
+        """显式回退/前跳消费者位点（同步）"""
+        self._pool.reset_event_consumer(name, sequence)
+
+    async def reset_event_consumer_async(
+            self, name: str, sequence: int
+    ) -> None:
+        """显式回退/前跳消费者位点（异步）"""
+        await self._pool.reset_event_consumer_async(name, sequence)
+
     def get_children(self, task_id: str) -> List[str]:
         """列出指定任务的子任务 ID（同步）"""
         return self._pool.get_children(task_id)

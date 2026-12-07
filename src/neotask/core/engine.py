@@ -29,6 +29,7 @@ from neotask.common.exceptions import (
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
+from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.monitor.metrics import MetricsCollector
@@ -183,6 +184,7 @@ class TaskEngine:
         self._task_repo: Optional[TaskRepository] = None
         self._queue_repo: Optional[QueueRepository] = None
         self._event_repo = None
+        self._event_dispatcher = None
         self._checkpoint_repo = checkpoint_repo
         self._owns_checkpoint_repo = False
         self._executor: Optional[TaskExecutor] = None
@@ -336,6 +338,9 @@ class TaskEngine:
                 task_repo=self._task_repo,
             )
             self._task_repo.attach_event_repository(self._event_repo)
+            self._event_dispatcher = DurableEventDispatcher(
+                self._event_repo, self.config.event_store
+            )
 
     async def _init_executor(self) -> None:
         """初始化执行器"""
@@ -369,6 +374,9 @@ class TaskEngine:
 
             await self._event_bus.start()
             await self._queue_scheduler.start()
+
+            if self._event_dispatcher is not None:
+                await self._event_dispatcher.start()
 
             if self.config.storage_type == StorageType.SQLITE:
                 assert self._lifecycle_manager is not None
@@ -450,6 +458,10 @@ class TaskEngine:
 
         # 停止事件总线
         await self._event_bus.stop()
+
+        # 停止持久化事件拉取；未处理事件保留在存储中
+        if self._event_dispatcher is not None:
+            await self._event_dispatcher.stop()
 
         # 停止写回任务并落库剩余进度（必须在关闭存储连接之前）
         await self._lifecycle_manager.stop_progress_flusher()
@@ -607,6 +619,35 @@ class TaskEngine:
         """删除某任务的全部持久化事件"""
         repository = self._require_event_repo()
         return await repository.purge_task(task_id)
+
+    async def register_event_consumer(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者"""
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.register(name, handler, start_from)
+
+    async def unregister_event_consumer(self, name: str) -> None:
+        """注销消费者；保留持久位点"""
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.unregister(name)
+
+    async def reset_event_consumer(self, name: str, sequence: int) -> None:
+        """显式回退/前跳消费者位点"""
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.reset(name, sequence)
 
     async def cancel(self, task_id: str) -> bool:
         """取消任务"""

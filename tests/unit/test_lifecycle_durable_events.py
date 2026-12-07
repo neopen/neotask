@@ -10,6 +10,8 @@ See LICENSE File For Details.
 @Time: 2026/12/7
 """
 
+import time
+
 import pytest
 
 from neotask.api.task_pool import TaskPool
@@ -347,3 +349,29 @@ def test_task_pool_rejects_redis_durable_events():
     config.event_store = EventStoreConfig(enabled=True)
     with pytest.raises(UnsupportedFeatureError):
         TaskPool(executor=lambda data: data, config=config)
+
+
+def test_task_pool_consumer_receives_lifecycle_events(tmp_path):
+    config = TaskPoolConfig.sqlite(str(tmp_path / "consumer.db"))
+    config.event_store = EventStoreConfig(
+        enabled=True, delivery_poll_interval=0.01
+    )
+    received = []
+
+    async def handler(record):
+        received.append(record.event_type)
+
+    with TaskPool(executor=lambda data: data, config=config) as pool:
+        pool.register_event_consumer("audit", handler, start_from="earliest")
+        task_id = pool.submit({"n": 1})
+        pool.wait_for_result(task_id, timeout=10)
+
+        deadline = time.monotonic() + 5
+        while len(received) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    assert received == [
+        EventType.CREATED,
+        EventType.STARTED,
+        EventType.COMPLETED,
+    ]

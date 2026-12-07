@@ -63,6 +63,7 @@ from neotask.core.signal import (
 # 事件总线
 from neotask.common.constants import EventType
 from neotask.event.bus import EventBus, TaskEvent
+from neotask.event.durable import DurableEventDispatcher
 from neotask.models.event import (
     EventDeadLetter,
     EventDelivery,
@@ -194,6 +195,7 @@ __all__ = [
 
     # 事件
     "EventBus",
+    "DurableEventDispatcher",
     "TaskEvent",
     "EventType",
     "EventDraft",

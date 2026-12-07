@@ -25,6 +25,7 @@ from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.core.heartbeat import HeartbeatManager, HeartbeatConfig
 from neotask.event.bus import EventBus, TaskEvent
+from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.lock.factory import LockFactory
@@ -138,6 +139,12 @@ class TaskPool:
                 task_repo=self._task_repo,
             )
             self._task_repo.attach_event_repository(self._event_repo)
+
+        self._event_dispatcher = (
+            DurableEventDispatcher(self._event_repo, self._config.event_store)
+            if self._event_repo is not None
+            else None
+        )
 
         # Blackboard 仅支持内存后端
         self._context_store = (
@@ -643,6 +650,8 @@ class TaskPool:
                     self._event_repo, "ensure_ready"
                 ):
                     await self._event_repo.ensure_ready()
+                if self._event_dispatcher is not None:
+                    await self._event_dispatcher.start()
                 # 启动核心组件
                 self._lifecycle.start_progress_flusher()
                 await self._event_bus.start()
@@ -842,6 +851,10 @@ class TaskPool:
             await self._stop_metrics_subscriptions()
 
             await self._event_bus.stop()
+
+            # 停止持久化事件拉取；未处理事件保留在存储中，下次启动续读
+            if self._event_dispatcher is not None:
+                await self._event_dispatcher.stop()
 
             # 停止写回任务并落库剩余进度（必须在关闭存储连接之前）
             try:
@@ -1363,6 +1376,60 @@ class TaskPool:
     async def purge_task_events_async(self, task_id: str) -> int:
         repository = self._require_event_repo()
         return await repository.purge_task(task_id)
+
+    def register_event_consumer(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者（同步）。
+
+        ``start_from="latest"`` 从注册时刻最新位点开始；``"earliest"`` 从当前
+        可见最早事件开始；已存在持久位点时以位点为准。
+        """
+        self._ensure_running()
+        self._run_coroutine(
+            self.register_event_consumer_async(name, handler, start_from)
+        )
+
+    async def register_event_consumer_async(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.register(name, handler, start_from)
+
+    def unregister_event_consumer(self, name: str) -> None:
+        """注销消费者（同步）；保留持久位点"""
+        self._ensure_running()
+        self._run_coroutine(self.unregister_event_consumer_async(name))
+
+    async def unregister_event_consumer_async(self, name: str) -> None:
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.unregister(name)
+
+    def reset_event_consumer(self, name: str, sequence: int) -> None:
+        """显式回退/前跳消费者位点（同步）"""
+        self._ensure_running()
+        self._run_coroutine(self.reset_event_consumer_async(name, sequence))
+
+    async def reset_event_consumer_async(
+            self, name: str, sequence: int
+    ) -> None:
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.reset(name, sequence)
 
     def list_tasks(
             self,

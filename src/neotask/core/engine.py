@@ -22,7 +22,10 @@ from neotask.common.constants import (
     DEFAULT_RUNNING_PERSIST_DELAY,
 )
 from neotask.common.logger import info, warning
-from neotask.common.exceptions import UnknownGroupError
+from neotask.common.exceptions import (
+    UnknownGroupError,
+    UnsupportedFeatureError,
+)
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
@@ -30,8 +33,10 @@ from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.monitor.metrics import MetricsCollector
 from neotask.models.config import (
+    EventStoreConfig,
     GroupLimit,
     StorageType,
+    coerce_event_store,
     coerce_group_limit,
     coerce_group_limits,
 )
@@ -97,6 +102,9 @@ class EngineConfig:
     event_overflow_policy: str = "drop"  # 队列满时策略，目前仅支持 drop
     event_slow_handler_threshold: float = 1.0  # 单回调耗时告警阈值（秒）
 
+    # 持久化事件（v1.6）：默认关闭；启用后与状态写入同事务
+    event_store: EventStoreConfig = field(default_factory=EventStoreConfig)
+
     # 锁配置
     lock_type: str = "memory"
 
@@ -117,10 +125,15 @@ class EngineConfig:
     def __post_init__(self) -> None:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
+        self.event_store = coerce_event_store(self.event_store)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
             raise ValueError("rate_limit_defer_interval must be > 0")
+        if self.event_store.enabled and self.running_persist_delay > 0:
+            raise ValueError(
+                "running_persist_delay must be 0 when event_store is enabled"
+            )
         if not self.node_id:
             import os
             import socket
@@ -169,6 +182,7 @@ class TaskEngine:
         # 基础设施
         self._task_repo: Optional[TaskRepository] = None
         self._queue_repo: Optional[QueueRepository] = None
+        self._event_repo = None
         self._checkpoint_repo = checkpoint_repo
         self._owns_checkpoint_repo = False
         self._executor: Optional[TaskExecutor] = None
@@ -210,6 +224,10 @@ class TaskEngine:
             self._checkpoint_repo, "ensure_ready"
         ):
             await self._checkpoint_repo.ensure_ready()
+        if self._event_repo is not None and hasattr(
+            self._event_repo, "ensure_ready"
+        ):
+            await self._event_repo.ensure_ready()
 
         # 2. 初始化事件总线
         self._event_bus = EventBus(
@@ -239,6 +257,8 @@ class TaskEngine:
             running_persist_delay=self.config.running_persist_delay,
             checkpoint_repo=self._checkpoint_repo,
             checkpoint_keep_versions=self.config.checkpoint_keep_versions,
+            durable_events=self.config.event_store.enabled,
+            node_id=self.config.node_id,
         )
 
         # 6. 初始化分发器
@@ -303,6 +323,18 @@ class TaskEngine:
         if self._checkpoint_repo is None and self.config.enable_checkpoint:
             self._checkpoint_repo = StorageFactory.create_checkpoint_repo(storage_config)
             self._owns_checkpoint_repo = True
+
+        if self.config.event_store.enabled:
+            if self.config.storage_type == StorageType.REDIS:
+                raise UnsupportedFeatureError(
+                    "atomic durable events", "redis"
+                )
+            self._event_repo = StorageFactory.create_event_repository(
+                storage_config,
+                self.config.event_store,
+                task_repo=self._task_repo,
+            )
+            self._task_repo.attach_event_repository(self._event_repo)
 
     async def _init_executor(self) -> None:
         """初始化执行器"""
@@ -429,6 +461,8 @@ class TaskEngine:
             await self._queue_repo.close()
         if self._checkpoint_repo is not None and hasattr(self._checkpoint_repo, 'close'):
             await self._checkpoint_repo.close()
+        if self._event_repo is not None and hasattr(self._event_repo, 'close'):
+            await self._event_repo.close()
         if self._owns_checkpoint_repo:
             self._checkpoint_repo = None
             self._owns_checkpoint_repo = False

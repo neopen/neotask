@@ -561,14 +561,16 @@ class TestSubmitBatchAtomic:
         original = task_repo.save_batch_if_absent_and_enqueue
         injected = False
 
-        async def racing_push(tasks, max_size, all_or_nothing=True):
+        async def racing_push(tasks, max_size, all_or_nothing=True, *, events=()):
             nonlocal injected
             if not injected:
                 injected = True
                 await pool.submit_async(
                     {"marker": "competitor"}, task_id="competitor-001"
                 )
-            return await original(tasks, max_size, all_or_nothing)
+            return await original(
+                tasks, max_size, all_or_nothing, events=events
+            )
 
         task_repo.save_batch_if_absent_and_enqueue = racing_push
         try:

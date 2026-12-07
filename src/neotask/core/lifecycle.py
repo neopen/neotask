@@ -36,6 +36,7 @@ from neotask.core.checkpoint import CHECKPOINT_DATA_KEY
 from neotask.core.future import FutureManager
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.event.bus import EventBus, TaskEvent
+from neotask.models.event import EventDraft
 from neotask.models.task import Task, TaskPriority, TaskStats, TaskStatus
 from neotask.storage.base import CheckpointRepository, TaskRepository
 from neotask.utils.async_utils import run_uninterruptibly
@@ -95,6 +96,8 @@ class TaskLifecycleManager:
             running_persist_delay: float = DEFAULT_RUNNING_PERSIST_DELAY,
             checkpoint_repo: Optional[CheckpointRepository] = None,
             checkpoint_keep_versions: int = 5,
+            durable_events: bool = False,
+            node_id: str = "",
     ):
         self._task_repo = task_repo
         self._event_bus = event_bus
@@ -127,6 +130,26 @@ class TaskLifecycleManager:
         self._checkpoint_keep_versions = max(0, int(checkpoint_keep_versions))
         self._enqueue_locks: Dict[int, asyncio.Lock] = {}
         self._enqueue_locks_guard = threading.Lock()
+        # v1.6 持久化事件：与状态写入同事务提交事件草稿
+        self._durable_events = durable_events
+        self._event_node_id = node_id
+        if durable_events and running_persist_delay > 0:
+            raise ValueError(
+                "running_persist_delay must be 0 when durable events are enabled"
+            )
+
+    def _event_drafts(
+            self,
+            event_type: str,
+            task_id: str,
+            data: Any = None,
+    ) -> Tuple[EventDraft, ...]:
+        """构造随状态写入提交的事件草稿；未启用时返回空元组"""
+        if not self._durable_events:
+            return ()
+        return (
+            EventDraft(event_type, task_id, data, node_id=self._event_node_id),
+        )
 
 
     async def create_task(
@@ -162,7 +185,12 @@ class TaskLifecycleManager:
             group=group,
         )
 
-        if not await self._task_repo.save_if_absent(task):
+        if not await self._task_repo.save_if_absent(
+                task,
+                events=self._event_drafts(
+                    EventType.CREATED, task_id, task.to_dict()
+                ),
+        ):
             raise TaskAlreadyExistsError(task_id)
 
         if self._cache_enabled:
@@ -207,9 +235,17 @@ class TaskLifecycleManager:
             group=group,
         )
 
-        queued = await self._task_repo.save_if_absent_and_enqueue(task, max_size)
+        created_data = task.to_dict()
+        created_events = self._event_drafts(
+            EventType.CREATED, task_id, created_data
+        )
+        queued = await self._task_repo.save_if_absent_and_enqueue(
+            task, max_size, events=created_events
+        )
         if queued is None:
-            if not await self._task_repo.save_if_absent(task):
+            if not await self._task_repo.save_if_absent(
+                    task, events=created_events
+            ):
                 raise TaskAlreadyExistsError(task_id)
             if push is None:
                 return task, None
@@ -219,7 +255,7 @@ class TaskLifecycleManager:
         task.restore_pending = bool(queued)
         self._cache_discard(task_id)
 
-        await self._emit_event(EventType.CREATED, task_id, task.to_dict())
+        await self._emit_event(EventType.CREATED, task_id, created_data)
 
         return task, queued
 
@@ -298,8 +334,20 @@ class TaskLifecycleManager:
             all_or_nothing: bool = True,
     ) -> Optional[Tuple[List[str], List[bool]]]:
         """优先由存储原子完成批量创建与入队；不支持时返回 None。"""
+        created_payloads = {
+            task.task_id: task.to_dict() for task in tasks
+        }
+        created_events = tuple(
+            draft
+            for task in tasks
+            for draft in self._event_drafts(
+                EventType.CREATED,
+                task.task_id,
+                created_payloads[task.task_id],
+            )
+        )
         outcome = await self._task_repo.save_batch_if_absent_and_enqueue(
-            tasks, max_size, all_or_nothing
+            tasks, max_size, all_or_nothing, events=created_events
         )
         if outcome is None:
             return None
@@ -310,7 +358,11 @@ class TaskLifecycleManager:
                 continue
             task.restore_pending = results[task.task_id]
             self._cache_discard(task.task_id)
-            await self._emit_event(EventType.CREATED, task.task_id, task.to_dict())
+            await self._emit_event(
+                EventType.CREATED,
+                task.task_id,
+                created_payloads[task.task_id],
+            )
         return saved_ids, queue_results
 
     async def mark_tasks_restorable(self, task_ids: List[str]) -> None:
@@ -334,7 +386,21 @@ class TaskLifecycleManager:
         if not tasks:
             return []
 
-        saved_ids = await self._task_repo.save_batch(tasks)
+        created_payloads = {
+            task.task_id: task.to_dict() for task in tasks
+        }
+        created_events = tuple(
+            draft
+            for task in tasks
+            for draft in self._event_drafts(
+                EventType.CREATED,
+                task.task_id,
+                created_payloads[task.task_id],
+            )
+        )
+        saved_ids = await self._task_repo.save_batch(
+            tasks, events=created_events
+        )
         saved_set = set(saved_ids)
 
         created: List[str] = []
@@ -343,7 +409,11 @@ class TaskLifecycleManager:
                 continue
             if self._cache_enabled:
                 self._cache_put(task.task_id, task)
-            await self._emit_event(EventType.CREATED, task.task_id, task.to_dict())
+            await self._emit_event(
+                EventType.CREATED,
+                task.task_id,
+                created_payloads[task.task_id],
+            )
             created.append(task.task_id)
 
         return created
@@ -460,8 +530,17 @@ class TaskLifecycleManager:
                 fields.append(key)
 
         # 只落库发生变化的字段，避免重写整条任务记录
+        event_data = {
+            "old_status": old_status.value,
+            "new_status": status.value,
+        }
         if not await self._task_repo.save_fields_if_status(
-                shadow, tuple(fields), old_status
+                shadow,
+                tuple(fields),
+                old_status,
+                events=self._event_drafts(
+                    EventType.STATUS_CHANGED, task_id, event_data
+                ),
         ):
             self._cache_discard(task_id)
             warning(
@@ -474,9 +553,7 @@ class TaskLifecycleManager:
             self._cache_put(task_id, shadow)
 
         await self._emit_event(
-            EventType.STATUS_CHANGED,
-            task_id,
-            {"old_status": old_status.value, "new_status": status.value}
+            EventType.STATUS_CHANGED, task_id, event_data
         )
 
         return True
@@ -1087,6 +1164,9 @@ class TaskLifecycleManager:
                     shadow,
                     ("status", "node_id", "started_at", "queue_wait_ms"),
                     TaskStatus.PENDING,
+                    events=self._event_drafts(
+                        EventType.STARTED, task_id, {"node_id": node_id}
+                    ),
                 )
             except Exception:
                 # 落库失败必须放弃本地 RUNNING：缓存里保持旧状态，任务被重新
@@ -1295,10 +1375,18 @@ class TaskLifecycleManager:
         }
         shadow.status = TaskStatus.WAITING
 
+        event_data = {
+            "old_status": TaskStatus.RUNNING.value,
+            "signal": signal,
+            "timeout_at": timeout_at,
+        }
         if not await self._task_repo.save_fields_if_status(
                 shadow,
                 ("status", "data", "node_id", "started_at", "queue_wait_ms"),
                 expected,
+                events=self._event_drafts(
+                    EventType.WAITING, task_id, event_data
+                ),
         ):
             self._cache_discard(task_id)
             warning(
@@ -1314,11 +1402,7 @@ class TaskLifecycleManager:
         await self._emit_event(
             EventType.WAITING,
             task_id,
-            {
-                "old_status": TaskStatus.RUNNING.value,
-                "signal": signal,
-                "timeout_at": timeout_at,
-            },
+            event_data,
         )
         return True
 
@@ -1377,8 +1461,14 @@ class TaskLifecycleManager:
         if await self.resume_from_checkpoint(shadow):
             fields.append("checkpoint_version")
 
+        event_data = {"signal": signal, "payload": payload}
         if not await self._task_repo.save_fields_if_status(
-                shadow, tuple(fields), TaskStatus.WAITING
+                shadow,
+                tuple(fields),
+                TaskStatus.WAITING,
+                events=self._event_drafts(
+                    EventType.SIGNAL_RECEIVED, task_id, event_data
+                ),
         ):
             # 其它实例已先一步唤醒（或已超时终结）该任务：本次 signal 不生效
             self._cache_discard(task_id)
@@ -1389,7 +1479,7 @@ class TaskLifecycleManager:
         await self._emit_event(
             EventType.SIGNAL_RECEIVED,
             task_id,
-            {"signal": signal, "payload": payload},
+            event_data,
         )
         return True
 
@@ -1413,7 +1503,14 @@ class TaskLifecycleManager:
         shadow.status = TaskStatus.WAITING
 
         if not await self._task_repo.save_fields_if_status(
-                shadow, ("status", "data"), TaskStatus.PENDING
+                shadow,
+                ("status", "data"),
+                TaskStatus.PENDING,
+                events=self._event_drafts(
+                    EventType.SIGNAL_REVERTED,
+                    task_id,
+                    {"old_status": TaskStatus.PENDING.value},
+                ),
         ):
             self._cache_discard(task_id)
             return False
@@ -1524,8 +1621,18 @@ class TaskLifecycleManager:
         # 成功完成即视为 100%，避免 UI 停留在最后一次业务上报的进度上。
         shadow.progress = 1.0
 
+        # 无成本时保持「data 直接是 result」的既有契约；有成本时包一层信封
+        event_data: Any = result
+        if cost:
+            event_data = {"result": result, "cost": cost}
+
         if not await self._task_repo.save_fields_if_status(
-                shadow, tuple(fields), expected
+                shadow,
+                tuple(fields),
+                expected,
+                events=self._event_drafts(
+                    EventType.COMPLETED, task_id, event_data
+                ),
         ):
             # 状态已被其它实例改写（取消/超时）：不再覆盖终态，也不通知等待者
             self._cache_discard(task_id)
@@ -1543,10 +1650,6 @@ class TaskLifecycleManager:
         # 通知等待者
         await self._future_manager.complete(task_id, result=result)
 
-        # 无成本时保持「data 直接是 result」的既有契约；有成本时包一层信封
-        event_data: Any = result
-        if cost:
-            event_data = {"result": result, "cost": cost}
         await self._emit_event(EventType.COMPLETED, task_id, event_data)
 
         if is_debug_enabled():
@@ -1619,8 +1722,19 @@ class TaskLifecycleManager:
             fields.extend(("estimated_cost", "cost_tracking"))
 
         shadow.fail(error, failure_reason)
+        event_data = {
+            "error": error,
+            "old_status": old_status.value,
+            "reason": shadow.failure_reason,
+            "cost": cost,
+        }
         if not await self._task_repo.save_fields_if_status(
-                shadow, tuple(fields), expected
+                shadow,
+                tuple(fields),
+                expected,
+                events=self._event_drafts(
+                    EventType.FAILED, task_id, event_data
+                ),
         ):
             # 超时扫描与 signal/完成并发时，先落库的一方生效，这里放弃终结
             self._cache_discard(task_id)
@@ -1641,12 +1755,7 @@ class TaskLifecycleManager:
         await self._emit_event(
             EventType.FAILED,
             task_id,
-            {
-                "error": error,
-                "old_status": old_status.value,
-                "reason": shadow.failure_reason,
-                "cost": cost,
-            }
+            event_data,
         )
 
         return True
@@ -1670,6 +1779,7 @@ class TaskLifecycleManager:
         expected = await self._running_origin(task_id, old_status)
         shadow = self._shadow_task(task)
         shadow.cancel()
+        event_data = {"old_status": old_status.value}
         if not await self._task_repo.save_fields_if_status(
                 shadow,
                 (
@@ -1677,6 +1787,9 @@ class TaskLifecycleManager:
                     "completed_at", "duration_ms",
                 ),
                 expected,
+                events=self._event_drafts(
+                    EventType.CANCELLED, task_id, event_data
+                ),
         ):
             self._cache_discard(task_id)
             warning(
@@ -1696,7 +1809,7 @@ class TaskLifecycleManager:
         await self._emit_event(
             EventType.CANCELLED,
             task_id,
-            {"old_status": old_status.value}
+            event_data,
         )
 
         return True
@@ -1728,8 +1841,18 @@ class TaskLifecycleManager:
         ]
         await self.resume_from_checkpoint(shadow)
 
+        event_data = {
+            "retry_count": shadow.retry_count,
+            "manual": True,
+            "old_status": old_status.value,
+        }
         if not await self._task_repo.save_fields_if_status(
-                shadow, tuple(fields), old_status
+                shadow,
+                tuple(fields),
+                old_status,
+                events=self._event_drafts(
+                    EventType.RETRY, task_id, event_data
+                ),
         ):
             # 终态被别人先重置（或已删除）时不再重复重试
             self._cache_discard(task_id)
@@ -1745,11 +1868,7 @@ class TaskLifecycleManager:
         await self._emit_event(
             EventType.RETRY,
             task_id,
-            {
-                "retry_count": shadow.retry_count,
-                "manual": True,
-                "old_status": old_status.value,
-            }
+            event_data,
         )
 
         debug(f"Task {task_id} reset to PENDING for manual retry")
@@ -1760,6 +1879,7 @@ class TaskLifecycleManager:
             task_id: str,
             retry_count: int,
             error: str,
+            max_retries: int = 0,
     ) -> bool:
         """自动重试前把 RUNNING 任务重置为 PENDING
 
@@ -1788,19 +1908,36 @@ class TaskLifecycleManager:
         if await self.resume_from_checkpoint(shadow):
             fields.extend(("data", "checkpoint_version"))
 
+        event_data = {
+            "error": error,
+            "retry_count": retry_count,
+            "max_retries": max_retries,
+            "old_status": TaskStatus.RUNNING.value,
+            "manual": False,
+        }
         if not await self._task_repo.save_fields_if_status(
-                shadow, tuple(fields), expected
+                shadow,
+                tuple(fields),
+                expected,
+                events=self._event_drafts(
+                    EventType.RETRY, task_id, event_data
+                ),
         ):
             self._cache_discard(task_id)
             return False
         if self._cache_enabled:
             self._cache_put(task_id, shadow)
+
+        await self._emit_event(EventType.RETRY, task_id, event_data)
         return True
 
     async def delete_task(self, task_id: str) -> bool:
         """删除任务"""
         await self._discard_deferred_running(task_id)
-        await self._task_repo.delete(task_id)
+        await self._task_repo.delete(
+            task_id,
+            events=self._event_drafts(EventType.DELETED, task_id),
+        )
         await self._delete_checkpoints([task_id])
         self._clear_progress_flush(task_id)
 

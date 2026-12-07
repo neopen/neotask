@@ -109,6 +109,7 @@ class TaskScheduler:
             checkpoint_keep_versions=self._config.checkpoint_keep_versions,
             waiting_timeout=self._config.waiting_timeout,
             waiting_scan_interval=self._config.waiting_scan_interval,
+            event_store=self._config.event_store,
         )
 
         self._pool = TaskPool(executor, pool_config, checkpoint_repo)

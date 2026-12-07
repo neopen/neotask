@@ -125,6 +125,20 @@ class TaskPool:
         if self._checkpoint_repo is None and self._config.enable_checkpoint:
             self._checkpoint_repo = StorageFactory.create_checkpoint_repo(self._storage_config)
 
+        # v1.6 持久化事件仓储：默认关闭；Redis 原子链路尚未接入，显式失败
+        self._event_repo = None
+        if self._config.event_store.enabled:
+            if self._config.storage_type == StorageType.REDIS:
+                raise UnsupportedFeatureError(
+                    "atomic durable events", "redis"
+                )
+            self._event_repo = StorageFactory.create_event_repository(
+                self._storage_config,
+                self._config.event_store,
+                task_repo=self._task_repo,
+            )
+            self._task_repo.attach_event_repository(self._event_repo)
+
         # Blackboard 仅支持内存后端
         self._context_store = (
             MemoryContextStore() if self._config.storage_type == StorageType.MEMORY else None
@@ -158,6 +172,8 @@ class TaskPool:
             running_persist_delay=self._config.running_persist_delay,
             checkpoint_repo=self._checkpoint_repo,
             checkpoint_keep_versions=self._config.checkpoint_keep_versions,
+            durable_events=self._config.event_store.enabled,
+            node_id=self._config.node_id,
         )
 
         # 初始化分发器
@@ -622,6 +638,10 @@ class TaskPool:
                     self._checkpoint_repo, "ensure_ready"
                 ):
                     await self._checkpoint_repo.ensure_ready()
+                if self._event_repo is not None and hasattr(
+                    self._event_repo, "ensure_ready"
+                ):
+                    await self._event_repo.ensure_ready()
                 # 启动核心组件
                 self._lifecycle.start_progress_flusher()
                 await self._event_bus.start()
@@ -822,6 +842,8 @@ class TaskPool:
             repos = [self._task_repo, self._queue_repo]
             if self._checkpoint_repo is not None:
                 repos.append(self._checkpoint_repo)
+            if self._event_repo is not None:
+                repos.append(self._event_repo)
             for repo in repos:
                 try:
                     await repo.close()

@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Optional, cast
 
-from neotask.common.constants import EventType
 from neotask.common.logger import debug, is_debug_enabled, warning, error
 from neotask.core.checkpoint import (
     CheckpointContext,
@@ -45,7 +44,7 @@ from neotask.core.signal import (
     reset_signal_waiter,
     set_signal_waiter,
 )
-from neotask.event.bus import EventBus, TaskEvent
+from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.models.config import GroupLimit
@@ -907,7 +906,8 @@ class WorkerPool:
 
             # 更新重试计数，重置状态为 PENDING（CAS：任务已被取消/完成时不再重试）
             if not await self._lifecycle.prepare_retry(
-                    task_id, new_retry_count, error_msg
+                    task_id, new_retry_count, error_msg,
+                    max_retries=self._max_retries,
             ):
                 warning(
                     f"Task {task_id} cannot be retried: "
@@ -947,18 +947,6 @@ class WorkerPool:
 
             if delay > 0:
                 self._mark_pending_retry(task_id)
-
-            # 发送重试事件
-            await self._event_bus.emit(TaskEvent(
-                EventType.RETRY,
-                task_id,
-                {
-                    "error": error_msg,
-                    "retry_count": new_retry_count,
-                    "max_retries": self._max_retries,
-                    "old_status": "running",
-                }
-            ))
         else:
             # 超过最大重试次数，标记为失败
             debug(f"Task {task_id} exceeded max retries ({self._max_retries}), marking as FAILED")

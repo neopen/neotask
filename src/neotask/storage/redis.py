@@ -13,7 +13,7 @@ See LICENSE File For Details.
 import time
 import json
 from datetime import datetime
-from typing import TYPE_CHECKING, List, Optional, Any, Tuple, Dict, Iterable
+from typing import TYPE_CHECKING, List, Optional, Any, Tuple, Dict, Iterable, Sequence
 
 from neotask.utils import redis_compat
 
@@ -32,7 +32,11 @@ except ImportError:  # pragma: no cover
     HAS_REDIS = False
 
 from neotask.common.constants import redis_key
-from neotask.common.exceptions import TaskAlreadyExistsError
+from neotask.common.exceptions import (
+    TaskAlreadyExistsError,
+    UnsupportedFeatureError,
+)
+from neotask.models.event import EventDraft
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.base import (
     CheckpointRecord,
@@ -40,6 +44,9 @@ from neotask.storage.base import (
     TaskRepository,
     QueueRepository,
     waiting_timeout_at,
+)
+from neotask.storage.redis_events import (
+    RedisEventRepository as RedisEventRepository,
 )
 
 #: 队列 zset 键：任务仓储的「创建即入队」原子脚本需要直接写入这两个键
@@ -698,6 +705,12 @@ class RedisTaskRepository(TaskRepository):
         return redis_key(f"task:{task_id}")
 
     @staticmethod
+    def _reject_events(events: Sequence[EventDraft]) -> None:
+        """Redis 任务脚本尚未嵌入事件写入；显式拒绝而不是静默降级"""
+        if events:
+            raise UnsupportedFeatureError("atomic durable events", "redis")
+
+    @staticmethod
     def _status_key(status: str) -> str:
         """状态索引键（统一根前缀 + status:<status>）"""
         return redis_key(f"status:{status}")
@@ -723,8 +736,14 @@ class RedisTaskRepository(TaskRepository):
             self._delete_script = client.register_script(_DELETE_LUA)
         return self._delete_script
 
-    async def save(self, task: Task) -> None:
+    async def save(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> None:
         """原子保存任务 JSON、状态索引、父子索引与到期索引。"""
+        self._reject_events(events)
         client = await self._get_client()
         if self._save_script is None:
             self._save_script = client.register_script(_SAVE_LUA)
@@ -753,8 +772,14 @@ class RedisTaskRepository(TaskRepository):
             ],
         )
 
-    async def save_if_absent(self, task: Task) -> bool:
+    async def save_if_absent(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """单条 Lua 完成「查重 + SET + SADD」，把新任务提交压到 1 次往返"""
+        self._reject_events(events)
         client = await self._get_client()
         script = self._save_if_absent_script
         if script is None:
@@ -784,7 +809,11 @@ class RedisTaskRepository(TaskRepository):
         return int(created) == 1
 
     async def save_if_absent_and_enqueue(
-            self, task: Task, max_size: int
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> Optional[bool]:
         """单条 Lua 完成「查重 → 容量校验 → 写任务 → 状态索引 → 入队」
 
@@ -796,6 +825,7 @@ class RedisTaskRepository(TaskRepository):
         Raises:
             TaskAlreadyExistsError: ``task_id`` 已存在
         """
+        self._reject_events(events)
         client = await self._get_client()
         script = self._submit_script
         if script is None:
@@ -837,8 +867,11 @@ class RedisTaskRepository(TaskRepository):
             tasks: List[Task],
             max_size: int,
             all_or_nothing: bool = True,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> Tuple[List[str], List[bool]]:
         """单条 Lua 原子完成批量创建、容量校验、恢复标记与入队。"""
+        self._reject_events(events)
         if not tasks:
             return [], []
         client = await self._get_client()
@@ -899,9 +932,15 @@ class RedisTaskRepository(TaskRepository):
         return int(outcome) == 1
 
     async def save_fields_if_status(
-            self, task: Task, fields: Iterable[str], expected
+            self,
+            task: Task,
+            fields: Iterable[str],
+            expected,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> bool:
         """状态 CAS：单条 Lua 合并请求字段并同步索引，保留并发写入的其它字段"""
+        self._reject_events(events)
         client = await self._get_client()
         script = self._cas_script
         if script is None:
@@ -932,12 +971,18 @@ class RedisTaskRepository(TaskRepository):
         )
         return int(outcome) == 1
 
-    async def save_batch(self, tasks: List[Task]) -> List[str]:
+    async def save_batch(
+            self,
+            tasks: List[Task],
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> List[str]:
         """批量保存任务：pipeline 内逐条原子查重写入。
 
         返回实际新增的 task_id；不能用 ``MGET`` 预查结果虚报成功，因为预查与
         写入之间其它实例可能插入同 ID。
         """
+        self._reject_events(events)
         if not tasks:
             return []
 
@@ -991,8 +1036,14 @@ class RedisTaskRepository(TaskRepository):
         task_dict = json.loads(data)
         return Task.from_dict(task_dict)
 
-    async def delete(self, task_id: str) -> bool:
+    async def delete(
+            self,
+            task_id: str,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """原子删除任务实体与全部派生索引（1 次往返）"""
+        self._reject_events(events)
         client = await self._get_client()
         script = self._get_delete_script(client)
         outcome = await script(

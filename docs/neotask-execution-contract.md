@@ -208,6 +208,7 @@ failed  → pending   （手动重试）
 - 1.x 事件总线是**进程内尽力而为**的发布订阅：单个消费协程按投递顺序处理，跨任务不保证全局顺序。
 - 同一任务的人工介入事件顺序固定为 `task.waiting` → `task.signal_received` → `task.started` → `task.completed`（或 `task.failed` / `task.cancelled`）；唤醒后入队失败时紧随 `task.signal_received` 发布 `task.signal_reverted`，任务保持 `waiting`。
 - 待处理队列默认不设上限；配置 `event_queue_max_size` 后按 `drop` 策略丢弃新事件并计数告警。因此 1.x 事件**不承诺不丢**。
+- 启用 v1.6 持久化事件后，可靠投递语义见 8.5；EventBus 本身仍按本节语义尽力而为。
 - 2.0 上报到控制面时由上报端与控制面共同保证可靠性，建议至少一次投递 + 控制面按
   `task_id` / `sandbox_id` / `execution_id` 与状态机幂等推进（见第 12 节）。
 
@@ -237,6 +238,35 @@ failed  → pending   （手动重试）
 
 事件名由 `neotask.EventType` 提供；仅启用沙箱时派发。事件不携带容器 ID、runtime 参数、
 Socket 或挂载路径。
+
+### 8.5 持久化事件（v1.6 规划）
+
+v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig.enabled`，默认关闭），
+用于重放、恢复与补偿。启用后：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `event_id` | string | `evt_{sequence}`，存储内唯一 |
+| `sequence` | int | 单节点全局单调递增，从 `1` 开始 |
+| `event_class` | string | `lifecycle`（生命周期）或 `progress`（进度），由 `event_type` 派生 |
+
+- 信封其余字段与 8.1 一致；`task_id` 必填，沙箱级事件不进入该存储。
+- 持久化的生命周期事件为 `created` / `started` / `completed` / `failed` / `cancelled` /
+  `retry` / `status_changed` / `waiting` / `signal_received` / `signal_reverted` /
+  `deleted`。`reclaimed` 与 `checkpointed` / `cost_reported` 在 v1.6 仍仅走 EventBus；
+  `progress` 由 `persist_progress` 显式开启。
+- 生命周期事件与对应的任务状态写入在**同一存储事务**内提交；事件写入失败（含容量拒绝）
+  时状态迁移一起失败。启用后要求 `running_persist_delay == 0`。
+- 投递语义为**至少一次**：消费者按持久位点串行处理，成功后才提交位点；进程在提交前
+  崩溃会重复投递，消费者须按 `event_id` 幂等。
+- 消费者失败按指数退避重试，超过 `delivery_max_attempts` 进入事件死信；死信容量满时
+  停止推进位点并背压，不静默丢弃。
+- 事件按 `lifecycle` / `progress` 两套保留策略清理；总量或单任务超限抛
+  `EventStoreFullError`；游标落在已清理区间抛 `EventCursorExpiredError`，不静默跳回最早事件。
+- EventBus 与持久化消费者相互独立，`TaskEvent` 与 `EventRecord` 不自动互转。
+- Memory 后端只保证进程内重放，重启即丢失，不构成崩溃恢复承诺。
+
+设计细节见 [单节点可靠事件与持久化 Outbox](./neotask-v1.6-reliable-events-design.md)。
 
 ---
 
@@ -385,6 +415,8 @@ v1.8 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts �
 
 - [ ] 只通过任务 JSON、`get_result()` 与事件消费数据，不直接读写 NeoTask 的存储表或 Redis 键。
 - [ ] 按 `task_id` 幂等推进状态，重复事件不产生二次副作用。
+- [ ] 启用持久化事件时按 `event_id` 幂等消费，以持久位点续读；游标过期时重新对齐起点，不静默跳过。
+- [ ] 事件死信满时按背压暂停消费者，不丢弃事件。
 - [ ] 沙箱与执行事件按 `sandbox_id` / `execution_id` + `lease_generation` 幂等，不按 `task_id` 推断。
 - [ ] 忽略不认识的字段；只在 `schema_version` 提升时调整解析。
 - [ ] 区分「业务失败（`failure_reason` 非空）」与「系统异常重试中」；`waiting_timeout` 是等待超时，不是业务失败。

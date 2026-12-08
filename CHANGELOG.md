@@ -6,6 +6,38 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.6.0](https://github.com/neopen/neotask/compare/v1.5.1...v1.6.0) (2026-12-08)
+
+
+### ✨ Features (新功能)
+
+* v1.6.0 单节点可靠持久化事件 ([#79](https://github.com/neopen/neotask/issues/79)) ([cf6a08b](https://github.com/neopen/neotask/commit/cf6a08b1837734870ef9ad903144cf8886e1ba86))
+* **event:** 生命周期事件与任务状态在同一事务/脚本内原子写入（Memory 共享锁、SQLite 单事务、Redis 单条 Lua），存储失败时状态迁移一起失败，不产生缺失或虚假事件
+* **redis:** 任务脚本内嵌事件写入（容量预检 → 状态写入 → 事件提交），解除“启用持久化事件即拒绝”的限制；无事件时剥离标记行，零分支开销
+* **lifecycle:** 可选的持久化进度事件（`persist_progress`）：按 1s 最小间隔节流、100% 强制写入，容量不足只记告警，不影响进度上报
+* **event:** 消费者位点持久化、指数退避重试、事件死信与背压；TaskPool/Engine 新增 `list_dead_letters` / `replay_dead_letter` / `purge_dead_letters`
+* **web:** 持久化事件只读接口 `GET /api/events`、`/api/events/{event_id}`、`GET /api/tasks/{id}/events` 与 SSE `/api/events/stream`（未启用 501、游标过期 409，不静默跳过）
+* **cli:** 新增 `neotask events` 命令，直读 SQLite/Redis 事件存储，支持任务/游标/类型过滤与 `--json` 输出
+* **monitor:** `get_metrics()` 新增 `event_store` 段：序号水位、`pruned_total`、`dead_letter_count`、消费者位点与 lag、投递成功/重试/死信计数
+
+### 🐛 Bug Fixes (问题修复)
+
+* **event:** Dispatcher 协程锁改为惰性创建，修复低版本 asyncio（Python 3.8）在无事件循环线程构造 `TaskPool(events)` 时抛 `RuntimeError` 的问题
+
+### ⚠️ 兼容性变更
+
+* 最低支持 Python 版本提升至 **3.10**（3.8/3.9 均已 EOL）；`requires-python` 与 classifiers 同步，CI 矩阵调整为 3.10 + 3.13
+
+### 🧪 Tests (测试)
+
+* 新增 Redis 任务脚本原子事件（14 例）、事件只读路由（18 例）、`neotask events` CLI（12 例）与崩溃重启重放验收（SQLite/Redis 各 2 例）
+* 三后端死信计数、Dispatcher 投递计数与 `event_store` 指标用例；崩溃重放用例改为按 `consumer_lag=0` 收敛等待，重复运行稳定
+
+### 📝 Documentation (文档更新)
+
+* 新增 `examples/26_reliable_events.py`：原子事件、进度节流、重试→死信→重放、重启续读
+* README 中英补充可靠事件能力与用法；执行契约 8.5 更新为已交付；路线图标记 v1.6 验收通过并记录功能/混沌/分布式/性能/突发验收数据
+
 ## [1.5.1](https://github.com/neopen/neotask/compare/v1.5.0...v1.5.1) (2026-12-06)
 
 

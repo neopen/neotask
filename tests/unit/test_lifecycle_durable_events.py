@@ -344,11 +344,14 @@ def test_task_pool_event_queries_require_enabled_config():
         asyncio.run(pool.list_task_events_async("missing"))
 
 
-def test_task_pool_rejects_redis_durable_events():
+def test_task_pool_wires_redis_durable_events():
+    from neotask.storage.redis import RedisEventRepository
+
     config = TaskPoolConfig.redis("redis://127.0.0.1:6379/12")
     config.event_store = EventStoreConfig(enabled=True)
-    with pytest.raises(UnsupportedFeatureError):
-        TaskPool(executor=lambda data: data, config=config)
+    pool = TaskPool(executor=lambda data: data, config=config)
+    assert isinstance(pool._event_repo, RedisEventRepository)
+    assert pool._task_repo.event_repository is pool._event_repo
 
 
 def test_task_pool_consumer_receives_lifecycle_events(tmp_path):

@@ -58,51 +58,92 @@ _EVENT_RETRY_DETAIL_PREFIX = redis_key("events:retry:detail:")
 _EVENT_DLQ_PREFIX = redis_key("events:dlq:")
 _EVENT_DLQ_DETAIL_PREFIX = redis_key("events:dlq:detail:")
 
-_EVENT_APPEND_LUA = """
-local max_total = tonumber(ARGV[1])
-local max_task = tonumber(ARGV[2])
-local overflow = ARGV[3] == '1'
-local task_prefix = ARGV[4]
-local meta_prefix = ARGV[5]
-local n = tonumber(ARGV[6])
+#: 事件写入函数库：接在任务脚本之前即可在同一脚本内完成「状态 + 事件」原子写入。
+#: ``__EV_KEY__`` / ``__EV_ARG__`` 由 :func:`build_event_script` 替换成实际基址，
+#: 事件键与事件参数都排在任务脚本自己的 KEYS / ARGV 之后。
+_EVENT_LIB_LUA = """
+local EV_KEY = __EV_KEY__
+local EV_ARG = __EV_ARG__
 
-local events = {}
-local base = 6
-for i = 1, n do
-    local b = base + (i - 1) * 5
-    events[i] = {
-        slot = tonumber(ARGV[b + 1]),
-        task_id = ARGV[b + 2],
-        template = ARGV[b + 3],
-        timestamp = tonumber(ARGV[b + 4]),
-        class = ARGV[b + 5],
-    }
+local function ev_parse()
+    local n = tonumber(ARGV[EV_ARG + 5])
+    local events = {}
+    for i = 1, n do
+        local b = EV_ARG + 5 + (i - 1) * 5
+        events[i] = {
+            slot = tonumber(ARGV[b + 1]),
+            task_id = ARGV[b + 2],
+            template = ARGV[b + 3],
+            timestamp = tonumber(ARGV[b + 4]),
+            class = ARGV[b + 5],
+        }
+    end
+    return events
 end
 
-local added = {}
-for i = 1, n do
-    local slot = events[i].slot
-    local task_key = KEYS[9 + (slot - 1) * 2]
-    local current = tonumber(redis.call('ZCARD', task_key) or '0')
-    added[slot] = (added[slot] or 0) + 1
-    if current + added[slot] > max_task then
-        return {-3, events[i].task_id}
+local function ev_capacity(events, allowed)
+    local max_total = tonumber(ARGV[EV_ARG])
+    local max_task = tonumber(ARGV[EV_ARG + 1])
+    local counts = {}
+    local order = {}
+    local kept = 0
+    for _, ev in ipairs(events) do
+        if allowed == nil or allowed[ev.task_id] then
+            local info = counts[ev.slot]
+            if info == nil then
+                info = {add = 0, task_id = ev.task_id}
+                counts[ev.slot] = info
+                order[#order + 1] = ev.slot
+            end
+            info.add = info.add + 1
+            kept = kept + 1
+        end
     end
+    if kept == 0 then
+        return nil, 0
+    end
+    for _, slot in ipairs(order) do
+        local info = counts[slot]
+        local current = tonumber(
+            redis.call('ZCARD', KEYS[EV_KEY + 8 + (slot - 1) * 2]) or '0'
+        )
+        if current + info.add > max_task then
+            return {-3, info.task_id}, kept
+        end
+    end
+    local total = tonumber(redis.call('GET', KEYS[EV_KEY + 1]) or '0')
+    if total + kept > max_total then
+        if ARGV[EV_ARG + 2] ~= '1' then
+            return {-2, total}, kept
+        end
+        local need = total + kept - max_total
+        local ids = redis.call('ZRANGE', KEYS[EV_KEY + 7], 0, need - 1)
+        if #ids < need then
+            return {-2, total}, kept
+        end
+        for _, event_id in ipairs(ids) do
+            if redis.call('HEXISTS', KEYS[EV_KEY + 3], event_id) == 0 then
+                return {-2, total}, kept
+            end
+        end
+    end
+    return nil, kept
 end
 
-local total = tonumber(redis.call('GET', KEYS[2]) or '0')
-if total + n > max_total then
-    if not overflow then
-        return {-2, total}
+local function ev_make_room(kept)
+    local max_total = tonumber(ARGV[EV_ARG])
+    local total = tonumber(redis.call('GET', KEYS[EV_KEY + 1]) or '0')
+    if total + kept <= max_total then
+        return nil
     end
-    local need = total + n - max_total
-    local ids = redis.call('ZRANGE', KEYS[8], 0, need - 1)
+    local need = total + kept - max_total
+    local ids = redis.call('ZRANGE', KEYS[EV_KEY + 7], 0, need - 1)
     if #ids < need then
         return {-2, total}
     end
     local removed = {}
     for i, event_id in ipairs(ids) do
-        local raw = redis.call('HGET', KEYS[4], event_id)
+        local raw = redis.call('HGET', KEYS[EV_KEY + 3], event_id)
         if not raw then
             return {-2, total}
         end
@@ -114,15 +155,17 @@ if total + n > max_total then
             class = decoded.event_class,
         }
     end
+    local task_prefix = ARGV[EV_ARG + 3]
+    local meta_prefix = ARGV[EV_ARG + 4]
     local max_removed = 0
     for _, item in ipairs(removed) do
-        redis.call('HDEL', KEYS[4], item.id)
-        redis.call('ZREM', KEYS[5], item.id)
-        redis.call('ZREM', KEYS[8], item.id)
+        redis.call('HDEL', KEYS[EV_KEY + 3], item.id)
+        redis.call('ZREM', KEYS[EV_KEY + 4], item.id)
+        redis.call('ZREM', KEYS[EV_KEY + 7], item.id)
         if item.class == 'progress' then
-            redis.call('ZREM', KEYS[7], item.id)
+            redis.call('ZREM', KEYS[EV_KEY + 6], item.id)
         else
-            redis.call('ZREM', KEYS[6], item.id)
+            redis.call('ZREM', KEYS[EV_KEY + 5], item.id)
         end
         redis.call('ZREM', task_prefix .. item.task_id, item.id)
         local meta = meta_prefix .. item.task_id
@@ -136,48 +179,101 @@ if total + n > max_total then
             max_removed = item.seq
         end
     end
-    total = total - #removed
     if max_removed > 0 then
         local global_pruned = tonumber(
-            redis.call('GET', KEYS[3]) or '0'
+            redis.call('GET', KEYS[EV_KEY + 2]) or '0'
         )
         if max_removed > global_pruned then
-            redis.call('SET', KEYS[3], max_removed)
+            redis.call('SET', KEYS[EV_KEY + 2], max_removed)
         end
     end
-    if total + n > max_total then
+    if total - #removed + kept > max_total then
         return {-2, total}
     end
+    return nil
 end
 
-local last = redis.call('INCRBY', KEYS[1], n)
-local start = last - n + 1
-local result = {}
-for i = 1, n do
-    local seq = start + i - 1
-    local event_id = 'evt_' .. seq
-    local ev = events[i]
-    local body = '{"event_id":"evt_' .. seq .. '","sequence":' .. seq ..
-        ',' .. string.sub(ev.template, 2)
-    redis.call('HSET', KEYS[4], event_id, body)
-    redis.call('ZADD', KEYS[5], seq, event_id)
-    if ev.class == 'progress' then
-        redis.call('ZADD', KEYS[7], ev.timestamp, event_id)
-    else
-        redis.call('ZADD', KEYS[6], ev.timestamp, event_id)
-        redis.call('ZADD', KEYS[8], seq, event_id)
+local function ev_append(events, allowed)
+    local err, kept = ev_capacity(events, allowed)
+    if err then
+        return err, nil
     end
-    local task_key = KEYS[9 + (ev.slot - 1) * 2]
-    local meta_key = KEYS[10 + (ev.slot - 1) * 2]
-    redis.call('ZADD', task_key, seq, event_id)
-    if redis.call('HEXISTS', meta_key, 'last_pruned_sequence') == 0 then
-        redis.call('HSET', meta_key, 'last_pruned_sequence', 0)
+    if kept == 0 then
+        return nil, {}
     end
-    result[i] = seq
+    local room_err = ev_make_room(kept)
+    if room_err then
+        return room_err, nil
+    end
+    local total = tonumber(redis.call('GET', KEYS[EV_KEY + 1]) or '0')
+    local last = redis.call('INCRBY', KEYS[EV_KEY], kept)
+    local start = last - kept + 1
+    local sequences = {}
+    local index = 0
+    for _, ev in ipairs(events) do
+        if allowed == nil or allowed[ev.task_id] then
+            index = index + 1
+            local seq = start + index - 1
+            local event_id = 'evt_' .. seq
+            local body = '{"event_id":"evt_' .. seq .. '","sequence":' .. seq ..
+                ',' .. string.sub(ev.template, 2)
+            redis.call('HSET', KEYS[EV_KEY + 3], event_id, body)
+            redis.call('ZADD', KEYS[EV_KEY + 4], seq, event_id)
+            if ev.class == 'progress' then
+                redis.call('ZADD', KEYS[EV_KEY + 6], ev.timestamp, event_id)
+            else
+                redis.call('ZADD', KEYS[EV_KEY + 5], ev.timestamp, event_id)
+                redis.call('ZADD', KEYS[EV_KEY + 7], seq, event_id)
+            end
+            redis.call(
+                'ZADD', KEYS[EV_KEY + 8 + (ev.slot - 1) * 2], seq, event_id
+            )
+            local meta_key = KEYS[EV_KEY + 9 + (ev.slot - 1) * 2]
+            if redis.call('HEXISTS', meta_key, 'last_pruned_sequence') == 0 then
+                redis.call('HSET', meta_key, 'last_pruned_sequence', 0)
+            end
+            sequences[index] = seq
+        end
+    end
+    redis.call('SET', KEYS[EV_KEY + 1], total + kept)
+    return nil, sequences
 end
-redis.call('SET', KEYS[2], total + n)
-return result
+
+local function ev_precheck(allowed)
+    local err = ev_capacity(ev_parse(), allowed)
+    return err
+end
+
+local function ev_commit(allowed)
+    local err = ev_append(ev_parse(), allowed)
+    return err
+end
 """
+
+
+def build_event_script(task_lua: str, key_count: int, arg_count: int) -> str:
+    """把事件函数库接到 ``task_lua`` 之前，得到「任务写入 + 事件追加」原子脚本
+
+    Args:
+        task_lua: 任务脚本正文（事件键/参数排在它自己的 KEYS / ARGV 之后）
+        key_count: 任务脚本自身占用的 KEYS 数量
+        arg_count: 任务脚本自身占用的 ARGV 数量
+    """
+    return (
+        _EVENT_LIB_LUA
+        .replace("__EV_KEY__", str(key_count + 1))
+        .replace("__EV_ARG__", str(arg_count + 1))
+        + task_lua
+    )
+
+
+_EVENT_APPEND_LUA = build_event_script("""
+local err, sequences = ev_append(ev_parse(), nil)
+if err then
+    return err
+end
+return sequences
+""", 0, 0)
 
 _EVENT_REMOVE_LUA = """
 local task_prefix = ARGV[1]
@@ -375,17 +471,35 @@ class RedisEventRepository(EventRepository):
             script = client.register_script(_EVENT_APPEND_LUA)
             self._append_script = script
 
-        slots: Dict[str, int] = {}
-        task_keys: List[str] = []
-        for draft in items:
-            if draft.task_id not in slots:
-                slots[draft.task_id] = len(slots) + 1
-                task_keys.extend([
-                    _EVENT_TASK_PREFIX + draft.task_id,
-                    _EVENT_TASKMETA_PREFIX + draft.task_id,
-                ])
+        raw = await script(
+            keys=self.build_event_keys(items),
+            args=self.build_event_args(items),
+        )
+        self.check_append_result(raw)
+        sequences = [int(value) for value in raw]
+        return [
+            draft.to_record(sequence).clone()
+            for draft, sequence in zip(items, sequences)
+        ]
 
-        keys = [
+    def build_event_keys(self, drafts: Sequence[EventDraft]) -> List[str]:
+        """事件脚本的 KEYS 段：8 个全局键 + 每个任务一组索引键。
+
+        任务脚本接入事件时把这一段排在自身 KEYS 之后；槽位编号与
+        :meth:`build_event_args` 保持一致（按 ``task_id`` 首次出现顺序）。
+        """
+        items = self._validate_drafts(drafts)
+        task_keys: List[str] = []
+        seen: set = set()
+        for draft in items:
+            if draft.task_id in seen:
+                continue
+            seen.add(draft.task_id)
+            task_keys.extend([
+                _EVENT_TASK_PREFIX + draft.task_id,
+                _EVENT_TASKMETA_PREFIX + draft.task_id,
+            ])
+        return [
             _EVENT_SEQUENCE_KEY,
             _EVENT_COUNT_KEY,
             _EVENT_PRUNED_KEY,
@@ -396,6 +510,11 @@ class RedisEventRepository(EventRepository):
             _EVENT_LIFECYCLE_SEQ_KEY,
             *task_keys,
         ]
+
+    def build_event_args(self, drafts: Sequence[EventDraft]) -> List[Any]:
+        """事件脚本的 ARGV 段：容量参数 + 每条事件的槽位、模板与时间戳。"""
+        items = self._validate_drafts(drafts)
+        slots: Dict[str, int] = {}
         args: List[Any] = [
             self.config.max_total_events,
             self.config.max_events_per_task,
@@ -405,6 +524,7 @@ class RedisEventRepository(EventRepository):
             len(items),
         ]
         for draft in items:
+            slot = slots.setdefault(draft.task_id, len(slots) + 1)
             template = {
                 "event_type": draft.event_type,
                 "task_id": draft.task_id,
@@ -415,27 +535,26 @@ class RedisEventRepository(EventRepository):
                 "event_class": event_class_for(draft.event_type),
             }
             args.extend([
-                slots[draft.task_id],
+                slot,
                 draft.task_id,
                 json.dumps(template, ensure_ascii=False, default=str),
                 draft.timestamp,
                 event_class_for(draft.event_type),
             ])
+        return args
 
-        raw = await script(keys=keys, args=args)
-        if raw and isinstance(raw, list) and raw and raw[0] == -2:
+    def check_append_result(self, raw: Any) -> None:
+        """脚本返回容量错误码时抛 :class:`EventStoreFullError`"""
+        if not isinstance(raw, list) or not raw:
+            return
+        if raw[0] == -2:
             raise EventStoreFullError("total", self.config.max_total_events)
-        if raw and isinstance(raw, list) and raw and raw[0] == -3:
+        if raw[0] == -3:
             raise EventStoreFullError(
                 "task",
                 self.config.max_events_per_task,
                 task_id=str(raw[1]),
             )
-        sequences = [int(value) for value in raw]
-        return [
-            draft.to_record(sequence).clone()
-            for draft, sequence in zip(items, sequences)
-        ]
 
     async def list_by_task(
             self,

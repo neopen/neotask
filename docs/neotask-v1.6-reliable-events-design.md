@@ -508,9 +508,15 @@ CREATE TABLE IF NOT EXISTS event_dead_letters (
   跨越多个事务且最终结果取决于队列容量；v1.6 不把 `reclaimed` 写入持久化事件，
   继续只发 EventBus。待后续提供“状态重置 + 入队”原子接口后再持久化，避免写出
   “action=requeued 但实际已失败”的错误历史。
-- **当前接入状态**：Memory（共享 RLock）与 SQLite（同一 `run_transaction`）已完成
-  生命周期原子接入；Redis 任务脚本尚未嵌入事件片段，启用事件后启动即抛
-  `UnsupportedFeatureError`，不会静默退化为非原子写入，待 Redis 原子链路补齐。
+- **当前接入状态**：Memory（共享 RLock）、SQLite（同一 `run_transaction`）与 Redis
+  （同一条 Lua）均已完成生命周期原子接入。Redis 侧把事件函数库前置到任务脚本之前，
+  事件键与事件参数排在任务脚本自身的 `KEYS` / `ARGV` 之后：
+  - 脚本先做事件容量校验（总量、单任务、裁剪可行性），再执行任务写入，最后提交事件，
+    校验失败时任务写入尚未发生，因此不会出现“状态已变但事件不存在”。
+  - 判定点之后的写入才带事件：`save_if_absent` 查重命中、CAS 状态不符、`delete` 实体不存在
+    时直接返回，不校验也不写事件。
+  - 批量路径只为实际新增的任务写事件（`allowed` 表过滤），容量不足时整批不写入。
+  - 无事件时仍走原有纯任务脚本，零额外开销。
 
 ### 4.5 查询与重放
 

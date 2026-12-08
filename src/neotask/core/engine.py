@@ -328,10 +328,6 @@ class TaskEngine:
             self._owns_checkpoint_repo = True
 
         if self.config.event_store.enabled:
-            if self.config.storage_type == StorageType.REDIS:
-                raise UnsupportedFeatureError(
-                    "atomic durable events", "redis"
-                )
             self._event_repo = StorageFactory.create_event_repository(
                 storage_config,
                 self.config.event_store,

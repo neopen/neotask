@@ -47,6 +47,7 @@ from neotask.storage.base import (
 )
 from neotask.storage.redis_events import (
     RedisEventRepository as RedisEventRepository,
+    build_event_script,
 )
 
 #: 队列 zset 键：任务仓储的「创建即入队」原子脚本需要直接写入这两个键
@@ -121,11 +122,63 @@ def _created_index_score(task_dict: Dict[str, Any]) -> float:
     return -created_at if created_at is not None else 0.0
 
 
+#: 事件接入标记：任务脚本正文里的独立注释行。纯任务脚本剔除这些行，事件版
+#: 脚本替换成真正的 Lua 调用——事件容量校验必须在任何写入之前完成，
+#: 否则容量失败时任务已写入且无法回滚。
+_EV_PRECHECK = "--EV:PRECHECK"
+_EV_PRECHECK_FILTERED = "--EV:PRECHECK:FILTERED"
+_EV_COMMIT = "--EV:COMMIT"
+_EV_COMMIT_FILTERED = "--EV:COMMIT:FILTERED"
+
+_EVENT_PRECHECK_LUA = (
+    "local ev_err = ev_precheck(nil)\n"
+    "if ev_err then\n"
+    "    return ev_err\n"
+    "end"
+)
+_EVENT_PRECHECK_FILTERED_LUA = (
+    "local ev_err = ev_precheck(allowed)\n"
+    "if ev_err then\n"
+    "    return ev_err\n"
+    "end"
+)
+_EVENT_COMMIT_LUA = (
+    "local ev_commit_err = ev_commit(nil)\n"
+    "if ev_commit_err then\n"
+    "    return ev_commit_err\n"
+    "end"
+)
+_EVENT_COMMIT_FILTERED_LUA = (
+    "local ev_commit_err = ev_commit(allowed)\n"
+    "if ev_commit_err then\n"
+    "    return ev_commit_err\n"
+    "end"
+)
+
+
+def _plain_script(body: str) -> str:
+    """剔除事件接入标记，得到不带事件的纯任务脚本"""
+    return "\n".join(
+        line for line in body.splitlines()
+        if not line.strip().startswith("--EV:")
+    )
+
+
+def _event_script(body: str, key_count: int, arg_count: int) -> str:
+    """把事件接入标记替换成 Lua 调用，并前置事件函数库"""
+    text = body.replace(_EV_PRECHECK_FILTERED, _EVENT_PRECHECK_FILTERED_LUA)
+    text = text.replace(_EV_PRECHECK, _EVENT_PRECHECK_LUA)
+    text = text.replace(_EV_COMMIT_FILTERED, _EVENT_COMMIT_FILTERED_LUA)
+    text = text.replace(_EV_COMMIT, _EVENT_COMMIT_LUA)
+    return build_event_script(text, key_count, arg_count)
+
+
 #: 新任务写入脚本：任务键不存在时写 JSON 并加入状态索引（原子，1 次往返）
-_SAVE_IF_ABSENT_LUA = """
+_SAVE_IF_ABSENT_LUA_BODY = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
     return 0
 end
+--EV:PRECHECK
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('SADD', KEYS[2], ARGV[2])
 if ARGV[3] ~= '' then
@@ -142,10 +195,12 @@ else
     redis.call('ZADD', KEYS[5], ARGV[5], ARGV[2])
 end
 redis.call('ZADD', KEYS[6], ARGV[6], ARGV[2])
+--EV:COMMIT
 return 1
 """
 
-_SAVE_LUA = """
+_SAVE_LUA_BODY = """
+--EV:PRECHECK
 local raw = redis.call('GET', KEYS[1])
 if raw then
     local ok, current = pcall(cjson.decode, raw)
@@ -179,15 +234,17 @@ else
     redis.call('ZADD', KEYS[5], ARGV[6], ARGV[2])
 end
 redis.call('ZADD', KEYS[8], ARGV[7], ARGV[2])
+--EV:COMMIT
 return 1
 """
 
 #: 提交脚本：查重 → 容量校验 → 写任务 → 状态索引 → 入队（整条提交 1 次往返）
 #: 返回 -1 已存在 / 0 队列已满（任务仍写入，交由调用方标记失败）/ 1 成功
-_SUBMIT_LUA = """
+_SUBMIT_LUA_BODY = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
     return -1
 end
+--EV:PRECHECK
 local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
 local limit = tonumber(ARGV[3])
 local queued = 0
@@ -223,10 +280,11 @@ else
     redis.call('ZADD', KEYS[7], ARGV[7], ARGV[2])
 end
 redis.call('ZADD', KEYS[8], ARGV[8], ARGV[2])
+--EV:COMMIT
 return queued
 """
 
-_SUBMIT_BATCH_LUA = """
+_SUBMIT_BATCH_LUA_BODY = """
 local prefix = ARGV[5]
 local tasks = cjson.decode(ARGV[4])
 local scores = cjson.decode(ARGV[6])
@@ -247,6 +305,11 @@ for _, task in ipairs(tasks) do
         end
     end
 end
+local allowed = {}
+for _, task in ipairs(saved) do
+    allowed[task['task_id']] = true
+end
+--EV:PRECHECK:FILTERED
 local accepted = {}
 if ARGV[3] == '1' and size + additions > tonumber(ARGV[1]) then
     for _, task in ipairs(saved) do accepted[task['task_id']] = false end
@@ -274,8 +337,60 @@ for _, task in ipairs(saved) do
     ids[#ids + 1] = task_id
     results[#results + 1] = ok
 end
+--EV:COMMIT:FILTERED
 return cjson.encode({ids, results})
 """
+
+#: 带事件的批量保存：先查重并校验事件容量，再统一写入，最后提交事件。
+#: 容量不足时整批不写入，与 Memory / SQLite 的整批回滚语义一致。
+#: KEYS: 1=终态过期索引 2=等待超时索引 3=创建时间索引
+#: ARGV: 1=任务键前缀 2=状态索引前缀 3=父子索引前缀 4=任务数组 JSON
+_SAVE_BATCH_LUA_BODY = """
+local task_prefix = ARGV[1]
+local status_prefix = ARGV[2]
+local parent_prefix = ARGV[3]
+local tasks = cjson.decode(ARGV[4])
+local saved = {}
+local allowed = {}
+for _, task in ipairs(tasks) do
+    local task_id = task['task_id']
+    if not allowed[task_id] and redis.call('EXISTS', task_prefix .. task_id) == 0 then
+        allowed[task_id] = true
+        saved[#saved + 1] = task
+    end
+end
+--EV:PRECHECK:FILTERED
+for _, task in ipairs(saved) do
+    local task_id = task['task_id']
+    redis.call('SET', task_prefix .. task_id, task['payload'])
+    redis.call('SADD', status_prefix .. task['status'], task_id)
+    if task['parent'] ~= '' then
+        redis.call('SADD', parent_prefix .. task['parent'], task_id)
+    end
+    if task['expiry'] == '' then
+        redis.call('ZREM', KEYS[1], task_id)
+    else
+        redis.call('ZADD', KEYS[1], task['expiry'], task_id)
+    end
+    if task['timeout'] == '' then
+        redis.call('ZREM', KEYS[2], task_id)
+    else
+        redis.call('ZADD', KEYS[2], task['timeout'], task_id)
+    end
+    redis.call('ZADD', KEYS[3], task['created'], task_id)
+end
+--EV:COMMIT:FILTERED
+local ids = {}
+for i, task in ipairs(saved) do
+    ids[i] = task['task_id']
+end
+return cjson.encode(ids)
+"""
+
+_SAVE_IF_ABSENT_LUA = _plain_script(_SAVE_IF_ABSENT_LUA_BODY)
+_SAVE_LUA = _plain_script(_SAVE_LUA_BODY)
+_SUBMIT_LUA = _plain_script(_SUBMIT_LUA_BODY)
+_SUBMIT_BATCH_LUA = _plain_script(_SUBMIT_BATCH_LUA_BODY)
 
 #: 显式入队：在同一 Lua 中更新恢复标记并写入队列。
 #: KEYS: 1=任务 2=即时队列 3=延迟队列 4=延迟优先级
@@ -327,7 +442,7 @@ return 1
 #:       6=创建时间索引
 #: ARGV: 1=task_id 2=状态白名单（形如 ``|a|b|``，空串表示无条件删除）
 #: 返回 1 已删除 / 0 实体不存在 / -1 实体保留（状态不在白名单，仅摘出过期索引）
-_DELETE_LUA = """
+_DELETE_LUA_BODY = """
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     redis.call('ZREM', KEYS[2], ARGV[1])
@@ -347,6 +462,10 @@ if decoded_ok and type(current) == 'table' then
             return -1
         end
     end
+end
+--EV:PRECHECK
+if decoded_ok and type(current) == 'table' then
+    local status = current['status']
     if status then
         redis.call('SREM', KEYS[3] .. tostring(status), ARGV[1])
     end
@@ -359,8 +478,11 @@ redis.call('DEL', KEYS[1])
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('ZREM', KEYS[5], ARGV[1])
 redis.call('ZREM', KEYS[6], ARGV[1])
+--EV:COMMIT
 return 1
 """
+
+_DELETE_LUA = _plain_script(_DELETE_LUA_BODY)
 
 #: 状态 CAS 脚本：GET → 比较 status → SET → 状态索引 / 父子索引 / 终态过期索引 / 等待超时索引
 #: 返回 0 表示任务不存在或状态已被其它实例改写，1 表示本次转换生效
@@ -471,7 +593,7 @@ local function waiting_timeout(current)
 end
 """
 
-_CAS_FIELDS_LUA = _DERIVED_INDEX_LUA + """
+_CAS_FIELDS_LUA_BODY = _DERIVED_INDEX_LUA + """
 local raw = redis.call('GET', KEYS[1])
 if not raw then
     return 0
@@ -508,6 +630,7 @@ for _, field in ipairs(fields) do
     end
     current[field] = patch[field]
 end
+--EV:PRECHECK
 redis.call('SET', KEYS[1], cjson.encode(current))
 redis.call('SADD', KEYS[2], ARGV[2])
 if ARGV[4] ~= ARGV[3] then
@@ -537,8 +660,11 @@ if timeout_changed then
         redis.call('ZREM', KEYS[6], ARGV[2])
     end
 end
+--EV:COMMIT
 return 1
 """
+
+_CAS_FIELDS_LUA = _plain_script(_CAS_FIELDS_LUA_BODY)
 
 
 _UPDATE_FIELDS_LUA = _DERIVED_INDEX_LUA + """
@@ -641,6 +767,8 @@ class RedisTaskRepository(TaskRepository):
         self._update_fields_script: Optional[Any] = None
         self._delete_script: Optional[Any] = None
         self._expiry_key = _TERMINAL_EXPIRY_KEY
+        #: 事件版脚本缓存：key 为脚本名，避免每次写入都重新注册
+        self._event_scripts: Dict[str, Any] = {}
 
 
     async def _get_client(self) -> Any:
@@ -704,11 +832,40 @@ class RedisTaskRepository(TaskRepository):
         """任务数据键（统一根前缀 + task:<task_id>）"""
         return redis_key(f"task:{task_id}")
 
-    @staticmethod
-    def _reject_events(events: Sequence[EventDraft]) -> None:
-        """Redis 任务脚本尚未嵌入事件写入；显式拒绝而不是静默降级"""
-        if events:
-            raise UnsupportedFeatureError("atomic durable events", "redis")
+    def _event_section(
+            self,
+            events: Sequence[EventDraft],
+    ) -> Tuple[List[str], List[Any], Any]:
+        """事件键、事件参数与事件仓储；键与参数排在任务脚本自己的 KEYS / ARGV 之后"""
+        repository = self.event_repository
+        if repository is None:
+            raise RuntimeError(
+                "durable events requested but no event repository is attached"
+            )
+        if not isinstance(repository, RedisEventRepository):
+            raise UnsupportedFeatureError(
+                "atomic durable events", type(repository).__name__
+            )
+        return (
+            repository.build_event_keys(events),
+            repository.build_event_args(events),
+            repository,
+        )
+
+    def _get_event_script(
+            self,
+            client: Any,
+            name: str,
+            body: str,
+            key_count: int,
+            arg_count: int,
+    ) -> Any:
+        """按名字缓存事件版任务脚本"""
+        script = self._event_scripts.get(name)
+        if script is None:
+            script = client.register_script(_event_script(body, key_count, arg_count))
+            self._event_scripts[name] = script
+        return script
 
     @staticmethod
     def _status_key(status: str) -> str:
@@ -743,34 +900,40 @@ class RedisTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
     ) -> None:
         """原子保存任务 JSON、状态索引、父子索引与到期索引。"""
-        self._reject_events(events)
         client = await self._get_client()
-        if self._save_script is None:
-            self._save_script = client.register_script(_SAVE_LUA)
         task_dict = task.to_dict()
         score = _expiry_score(task_dict)
         timeout_at = waiting_timeout_at(task)
-        await self._save_script(
-            keys=[
-                self._task_key(task.task_id),
-                self._status_key(task.status.value),
-                self._parent_key(task.parent_task_id or "_none_"),
-                self._expiry_key,
-                _SIGNAL_TIMEOUT_KEY,
-                redis_key("status:"),
-                redis_key("parent:"),
-                _CREATED_INDEX_KEY,
-            ],
-            args=[
-                json.dumps(task_dict, default=str),
-                task.task_id,
-                task.status.value,
-                task.parent_task_id or "",
-                "" if score is None else score,
-                "" if timeout_at is None else timeout_at,
-                _created_index_score(task_dict),
-            ],
-        )
+        keys = [
+            self._task_key(task.task_id),
+            self._status_key(task.status.value),
+            self._parent_key(task.parent_task_id or "_none_"),
+            self._expiry_key,
+            _SIGNAL_TIMEOUT_KEY,
+            redis_key("status:"),
+            redis_key("parent:"),
+            _CREATED_INDEX_KEY,
+        ]
+        args: List[Any] = [
+            json.dumps(task_dict, default=str),
+            task.task_id,
+            task.status.value,
+            task.parent_task_id or "",
+            "" if score is None else score,
+            "" if timeout_at is None else timeout_at,
+            _created_index_score(task_dict),
+        ]
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client, "save", _SAVE_LUA_BODY, len(keys), len(args)
+            )
+            outcome = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
+            event_repo.check_append_result(outcome)
+            return
+        if self._save_script is None:
+            self._save_script = client.register_script(_SAVE_LUA)
+        await self._save_script(keys=keys, args=args)
 
     async def save_if_absent(
             self,
@@ -779,33 +942,39 @@ class RedisTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
     ) -> bool:
         """单条 Lua 完成「查重 + SET + SADD」，把新任务提交压到 1 次往返"""
-        self._reject_events(events)
         client = await self._get_client()
+        task_dict = task.to_dict()
+        score = _expiry_score(task_dict)
+        timeout_at = waiting_timeout_at(task)
+        keys = [
+            self._task_key(task.task_id),
+            self._status_key(task.status.value),
+            self._parent_key(task.parent_task_id or "_none_"),
+            self._expiry_key,
+            _SIGNAL_TIMEOUT_KEY,
+            _CREATED_INDEX_KEY,
+        ]
+        args: List[Any] = [
+            json.dumps(task_dict, default=str),
+            task.task_id,
+            task.parent_task_id or "",
+            "" if score is None else score,
+            "" if timeout_at is None else timeout_at,
+            _created_index_score(task_dict),
+        ]
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client, "save_if_absent", _SAVE_IF_ABSENT_LUA_BODY, len(keys), len(args)
+            )
+            outcome = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
+            event_repo.check_append_result(outcome)
+            return int(outcome) == 1
         script = self._save_if_absent_script
         if script is None:
             script = client.register_script(_SAVE_IF_ABSENT_LUA)
             self._save_if_absent_script = script
-        task_dict = task.to_dict()
-        score = _expiry_score(task_dict)
-        timeout_at = waiting_timeout_at(task)
-        created = await script(
-            keys=[
-                self._task_key(task.task_id),
-                self._status_key(task.status.value),
-                self._parent_key(task.parent_task_id or "_none_"),
-                self._expiry_key,
-                _SIGNAL_TIMEOUT_KEY,
-                _CREATED_INDEX_KEY,
-            ],
-            args=[
-                json.dumps(task_dict, default=str),
-                task.task_id,
-                task.parent_task_id or "",
-                "" if score is None else score,
-                "" if timeout_at is None else timeout_at,
-                _created_index_score(task_dict),
-            ],
-        )
+        created = await script(keys=keys, args=args)
         return int(created) == 1
 
     async def save_if_absent_and_enqueue(
@@ -825,38 +994,43 @@ class RedisTaskRepository(TaskRepository):
         Raises:
             TaskAlreadyExistsError: ``task_id`` 已存在
         """
-        self._reject_events(events)
         client = await self._get_client()
-        script = self._submit_script
-        if script is None:
-            script = client.register_script(_SUBMIT_LUA)
-            self._submit_script = script
-
         task_dict = task.to_dict()
         score = _expiry_score(task_dict)
         timeout_at = waiting_timeout_at(task)
-        outcome = await script(
-            keys=[
-                self._task_key(task.task_id),
-                self._status_key(task.status.value),
-                _QUEUE_PRIORITY_KEY,
-                _QUEUE_DELAYED_KEY,
-                self._parent_key(task.parent_task_id or "_none_"),
-                self._expiry_key,
-                _SIGNAL_TIMEOUT_KEY,
-                _CREATED_INDEX_KEY,
-            ],
-            args=[
-                json.dumps(task_dict, default=str),
-                task.task_id,
-                max_size,
-                task.priority.value,
-                task.parent_task_id or "",
-                "" if score is None else score,
-                "" if timeout_at is None else timeout_at,
-                _created_index_score(task_dict),
-            ],
-        )
+        keys = [
+            self._task_key(task.task_id),
+            self._status_key(task.status.value),
+            _QUEUE_PRIORITY_KEY,
+            _QUEUE_DELAYED_KEY,
+            self._parent_key(task.parent_task_id or "_none_"),
+            self._expiry_key,
+            _SIGNAL_TIMEOUT_KEY,
+            _CREATED_INDEX_KEY,
+        ]
+        args: List[Any] = [
+            json.dumps(task_dict, default=str),
+            task.task_id,
+            max_size,
+            task.priority.value,
+            task.parent_task_id or "",
+            "" if score is None else score,
+            "" if timeout_at is None else timeout_at,
+            _created_index_score(task_dict),
+        ]
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client, "submit", _SUBMIT_LUA_BODY, len(keys), len(args)
+            )
+            outcome = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
+            event_repo.check_append_result(outcome)
+        else:
+            script = self._submit_script
+            if script is None:
+                script = client.register_script(_SUBMIT_LUA)
+                self._submit_script = script
+            outcome = await script(keys=keys, args=args)
         outcome = int(outcome)
         if outcome < 0:
             raise TaskAlreadyExistsError(task.task_id)
@@ -871,33 +1045,39 @@ class RedisTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
     ) -> Tuple[List[str], List[bool]]:
         """单条 Lua 原子完成批量创建、容量校验、恢复标记与入队。"""
-        self._reject_events(events)
         if not tasks:
             return [], []
         client = await self._get_client()
-        if self._submit_batch_script is None:
-            self._submit_batch_script = client.register_script(_SUBMIT_BATCH_LUA)
+        keys = [
+            _QUEUE_PRIORITY_KEY,
+            _QUEUE_DELAYED_KEY,
+            _QUEUE_DELAYED_PRIORITY_KEY,
+            self._status_key(TaskStatus.PENDING.value),
+            _CREATED_INDEX_KEY,
+        ]
         payload = [task.to_dict() for task in tasks]
-        raw = await self._submit_batch_script(
-            keys=[
-                _QUEUE_PRIORITY_KEY,
-                _QUEUE_DELAYED_KEY,
-                _QUEUE_DELAYED_PRIORITY_KEY,
-                self._status_key(TaskStatus.PENDING.value),
-                _CREATED_INDEX_KEY,
-            ],
-            args=[
-                max_size,
-                time.time(),
-                1 if all_or_nothing else 0,
-                json.dumps(payload, default=str),
-                redis_key("task:"),
-                json.dumps({
-                    task.task_id: _created_index_score(task_dict)
-                    for task, task_dict in zip(tasks, payload)
-                }),
-            ],
-        )
+        args: List[Any] = [
+            max_size,
+            time.time(),
+            1 if all_or_nothing else 0,
+            json.dumps(payload, default=str),
+            redis_key("task:"),
+            json.dumps({
+                task.task_id: _created_index_score(task_dict)
+                for task, task_dict in zip(tasks, payload)
+            }),
+        ]
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client, "submit_batch", _SUBMIT_BATCH_LUA_BODY, len(keys), len(args)
+            )
+            raw = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
+            event_repo.check_append_result(raw)
+        else:
+            if self._submit_batch_script is None:
+                self._submit_batch_script = client.register_script(_SUBMIT_BATCH_LUA)
+            raw = await self._submit_batch_script(keys=keys, args=args)
         decoded = json.loads(raw)
         return list(decoded[0]), [bool(value) for value in decoded[1]]
 
@@ -940,35 +1120,40 @@ class RedisTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
     ) -> bool:
         """状态 CAS：单条 Lua 合并请求字段并同步索引，保留并发写入的其它字段"""
-        self._reject_events(events)
         client = await self._get_client()
+        task_dict = task.to_dict()
+        field_names = tuple(fields)
+        patch = {field: task_dict.get(field) for field in field_names}
+        keys = [
+            self._task_key(task.task_id),
+            self._status_key(task.status.value),
+            self._status_key(self._status_value(expected)),
+            self._parent_key(""),
+            self._expiry_key,
+            _SIGNAL_TIMEOUT_KEY,
+        ]
+        args: List[Any] = [
+            json.dumps(patch, default=str),
+            task.task_id,
+            self._status_value(expected),
+            task.status.value,
+            task.parent_task_id or "",
+            json.dumps(field_names),
+            "1" if "parent_task_id" in field_names else "0",
+        ]
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client, "cas", _CAS_FIELDS_LUA_BODY, len(keys), len(args)
+            )
+            outcome = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
+            event_repo.check_append_result(outcome)
+            return int(outcome) == 1
         script = self._cas_script
         if script is None:
             script = client.register_script(_CAS_FIELDS_LUA)
             self._cas_script = script
-
-        task_dict = task.to_dict()
-        field_names = tuple(fields)
-        patch = {field: task_dict.get(field) for field in field_names}
-        outcome = await script(
-            keys=[
-                self._task_key(task.task_id),
-                self._status_key(task.status.value),
-                self._status_key(self._status_value(expected)),
-                self._parent_key(""),
-                self._expiry_key,
-                _SIGNAL_TIMEOUT_KEY,
-            ],
-            args=[
-                json.dumps(patch, default=str),
-                task.task_id,
-                self._status_value(expected),
-                task.status.value,
-                task.parent_task_id or "",
-                json.dumps(field_names),
-                "1" if "parent_task_id" in field_names else "0",
-            ],
-        )
+        outcome = await script(keys=keys, args=args)
         return int(outcome) == 1
 
     async def save_batch(
@@ -980,13 +1165,50 @@ class RedisTaskRepository(TaskRepository):
         """批量保存任务：pipeline 内逐条原子查重写入。
 
         返回实际新增的 task_id；不能用 ``MGET`` 预查结果虚报成功，因为预查与
-        写入之间其它实例可能插入同 ID。
+        写入之间其它实例可能插入同 ID。带事件时改用单条脚本先整体校验事件容量，
+        容量不足时整批不写入。
         """
-        self._reject_events(events)
         if not tasks:
             return []
 
         client = await self._get_client()
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client, "save_batch", _SAVE_BATCH_LUA_BODY, 3, 4
+            )
+            payload = []
+            for task in tasks:
+                task_dict = task.to_dict()
+                score = _expiry_score(task_dict)
+                timeout_at = waiting_timeout_at(task)
+                payload.append({
+                    "payload": json.dumps(task_dict, default=str),
+                    "task_id": task.task_id,
+                    "status": task.status.value,
+                    "parent": task.parent_task_id or "",
+                    "expiry": "" if score is None else score,
+                    "timeout": "" if timeout_at is None else timeout_at,
+                    "created": _created_index_score(task_dict),
+                })
+            raw = await script(
+                keys=[
+                    self._expiry_key,
+                    _SIGNAL_TIMEOUT_KEY,
+                    _CREATED_INDEX_KEY,
+                    *event_keys,
+                ],
+                args=[
+                    redis_key("task:"),
+                    redis_key("status:"),
+                    redis_key("parent:"),
+                    json.dumps(payload, default=str),
+                    *event_args,
+                ],
+            )
+            event_repo.check_append_result(raw)
+            return [str(value) for value in json.loads(raw)]
+
         script = self._save_if_absent_script
         if script is None:
             script = client.register_script(_SAVE_IF_ABSENT_LUA)
@@ -1043,13 +1265,21 @@ class RedisTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
     ) -> bool:
         """原子删除任务实体与全部派生索引（1 次往返）"""
-        self._reject_events(events)
         client = await self._get_client()
+        keys = self._delete_keys(task_id)
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client, "delete", _DELETE_LUA_BODY, len(keys), 2
+            )
+            outcome = await script(
+                keys=[*keys, *event_keys],
+                args=[task_id, "", *event_args],
+            )
+            event_repo.check_append_result(outcome)
+            return int(outcome) == 1
         script = self._get_delete_script(client)
-        outcome = await script(
-            keys=self._delete_keys(task_id),
-            args=[task_id, ""],
-        )
+        outcome = await script(keys=keys, args=[task_id, ""])
         return int(outcome) == 1
 
     async def delete_batch(self, task_ids: List[str]) -> int:
@@ -1474,6 +1704,7 @@ class RedisTaskRepository(TaskRepository):
         if self._client:
             await self._client.close()
             self._client = None
+        self._event_scripts.clear()
 
 
 _QUEUE_REPLACE_LUA = """

@@ -126,13 +126,9 @@ class TaskPool:
         if self._checkpoint_repo is None and self._config.enable_checkpoint:
             self._checkpoint_repo = StorageFactory.create_checkpoint_repo(self._storage_config)
 
-        # v1.6 持久化事件仓储：默认关闭；Redis 原子链路尚未接入，显式失败
+        # v1.6 持久化事件仓储：默认关闭；三后端均在同一事务/脚本内原子写入
         self._event_repo = None
         if self._config.event_store.enabled:
-            if self._config.storage_type == StorageType.REDIS:
-                raise UnsupportedFeatureError(
-                    "atomic durable events", "redis"
-                )
             self._event_repo = StorageFactory.create_event_repository(
                 self._storage_config,
                 self._config.event_store,

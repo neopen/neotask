@@ -4,7 +4,7 @@
     <strong>Distributed Task Scheduling System / 轻量级 Python 异步分布式任务队列管理器</strong>
   </p>
   <p align="center">
-    <a href="https://www.python.org/" target="_blank"><img src="https://img.shields.io/badge/python-3.8+-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
+    <a href="https://www.python.org/" target="_blank"><img src="https://img.shields.io/badge/python-3.10+-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License"></a>
   </p>
   <p align="center">
@@ -65,6 +65,9 @@
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
 - **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
 - **Periodic Slot Dedupe** *(v1.5)* - Multi-instance periodic runs are deduplicated by deterministic slot IDs
+- **Reliable Durable Events** *(v1.6, opt-in)* - Lifecycle events are written in the same transaction as state changes (Memory/SQLite/Redis); at-least-once consumers, per-consumer offsets, backoff retry, dead letters, capacity guards and backpressure
+- **Durable Progress Events** *(v1.6, opt-in)* - Persist throttled `task.progress` events with an independent retention window
+- **Event Inspection** *(v1.6)* - Read-only event APIs (`/api/events`, SSE stream), a `neotask events` CLI, and an `event_store` section in `get_metrics()`
 
 
 
@@ -163,7 +166,7 @@ graph TB
 
 **Development Roadmap**
 
-> **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (e.g. NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event). v2.0 (NeoFlow execution-plane integration) is **deferred**; built-in DAG, dynamic routing and a plugin system remain out of scope. The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md).
+> **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (e.g. NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event). v2.0 (NeoFlow execution-plane integration) is **deferred**; built-in DAG, dynamic routing and a plugin system remain out of scope. The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry and read-only durable-event views, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md).
 
 ```mermaid
 timeline
@@ -267,7 +270,7 @@ timeline
 
 ### Installation
 
-**Requirements**: Python ≥ 3.8. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis (`neotask[redis]`), psutil (`neotask[monitor]`), the single-node operations panel (`neotask[ui]`), and the Prometheus exporter (`neotask[metrics]`) are optional extras.
+**Requirements**: Python ≥ 3.10. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis (`neotask[redis]`), psutil (`neotask[monitor]`), the single-node operations panel (`neotask[ui]`), and the Prometheus exporter (`neotask[metrics]`) are optional extras.
 
 ```sh
 # Basic installation
@@ -382,6 +385,46 @@ pool.wait_for_result(task_id)
 Progress is also persisted on the task record (`get_task(task_id)["progress"]`) and
 set to `1.0` when the task succeeds. Reporting outside a task execution context is
 a safe no-op (returns `False`).
+
+### Reliable Durable Events (v1.6, opt-in)
+
+Enable the event store to persist lifecycle events in the same transaction as state
+changes. Consumers resume from persisted offsets; failed deliveries are retried with
+backoff and finally parked in per-consumer dead letters instead of being dropped:
+
+```python
+from neotask import EventStoreConfig, TaskPool, TaskPoolConfig
+
+config = TaskPoolConfig.sqlite("tasks.db")
+config.event_store = EventStoreConfig(
+    enabled=True,
+    persist_progress=False,   # True also persists throttled task.progress events
+    delivery_max_attempts=5,
+)
+
+async def audit(record):      # at-least-once: dedupe by record.event_id
+    print(record.sequence, record.event_type, record.task_id)
+
+with TaskPool(executor=my_executor, config=config) as pool:
+    pool.register_event_consumer("audit", audit, start_from="earliest")
+    task_id = pool.submit({"job": 1})
+    pool.wait_for_result(task_id)
+
+    records = pool.list_task_events(task_id)   # created -> started -> completed
+    pool.get_metrics()["event_store"]          # sequences, lag, delivery counters
+```
+
+Inspect events without starting the pool, or read them through the operations panel
+(`/api/events`, `/api/tasks/{id}/events`, SSE `/api/events/stream`):
+
+```bash
+neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
+```
+
+Events outlive task rows and are pruned by their own retention policy; capacity
+rejections raise `EventStoreFullError` instead of silently dropping events, and dead
+letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See
+[docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md).
 
 ### Quick Performance Check
 
@@ -559,10 +602,12 @@ A few behaviors are easy to trip over, so they are documented explicitly:
 - **Operations panel & metrics**: `neotask webui --executor module:func` serves the
   single-node panel — status filter, search, pagination and page size stay in the URL,
   rows can be cancelled or retried in batches, and the detail drawer shows the event
-  timeline, checkpoint preview and parent/child links. Add `--metrics` to expose
-  Prometheus text at `/metrics` (`--metrics-path` to relocate it); embedding users
-  pass `WebUIServer(..., enable_metrics=True)` or attach a `MetricsExporter` to their
-  own FastAPI app.
+  timeline, checkpoint preview and parent/child links. Durable events are also exposed
+  read-only at `/api/events`, `/api/tasks/{id}/events` and the SSE stream
+  `/api/events/stream`; `neotask events` reads them straight from the store. Add
+  `--metrics` to expose Prometheus text at `/metrics` (`--metrics-path` to relocate
+  it); embedding users pass `WebUIServer(..., enable_metrics=True)` or attach a
+  `MetricsExporter` to their own FastAPI app.
 - **Cross-node waiting**: `wait_for_result` / `wait_for_result_async` work for
   tasks executed on another node — the wait uses future notification plus a
   low-frequency repository check, so a result persisted by a remote worker is

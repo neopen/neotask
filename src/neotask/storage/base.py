@@ -14,8 +14,14 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from neotask.core.signal import SIGNAL_DATA_KEY
+from neotask.models.event import (
+    EventDeadLetter,
+    EventDelivery,
+    EventDraft,
+    EventRecord,
+)
 from neotask.models.task import Task, TaskStatus
 
 
@@ -138,12 +144,49 @@ class TaskRepository(ABC):
         """
         return None
 
+    def attach_event_repository(self, repository: Optional[Any]) -> None:
+        """装配持久化事件仓储；写入方法据此原子追加 ``events``"""
+        self._event_repository = repository
+
+    @property
+    def event_repository(self) -> Optional[Any]:
+        """已装配的事件仓储；未启用持久化事件时为 None"""
+        return getattr(self, "_event_repository", None)
+
+    async def _append_events_fallback(
+            self,
+            events: Sequence[EventDraft],
+    ) -> None:
+        """默认后端的非原子回退：状态写入成功后再追加事件"""
+        if not events:
+            return
+        repository = self.event_repository
+        if repository is None:
+            raise RuntimeError(
+                "durable events requested but no event repository is attached"
+            )
+        await repository.append(events)
+
     @abstractmethod
-    async def save(self, task: Task) -> None:
-        """Save task to storage."""
+    async def save(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> None:
+        """Save task to storage.
+
+        ``events`` 为与本次状态写入同事务提交的事件草稿（v1.6）；内置后端
+        覆盖为原子写入，自定义后端使用默认回退（写入成功后再追加事件）。
+        """
         pass
 
-    async def save_batch(self, tasks: List[Task]) -> List[str]:
+    async def save_batch(
+            self,
+            tasks: List[Task],
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> List[str]:
         """批量保存任务，返回**实际新增**的 task_id 列表。
 
         默认实现退化为逐条 ``save``；支持事务/pipeline 的后端应覆盖为一次
@@ -151,15 +194,24 @@ class TaskRepository(ABC):
         提交侧批量接口 ``submit_many`` 的性能基础。
 
         已存在的 task_id 会被跳过（不覆盖已有任务），因此返回值可能小于
-        ``tasks`` 的长度。
+        ``tasks`` 的长度。``events`` 按 ``task_id`` 归属，只为实际写入的
+        任务追加。
         """
+        grouped: Dict[str, List[EventDraft]] = {}
+        for draft in events:
+            grouped.setdefault(draft.task_id, []).append(draft)
         saved: List[str] = []
         for task in tasks:
-            await self.save(task)
+            await self.save(task, events=tuple(grouped.get(task.task_id, ())))
             saved.append(task.task_id)
         return saved
 
-    async def save_if_absent(self, task: Task) -> bool:
+    async def save_if_absent(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """保存新任务；若 ``task_id`` 已存在则跳过并返回 False。
 
         Returns:
@@ -167,14 +219,19 @@ class TaskRepository(ABC):
 
         默认实现先查存在性再写入（两次往返）；支持原子写入的后端应覆盖：
         SQLite 用 ``INSERT OR IGNORE`` + ``rowcount``，Redis 用单条 Lua。
+        默认路径在写入成功后才追加 ``events``，不承诺原子性。
         """
         if await self.exists(task.task_id):
             return False
-        await self.save(task)
+        await self.save(task, events=events)
         return True
 
     async def save_if_absent_and_enqueue(
-            self, task: Task, max_size: int
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> Optional[bool]:
         """（可选能力）原子创建任务并入队。
 
@@ -184,7 +241,7 @@ class TaskRepository(ABC):
 
         支持合并的后端（Redis）用单条 Lua 把「查重 → 容量校验 → 写任务 →
         状态索引 → 入队」压成 1 次往返；SQLite 用单个写事务完成同样步骤，
-        提交路径不再有独立的容量查询往返。
+        提交路径不再有独立的容量查询往返。``events`` 随任务写入一起提交。
         """
         return None
 
@@ -193,8 +250,13 @@ class TaskRepository(ABC):
             tasks: List[Task],
             max_size: int,
             all_or_nothing: bool = True,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> Optional[Tuple[List[str], List[bool]]]:
-        """原子批量创建并入队，返回新增 ID 与逐项入队结果。"""
+        """原子批量创建并入队，返回新增 ID 与逐项入队结果。
+
+        ``events`` 按 ``task_id`` 归属，只为实际写入成功的任务追加。
+        """
         return None
 
     async def mark_restorable_and_enqueue(
@@ -207,7 +269,13 @@ class TaskRepository(ABC):
         """原子更新恢复标记并入队；None 表示后端不支持合并。"""
         return None
 
-    async def save_fields(self, task: Task, fields: Iterable[str]) -> bool:
+    async def save_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """只持久化指定字段。
 
         默认实现退化为整条记录重写，保证所有后端行为一致；SQLite 等后端可以
@@ -216,11 +284,12 @@ class TaskRepository(ABC):
         Args:
             task: 已更新完字段的任务对象
             fields: 需要落库的字段名
+            events: 与本次写入同事务提交的事件草稿
 
         Returns:
             是否成功写入
         """
-        await self.save(task)
+        await self.save(task, events=events)
         return True
 
     @staticmethod
@@ -247,6 +316,8 @@ class TaskRepository(ABC):
             task: Task,
             fields: Iterable[str],
             expected,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> bool:
         """乐观锁写入：仅当存储中的状态仍是 ``expected`` 时更新指定字段。
 
@@ -258,6 +329,7 @@ class TaskRepository(ABC):
             task: 已更新完字段的任务对象（``task.status`` 是转换后的新状态）
             fields: 需要落库的字段名
             expected: 转换前存储中的状态；不一致说明已被其他执行者抢先改写
+            events: CAS 成功时与状态写入同事务提交的事件草稿
 
         Returns:
             是否实际写入（False = CAS 失败，调用方必须放弃本次转换）
@@ -268,7 +340,7 @@ class TaskRepository(ABC):
         current = await self.get(task.task_id)
         if current is None or current.status.value != self._status_value(expected):
             return False
-        return await self.save_fields(task, fields)
+        return await self.save_fields(task, fields, events=events)
 
     @abstractmethod
     async def get(self, task_id: str) -> Optional[Task]:
@@ -276,8 +348,16 @@ class TaskRepository(ABC):
         pass
 
     @abstractmethod
-    async def delete(self, task_id: str) -> None:
-        """Delete task from storage."""
+    async def delete(
+            self,
+            task_id: str,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> None:
+        """Delete task from storage.
+
+        ``events`` 仅在任务实际存在并被删除时随删除操作原子提交。
+        """
         pass
 
     @abstractmethod
@@ -604,6 +684,159 @@ class CheckpointRepository(ABC):
         不会因为缺少该能力而报错。
         """
         return None
+
+    async def close(self) -> None:
+        """Release underlying resources; no-op by default."""
+        return None
+
+
+class EventRepository(ABC):
+    """Repository interface for durable task events (v1.6).
+
+    与 ``TaskRepository`` 分离：任务状态写入通过 ``events=`` 参数在同事务内
+    追加事件；本接口负责事件查询、保留清理、消费者位点、重试与死信。
+
+    游标语义：``after_sequence`` 只返回 ``sequence > after_sequence`` 的事件。
+    已清理事件不会静默跳过；游标落在清理水位之前时抛
+    :class:`~neotask.common.exceptions.EventCursorExpiredError`。
+    """
+
+    async def ensure_ready(self) -> None:
+        """确保事件存储结构就绪（默认无操作，SQLite 建表）"""
+        return None
+
+    @abstractmethod
+    async def append(self, drafts: Sequence[EventDraft]) -> List[EventRecord]:
+        """原子追加一批事件并分配全局 ``sequence`` / ``event_id``。
+
+        Raises:
+            EventStoreFullError: 总量或单任务容量超限
+        """
+        pass
+
+    @abstractmethod
+    async def list_by_task(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types: Optional[Iterable[str]] = None,
+    ) -> List[EventRecord]:
+        """按任务查询事件，结果按 ``sequence`` 升序。"""
+        pass
+
+    @abstractmethod
+    async def list_after(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types: Optional[Iterable[str]] = None,
+    ) -> List[EventRecord]:
+        """跨任务按全局序号查询事件，结果按 ``sequence`` 升序。"""
+        pass
+
+    @abstractmethod
+    async def get(self, event_id: str) -> Optional[EventRecord]:
+        """按 ``event_id`` 读取事件；不存在返回 None。"""
+        pass
+
+    @abstractmethod
+    async def latest_sequence(self) -> int:
+        """已分配的最大序号；清理不改变该值，空存储返回 0。"""
+        pass
+
+    @abstractmethod
+    async def oldest_sequence(self) -> int:
+        """当前仍保留的最小序号；空存储返回 0。"""
+        pass
+
+    @abstractmethod
+    async def prune(self) -> int:
+        """按保留策略清理事件与过期死信，返回删除的事件数。"""
+        pass
+
+    @abstractmethod
+    async def purge_task(self, task_id: str) -> int:
+        """删除某任务的全部事件，返回删除数量；保留任务本身。"""
+        pass
+
+    @abstractmethod
+    async def get_offset(self, consumer: str) -> int:
+        """读取消费者已提交位点；未提交返回 0。"""
+        pass
+
+    @abstractmethod
+    async def commit_offset(self, consumer: str, sequence: int) -> None:
+        """提交消费者位点（最后一条成功处理的事件序号）。"""
+        pass
+
+    @abstractmethod
+    async def record_delivery_failure(
+            self,
+            consumer: str,
+            record: EventRecord,
+            error: str,
+            next_attempt_at: float,
+    ) -> int:
+        """记录一次投递失败，返回累计失败次数。
+
+        重试记录保留事件快照，事件本体被清理后仍可继续投递或转入死信。
+        """
+        pass
+
+    @abstractmethod
+    async def due_deliveries(
+            self,
+            consumer: str,
+            now: float,
+            limit: int,
+    ) -> List[EventDelivery]:
+        """返回 ``next_attempt_at <= now`` 的重投快照，按到期时间与序号排序。"""
+        pass
+
+    @abstractmethod
+    async def clear_delivery_failure(self, consumer: str, event_id: str) -> None:
+        """清除指定事件的重试记录（投递成功或转入死信后调用）。"""
+        pass
+
+    @abstractmethod
+    async def move_to_dead_letter(
+            self,
+            consumer: str,
+            record: EventRecord,
+            reason: str,
+    ) -> None:
+        """把事件移入消费者死信；容量满时抛 ``EventStoreFullError``。"""
+        pass
+
+    @abstractmethod
+    async def list_dead_letters(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[EventDeadLetter]:
+        """按创建时间分页查询死信；``consumer`` 为空时跨消费者查询。"""
+        pass
+
+    @abstractmethod
+    async def count_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """统计当前死信总量；``consumer`` 为空时跨消费者统计。"""
+        pass
+
+    @abstractmethod
+    async def replay_dead_letter(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        """把死信重新放回重试队列；找到并重放返回 True。"""
+        pass
+
+    @abstractmethod
+    async def purge_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """删除死信（指定消费者或全部），返回删除数量。"""
+        pass
 
     async def close(self) -> None:
         """Release underlying resources; no-op by default."""

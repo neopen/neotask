@@ -15,14 +15,26 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from neotask.models.config import EventStoreConfig
+from neotask.models.event import (
+    EventDeadLetter,
+    EventDelivery,
+    EventDraft,
+    EventRecord,
+)
 from neotask.models.task import Task, TaskPriority, TaskStatus
-from neotask.common.exceptions import TaskAlreadyExistsError
+from neotask.common.exceptions import (
+    EventCursorExpiredError,
+    EventStoreFullError,
+    TaskAlreadyExistsError,
+)
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.storage.base import (
     CheckpointRecord,
     CheckpointRepository,
+    EventRepository,
     TaskRepository,
     QueueRepository,
     merge_cost_detail,
@@ -97,6 +109,189 @@ async def _ensure_queue_schema(conn: Any) -> None:
             if "duplicate column name" not in str(exc).lower():
                 raise
         await conn.commit()
+
+
+#: v1.6 持久化事件表结构：独立于任务表，旧库在启动期自动补建。
+#: 重试与死信额外保存 ``event_json`` 快照，事件本体被保留策略清理后仍可投递/重放。
+_EVENT_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS task_events (
+        sequence       INTEGER PRIMARY KEY,
+        event_id       TEXT    NOT NULL UNIQUE,
+        task_id        TEXT    NOT NULL,
+        event_type     TEXT    NOT NULL,
+        event_class    TEXT    NOT NULL,
+        timestamp      REAL    NOT NULL,
+        node_id        TEXT    NOT NULL DEFAULT '',
+        schema_version INTEGER NOT NULL DEFAULT 1,
+        data           TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_task_events_task
+    ON task_events (task_id, sequence)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_task_events_time
+    ON task_events (event_class, timestamp)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS event_store_meta (
+        id                   INTEGER PRIMARY KEY CHECK (id = 1),
+        next_sequence        INTEGER NOT NULL,
+        total_count          INTEGER NOT NULL,
+        last_pruned_sequence INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS task_event_meta (
+        task_id              TEXT PRIMARY KEY,
+        last_pruned_sequence INTEGER NOT NULL DEFAULT 0,
+        event_count          INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS event_consumer_offsets (
+        consumer   TEXT PRIMARY KEY,
+        sequence   INTEGER NOT NULL,
+        updated_at REAL    NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS event_delivery_retries (
+        consumer        TEXT    NOT NULL,
+        event_id        TEXT    NOT NULL,
+        sequence        INTEGER NOT NULL,
+        attempts        INTEGER NOT NULL,
+        next_attempt_at REAL    NOT NULL,
+        last_error      TEXT    NOT NULL,
+        event_json      TEXT    NOT NULL,
+        PRIMARY KEY (consumer, event_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_event_retries_due
+    ON event_delivery_retries (consumer, next_attempt_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS event_dead_letters (
+        consumer   TEXT    NOT NULL,
+        event_id   TEXT    NOT NULL,
+        sequence   INTEGER NOT NULL,
+        attempts   INTEGER NOT NULL,
+        reason     TEXT    NOT NULL,
+        created_at REAL    NOT NULL,
+        event_json TEXT    NOT NULL,
+        PRIMARY KEY (consumer, event_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_event_dead_letters_created
+    ON event_dead_letters (created_at)
+    """,
+)
+
+#: task_events 读取列；顺序与 :func:`_row_to_event_record` 解包一致
+_EVENT_COLUMNS = (
+    "sequence, event_id, task_id, event_type, "
+    "timestamp, node_id, schema_version, data"
+)
+
+
+async def _ensure_event_schema(conn: Any) -> None:
+    """确保事件表、索引与全局计数行存在（幂等）"""
+    for statement in _EVENT_SCHEMA_STATEMENTS:
+        cursor = await conn.execute(statement)
+        await cursor.close()
+    cursor = await conn.execute(
+        "INSERT OR IGNORE INTO event_store_meta "
+        "(id, next_sequence, total_count, last_pruned_sequence) "
+        "VALUES (1, 0, 0, 0)"
+    )
+    await cursor.close()
+    await conn.commit()
+
+
+async def _event_fetch_all(db: Any, sql: str, params: Any = ()) -> List[Any]:
+    cursor = await db.execute(sql, params)
+    try:
+        return list(await cursor.fetchall())
+    finally:
+        await cursor.close()
+
+
+async def _event_fetch_one(db: Any, sql: str, params: Any = ()) -> Optional[Any]:
+    cursor = await db.execute(sql, params)
+    try:
+        return await cursor.fetchone()
+    finally:
+        await cursor.close()
+
+
+async def _event_execute(db: Any, sql: str, params: Any = ()) -> int:
+    cursor = await db.execute(sql, params)
+    try:
+        return int(cursor.rowcount or 0)
+    finally:
+        await cursor.close()
+
+
+async def _event_execute_many(db: Any, sql: str, rows: Any) -> None:
+    cursor = await db.executemany(sql, rows)
+    try:
+        return None
+    finally:
+        await cursor.close()
+
+
+def _event_data_to_json(value: Any) -> Optional[str]:
+    """事件负载序列化口径与任务 JSON 一致（``default=str``）"""
+    if value is None:
+        return None
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _event_data_from_json(value: Any) -> Any:
+    if value is None or not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _row_to_event_record(row: Tuple[Any, ...]) -> EventRecord:
+    """task_events 一行还原成 EventRecord"""
+    (
+        sequence,
+        event_id,
+        task_id,
+        event_type,
+        timestamp,
+        node_id,
+        schema_version,
+        data,
+    ) = row
+    return EventRecord(
+        event_id=event_id,
+        sequence=int(sequence),
+        event_type=event_type,
+        task_id=task_id,
+        timestamp=float(timestamp),
+        node_id=node_id or "",
+        schema_version=int(schema_version),
+        data=_event_data_from_json(data),
+    )
+
+
+def _record_to_json(record: EventRecord) -> str:
+    """重试/死信快照：完整事件信封 JSON，跨事件本体清理保留"""
+    return json.dumps(record.to_dict(), ensure_ascii=False, default=str)
+
+
+def _record_from_json(payload: Any) -> EventRecord:
+    return EventRecord.from_dict(json.loads(payload))
+
 
 
 def _serialize_field(name: str, value: Any) -> Any:
@@ -359,38 +554,104 @@ class SQLiteTaskRepository(TaskRepository):
         columns.append("signal_timeout_at")
         params.append(waiting_timeout_at(task))
 
-    async def save(self, task: Task) -> None:
-        await self._ensure_init()
-        await self._conn.execute("""
-            INSERT OR REPLACE INTO tasks 
-            (task_id, data, status, priority, node_id, retry_count, ttl,
-             created_at, started_at, completed_at, result, error, progress, progress_message,
-             failure_reason, checkpoint_version, parent_task_id, estimated_cost,
-             cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-             restore_pending, task_group)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, self._task_values(task))
-        await self._conn.commit()
+    async def _append_events_in_transaction(
+            self,
+            db: Any,
+            events: Sequence[EventDraft],
+    ) -> None:
+        """在已开启的写事务内追加事件；容量不足时随状态写入一起回滚"""
+        if not events:
+            return
+        repository = self.event_repository
+        append = getattr(repository, "append_in_transaction", None)
+        if append is None:
+            raise RuntimeError(
+                "SQLite task repository requires a SQLite event repository"
+            )
+        await append(db, events)
 
-    async def save_if_absent(self, task: Task) -> bool:
+    async def save(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> None:
+        await self._ensure_init()
+        if not events:
+            await self._conn.execute("""
+                INSERT OR REPLACE INTO tasks
+                (task_id, data, status, priority, node_id, retry_count, ttl,
+                 created_at, started_at, completed_at, result, error, progress, progress_message,
+                 failure_reason, checkpoint_version, parent_task_id, estimated_cost,
+                 cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
+                 restore_pending, task_group)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, self._task_values(task))
+            await self._conn.commit()
+            return
+
+        async def _transaction(db: Any) -> None:
+            cursor = await db.execute("""
+                INSERT OR REPLACE INTO tasks
+                (task_id, data, status, priority, node_id, retry_count, ttl,
+                 created_at, started_at, completed_at, result, error, progress, progress_message,
+                 failure_reason, checkpoint_version, parent_task_id, estimated_cost,
+                 cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
+                 restore_pending, task_group)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, self._task_values(task))
+            await cursor.close()
+            await self._append_events_in_transaction(db, events)
+
+        await self._conn.run_transaction(_transaction)
+
+    async def save_if_absent(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """插入新任务；主键已存在则跳过（单条语句完成查重 + 写入）"""
         await self._ensure_init()
-        cursor = await self._conn.execute("""
-            INSERT OR IGNORE INTO tasks 
-            (task_id, data, status, priority, node_id, retry_count, ttl,
-             created_at, started_at, completed_at, result, error, progress, progress_message,
-             failure_reason, checkpoint_version, parent_task_id, estimated_cost,
-             cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-             restore_pending, task_group)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, self._task_values(task))
-        inserted = cursor.rowcount > 0
-        await cursor.close()
-        await self._conn.commit()
-        return inserted
+        if not events:
+            cursor = await self._conn.execute("""
+                INSERT OR IGNORE INTO tasks
+                (task_id, data, status, priority, node_id, retry_count, ttl,
+                 created_at, started_at, completed_at, result, error, progress, progress_message,
+                 failure_reason, checkpoint_version, parent_task_id, estimated_cost,
+                 cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
+                 restore_pending, task_group)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, self._task_values(task))
+            inserted = cursor.rowcount > 0
+            await cursor.close()
+            await self._conn.commit()
+            return inserted
+
+        async def _transaction(db: Any) -> bool:
+            cursor = await db.execute("""
+                INSERT OR IGNORE INTO tasks
+                (task_id, data, status, priority, node_id, retry_count, ttl,
+                 created_at, started_at, completed_at, result, error, progress, progress_message,
+                 failure_reason, checkpoint_version, parent_task_id, estimated_cost,
+                 cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
+                 restore_pending, task_group)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, self._task_values(task))
+            inserted = cursor.rowcount > 0
+            await cursor.close()
+            if inserted:
+                await self._append_events_in_transaction(db, events)
+            return inserted
+
+        return bool(await self._conn.run_transaction(_transaction))
 
     async def save_if_absent_and_enqueue(
-            self, task: Task, max_size: int
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> Optional[bool]:
         """单事务完成「查重 → 写任务 → 容量校验 → 入队」
 
@@ -428,6 +689,7 @@ class SQLiteTaskRepository(TaskRepository):
             await cursor.close()
             if not inserted:
                 return None
+            await self._append_events_in_transaction(db, events)
 
             cursor = await db.execute("SELECT COUNT(*) FROM queue")
             try:
@@ -464,6 +726,8 @@ class SQLiteTaskRepository(TaskRepository):
             tasks: List[Task],
             max_size: int,
             all_or_nothing: bool = True,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> Tuple[List[str], List[bool]]:
         """单事务完成批量查重、任务写入、容量校验与入队。"""
         if not tasks:
@@ -497,6 +761,12 @@ class SQLiteTaskRepository(TaskRepository):
             results = [False] * len(saved)
             if not saved:
                 return saved_ids, results
+
+            saved_set = set(saved_ids)
+            await self._append_events_in_transaction(
+                db,
+                [draft for draft in events if draft.task_id in saved_set],
+            )
 
             cursor = await db.execute("SELECT COUNT(*) FROM queue")
             row = await cursor.fetchone()
@@ -592,10 +862,16 @@ class SQLiteTaskRepository(TaskRepository):
         conn: Any = self._conn
         return bool(await conn.run_transaction(_transaction))
 
-    async def save_batch(self, tasks: List[Task]) -> List[str]:
+    async def save_batch(
+            self,
+            tasks: List[Task],
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> List[str]:
         """批量保存任务：单事务逐条 ``INSERT OR IGNORE`` 并按 rowcount 返回。
 
         预查会让并发同 ID 插入虚报成功；批内重复 ID 也会重复返回。
+        ``events`` 只为实际写入成功的任务追加。
         """
         if not tasks:
             return []
@@ -619,12 +895,24 @@ class SQLiteTaskRepository(TaskRepository):
                 await cursor.close()
                 if inserted:
                     saved.append(values[0])
+            if events and saved:
+                saved_set = set(saved)
+                await self._append_events_in_transaction(
+                    db,
+                    [draft for draft in events if draft.task_id in saved_set],
+                )
             return saved
 
         conn: Any = self._conn
         return list(await conn.run_transaction(_transaction))
 
-    async def save_fields(self, task: Task, fields: Iterable[str]) -> bool:
+    async def save_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """只更新指定字段，避免高频状态变更重写整行（含 data/result JSON）"""
         await self._ensure_init()
 
@@ -638,23 +926,39 @@ class SQLiteTaskRepository(TaskRepository):
         ]
         self._append_timeout_column(task, columns, params)
         params.append(task.task_id)
-
-        cursor = await self._conn.execute(
+        statement = (
             f"UPDATE tasks SET {', '.join(f'{name} = ?' for name in columns)} "
-            "WHERE task_id = ?",
-            params
+            "WHERE task_id = ?"
         )
-        await self._conn.commit()
-        return cursor.rowcount > 0
+
+        if not events:
+            cursor = await self._conn.execute(statement, params)
+            await self._conn.commit()
+            return cursor.rowcount > 0
+
+        async def _transaction(db: Any) -> bool:
+            cursor = await db.execute(statement, params)
+            changed = cursor.rowcount
+            await cursor.close()
+            if changed > 0:
+                await self._append_events_in_transaction(db, events)
+            return bool(changed > 0)
+
+        return bool(await self._conn.run_transaction(_transaction))
 
     async def save_fields_if_status(
-            self, task: Task, fields: Iterable[str], expected
+            self,
+            task: Task,
+            fields: Iterable[str],
+            expected,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> bool:
         """状态 CAS：``UPDATE ... WHERE task_id = ? AND status = ?``
 
         状态比较与写入由同一条 UPDATE 完成，跨进程并发时数据库保证只有一个
         执行者能匹配到旧状态；整条语句放在写事务里执行，避免共享连接上
-        其它写入插入到语句与提交之间。
+        其它写入插入到语句与提交之间。``events`` 只在 CAS 命中时写入。
         """
         await self._ensure_init()
 
@@ -677,6 +981,8 @@ class SQLiteTaskRepository(TaskRepository):
             )
             changed = cursor.rowcount
             await cursor.close()
+            if changed > 0:
+                await self._append_events_in_transaction(db, events)
             return bool(changed > 0)
 
         conn: Any = self._conn
@@ -753,10 +1059,30 @@ class SQLiteTaskRepository(TaskRepository):
 
         return _row_to_task(dict(zip(columns, row)))
 
-    async def delete(self, task_id: str) -> None:
+    async def delete(
+            self,
+            task_id: str,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> None:
         await self._ensure_init()
-        await self._conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
-        await self._conn.commit()
+        if not events:
+            await self._conn.execute(
+                "DELETE FROM tasks WHERE task_id = ?", (task_id,)
+            )
+            await self._conn.commit()
+            return
+
+        async def _transaction(db: Any) -> None:
+            cursor = await db.execute(
+                "DELETE FROM tasks WHERE task_id = ?", (task_id,)
+            )
+            changed = cursor.rowcount
+            await cursor.close()
+            if changed > 0:
+                await self._append_events_in_transaction(db, events)
+
+        await self._conn.run_transaction(_transaction)
 
     async def delete_batch(self, task_ids: List[str]) -> int:
         """批量删除任务"""
@@ -1368,6 +1694,794 @@ class SQLiteQueueRepository(QueueRepository):
         self._initialized = False
         if conn is not None:
             await sqlite_compat.release_shared_connection(conn)
+
+
+class SQLiteEventRepository(EventRepository):
+    """SQLite 持久化事件存储（v1.6）。
+
+    与任务仓储按数据库路径共享同一条连接，因此可以在任务仓储的事务内调用
+    :meth:`append_in_transaction`，把「任务状态写入 + 事件追加」合并为一次提交。
+    公共方法各自开启 ``run_transaction``，容量检查、序号分配与插入在同一事务内
+    完成，任一失败整体回滚，不产生部分写入。
+
+    游标语义与 Memory 后端一致：``after_sequence`` 低于清理水位时抛
+    :class:`~neotask.common.exceptions.EventCursorExpiredError`，不静默跳过。
+    """
+
+    def __init__(
+            self,
+            db_path: Optional[str] = None,
+            *,
+            config: Optional[EventStoreConfig] = None,
+            pragmas: Optional[Iterable[str]] = None,
+            connection: Optional[Any] = None,
+    ):
+        self.db_path = Path(db_path or "/data/tasks.db")
+        self.config = config or EventStoreConfig(enabled=True)
+        self._pragmas = pragmas
+        # connection= 为测试注入：调用方持有生命周期，close() 不释放它
+        self._conn = connection
+        self._owns_connection = connection is None
+        if self._owns_connection:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialized = False
+
+    async def _ensure_init(self) -> None:
+        """确保表结构与全局计数行就绪（可被多个协程/仓储并发进入）"""
+        if self._initialized:
+            return
+        if self._conn is None:
+            self._conn = sqlite_compat.acquire_shared_connection(
+                self.db_path,
+                pragmas=self._pragmas,
+            )
+        conn = self._conn
+        await self._init_db(conn)
+        if self._conn is conn:
+            self._initialized = True
+
+    async def ensure_ready(self) -> None:
+        """启动期补建事件表（旧库直接启用）"""
+        await self._ensure_init()
+
+    async def _init_db(self, conn: Any) -> None:
+        await _ensure_event_schema(conn)
+
+    async def append(self, drafts: Sequence[EventDraft]) -> List[EventRecord]:
+        """原子追加一批事件；容量不足时不产生部分写入。"""
+        items = self._validate_drafts(drafts)
+        if not items:
+            return []
+        await self._ensure_init()
+        conn: Any = self._conn
+        records: List[EventRecord] = await conn.run_transaction(
+            lambda db: self.append_in_transaction(db, items)
+        )
+        return records
+
+    async def append_in_transaction(
+            self,
+            db: Any,
+            drafts: Sequence[EventDraft],
+    ) -> List[EventRecord]:
+        """在调用方已开启的事务内追加事件（仅共享同一 SQLite 连接时使用）。
+
+        不调用 ``_ensure_init`` 或代理上的加锁方法，避免在事务体内二次加锁；
+        调用方必须已完成建表。
+        """
+        items = self._validate_drafts(drafts)
+        if not items:
+            return []
+
+        meta = await _event_fetch_one(
+            db,
+            "SELECT next_sequence, total_count, last_pruned_sequence "
+            "FROM event_store_meta WHERE id = 1",
+        )
+        if meta is None:
+            raise RuntimeError("event store is not initialized")
+        next_sequence = int(meta[0])
+        total_count = int(meta[1])
+        last_pruned = int(meta[2])
+
+        # 先构造记录（深拷贝数据），失败时尚未执行任何删除或写入
+        prepared = [
+            draft.to_record(next_sequence + index + 1).clone()
+            for index, draft in enumerate(items)
+        ]
+
+        per_task: Dict[str, int] = {}
+        for draft in items:
+            per_task[draft.task_id] = per_task.get(draft.task_id, 0) + 1
+        for task_id, added in per_task.items():
+            row = await _event_fetch_one(
+                db,
+                "SELECT event_count FROM task_event_meta WHERE task_id = ?",
+                (task_id,),
+            )
+            current = int(row[0]) if row is not None else 0
+            if current + added > self.config.max_events_per_task:
+                raise EventStoreFullError(
+                    "task",
+                    self.config.max_events_per_task,
+                    task_id=task_id,
+                )
+
+        if total_count + len(items) > self.config.max_total_events:
+            if self.config.overflow_policy != "prune_terminal":
+                raise EventStoreFullError(
+                    "total", self.config.max_total_events
+                )
+            need = total_count + len(items) - self.config.max_total_events
+            removed = await self._make_room_in_transaction(db, need)
+            if removed is None:
+                raise EventStoreFullError(
+                    "total", self.config.max_total_events
+                )
+            removed_count, removed_max = removed
+            total_count -= removed_count
+            last_pruned = max(last_pruned, removed_max)
+
+        await _event_execute(
+            db,
+            "UPDATE event_store_meta SET next_sequence = ?, "
+            "total_count = ?, last_pruned_sequence = ? WHERE id = 1",
+            (
+                next_sequence + len(items),
+                total_count + len(items),
+                last_pruned,
+            ),
+        )
+        for task_id, added in per_task.items():
+            await _event_execute(
+                db,
+                "INSERT OR IGNORE INTO task_event_meta "
+                "(task_id, last_pruned_sequence, event_count) "
+                "VALUES (?, 0, 0)",
+                (task_id,),
+            )
+            await _event_execute(
+                db,
+                "UPDATE task_event_meta SET event_count = event_count + ? "
+                "WHERE task_id = ?",
+                (added, task_id),
+            )
+        await _event_execute_many(
+            db,
+            "INSERT INTO task_events "
+            "(sequence, event_id, task_id, event_type, event_class, "
+            "timestamp, node_id, schema_version, data) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    record.sequence,
+                    record.event_id,
+                    record.task_id,
+                    record.event_type,
+                    record.event_class,
+                    record.timestamp,
+                    record.node_id,
+                    record.schema_version,
+                    _event_data_to_json(record.data),
+                )
+                for record in prepared
+            ],
+        )
+        return prepared
+
+    async def list_by_task(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types: Optional[Iterable[str]] = None,
+    ) -> List[EventRecord]:
+        """按任务查询事件；游标早于该任务清理水位时抛过期错误。"""
+        if after_sequence < 0:
+            raise ValueError("after_sequence must be >= 0")
+        limit = min(int(limit), 1000)
+        if limit <= 0:
+            return []
+        wanted = set(event_types) if event_types is not None else None
+
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        sql = (
+            f"SELECT {_EVENT_COLUMNS} FROM task_events "
+            "WHERE task_id = ? AND sequence > ?"
+        )
+        params: List[Any] = [task_id, after_sequence]
+        if wanted is not None:
+            if not wanted:
+                return []
+            placeholders = ",".join("?" * len(wanted))
+            sql += f" AND event_type IN ({placeholders})"
+            params.extend(sorted(wanted))
+        sql += " ORDER BY sequence ASC LIMIT ?"
+        params.append(limit)
+        rows = await _event_fetch_all(conn, sql, params)
+
+        # 水位在事件查询之后读取：并发清理若发生在查询快照之后，保守地报过期，
+        # 而不是返回缺少已清理事件的“静默跳过”结果。
+        row = await _event_fetch_one(
+            conn,
+            "SELECT last_pruned_sequence FROM task_event_meta "
+            "WHERE task_id = ?",
+            (task_id,),
+        )
+        watermark = int(row[0]) if row is not None else 0
+        if after_sequence < watermark:
+            oldest = await _event_fetch_one(
+                conn,
+                "SELECT MIN(sequence) FROM task_events WHERE task_id = ?",
+                (task_id,),
+            )
+            oldest_sequence = (
+                int(oldest[0])
+                if oldest is not None and oldest[0] is not None
+                else watermark + 1
+            )
+            raise EventCursorExpiredError(
+                after_sequence,
+                oldest_sequence,
+                last_pruned_sequence=watermark,
+                task_id=task_id,
+            )
+
+        return [_row_to_event_record(row) for row in rows]
+
+    async def list_after(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types: Optional[Iterable[str]] = None,
+    ) -> List[EventRecord]:
+        """跨任务查询事件；游标早于全局清理水位时抛过期错误。"""
+        if after_sequence < 0:
+            raise ValueError("after_sequence must be >= 0")
+        limit = min(int(limit), 1000)
+        if limit <= 0:
+            return []
+        wanted = set(event_types) if event_types is not None else None
+
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        sql = f"SELECT {_EVENT_COLUMNS} FROM task_events WHERE sequence > ?"
+        params: List[Any] = [after_sequence]
+        if wanted is not None:
+            if not wanted:
+                return []
+            placeholders = ",".join("?" * len(wanted))
+            sql += f" AND event_type IN ({placeholders})"
+            params.extend(sorted(wanted))
+        sql += " ORDER BY sequence ASC LIMIT ?"
+        params.append(limit)
+        rows = await _event_fetch_all(conn, sql, params)
+
+        # 与 list_by_task 相同：先读事件再读水位，并发清理时保守报过期
+        row = await _event_fetch_one(
+            conn,
+            "SELECT last_pruned_sequence FROM event_store_meta WHERE id = 1",
+        )
+        watermark = int(row[0]) if row is not None else 0
+        if after_sequence < watermark:
+            oldest = await _event_fetch_one(
+                conn, "SELECT MIN(sequence) FROM task_events"
+            )
+            oldest_sequence = (
+                int(oldest[0])
+                if oldest is not None and oldest[0] is not None
+                else watermark + 1
+            )
+            raise EventCursorExpiredError(
+                after_sequence,
+                oldest_sequence,
+                last_pruned_sequence=watermark,
+            )
+
+        return [_row_to_event_record(row) for row in rows]
+
+    async def get(self, event_id: str) -> Optional[EventRecord]:
+        """按事件 ID 读取；不存在返回 None。"""
+        await self._ensure_init()
+        row = await _event_fetch_one(
+            self._conn,
+            f"SELECT {_EVENT_COLUMNS} FROM task_events WHERE event_id = ?",
+            (event_id,),
+        )
+        return _row_to_event_record(row) if row is not None else None
+
+    async def latest_sequence(self) -> int:
+        """已分配的最大序号；清理不改变该值。"""
+        await self._ensure_init()
+        row = await _event_fetch_one(
+            self._conn,
+            "SELECT next_sequence FROM event_store_meta WHERE id = 1",
+        )
+        return int(row[0]) if row is not None else 0
+
+    async def oldest_sequence(self) -> int:
+        """当前仍保留的最小序号；空存储返回 0。"""
+        await self._ensure_init()
+        row = await _event_fetch_one(
+            self._conn, "SELECT MIN(sequence) FROM task_events"
+        )
+        return int(row[0]) if row is not None and row[0] is not None else 0
+
+    async def prune(self) -> int:
+        """按保留策略清理单批事件，并清理过期死信。"""
+        await self._ensure_init()
+        conn: Any = self._conn
+        now = time.time()
+        lifecycle = self.config.terminal_retention_seconds
+        progress = self.config.progress_retention_seconds
+        batch = max(1, int(self.config.prune_batch_size))
+
+        async def _transaction(db: Any) -> int:
+            conditions: List[str] = []
+            params: List[Any] = []
+            if lifecycle > 0:
+                conditions.append(
+                    "(event_class = 'lifecycle' AND timestamp < ?)"
+                )
+                params.append(now - lifecycle)
+            if progress > 0:
+                conditions.append(
+                    "(event_class = 'progress' AND timestamp < ?)"
+                )
+                params.append(now - progress)
+
+            removed = 0
+            if conditions:
+                rows = await _event_fetch_all(
+                    db,
+                    "SELECT sequence, task_id FROM task_events "
+                    f"WHERE {' OR '.join(conditions)} "
+                    "ORDER BY timestamp ASC LIMIT ?",
+                    [*params, batch],
+                )
+                if rows:
+                    await self._delete_events_in_transaction(
+                        db,
+                        [
+                            (int(row[0]), str(row[1]))
+                            for row in rows
+                        ],
+                    )
+                    removed = len(rows)
+
+            dlq_retention = self.config.dead_letter_retention_seconds
+            if dlq_retention > 0:
+                await _event_execute(
+                    db,
+                    "DELETE FROM event_dead_letters WHERE created_at < ?",
+                    (now - dlq_retention,),
+                )
+            return removed
+
+        return int(await conn.run_transaction(_transaction))
+
+    async def purge_task(self, task_id: str) -> int:
+        """删除某任务的全部事件并推进该任务清理水位。"""
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _transaction(db: Any) -> int:
+            rows = await _event_fetch_all(
+                db,
+                "SELECT sequence, task_id FROM task_events WHERE task_id = ?",
+                (task_id,),
+            )
+            if not rows:
+                return 0
+            await self._delete_events_in_transaction(
+                db,
+                [(int(row[0]), str(row[1])) for row in rows],
+            )
+            return len(rows)
+
+        return int(await conn.run_transaction(_transaction))
+
+    async def get_offset(self, consumer: str) -> int:
+        """读取消费者位点；未提交返回 0。"""
+        self._require_consumer(consumer)
+        await self._ensure_init()
+        row = await _event_fetch_one(
+            self._conn,
+            "SELECT sequence FROM event_consumer_offsets WHERE consumer = ?",
+            (consumer,),
+        )
+        return int(row[0]) if row is not None else 0
+
+    async def commit_offset(self, consumer: str, sequence: int) -> None:
+        """提交消费者位点；允许回退，但不得越过已分配的最大序号。"""
+        self._require_consumer(consumer)
+        if sequence < 0:
+            raise ValueError("sequence must be >= 0")
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _transaction(db: Any) -> None:
+            row = await _event_fetch_one(
+                db,
+                "SELECT next_sequence FROM event_store_meta WHERE id = 1",
+            )
+            latest = int(row[0]) if row is not None else 0
+            if sequence > latest:
+                raise ValueError(
+                    "cannot commit offset beyond latest event sequence"
+                )
+            await _event_execute(
+                db,
+                "INSERT OR REPLACE INTO event_consumer_offsets "
+                "(consumer, sequence, updated_at) VALUES (?, ?, ?)",
+                (consumer, int(sequence), time.time()),
+            )
+
+        await conn.run_transaction(_transaction)
+
+    async def record_delivery_failure(
+            self,
+            consumer: str,
+            record: EventRecord,
+            error: str,
+            next_attempt_at: float,
+    ) -> int:
+        """记录一次失败并返回累计失败次数；保留完整事件快照。"""
+        self._require_consumer(consumer)
+        next_at = float(next_attempt_at)
+        if next_at < 0:
+            raise ValueError("next_attempt_at must be >= 0")
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _transaction(db: Any) -> int:
+            row = await _event_fetch_one(
+                db,
+                "SELECT attempts FROM event_delivery_retries "
+                "WHERE consumer = ? AND event_id = ?",
+                (consumer, record.event_id),
+            )
+            attempts = (int(row[0]) if row is not None else 0) + 1
+            await _event_execute(
+                db,
+                "INSERT OR REPLACE INTO event_delivery_retries "
+                "(consumer, event_id, sequence, attempts, "
+                "next_attempt_at, last_error, event_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    consumer,
+                    record.event_id,
+                    record.sequence,
+                    attempts,
+                    next_at,
+                    str(error),
+                    _record_to_json(record),
+                ),
+            )
+            return attempts
+
+        return int(await conn.run_transaction(_transaction))
+
+    async def due_deliveries(
+            self,
+            consumer: str,
+            now: float,
+            limit: int,
+    ) -> List[EventDelivery]:
+        """返回已到期的重投快照，按到期时间与序号升序。"""
+        self._require_consumer(consumer)
+        limit = int(limit)
+        if limit <= 0:
+            return []
+        await self._ensure_init()
+        rows = await _event_fetch_all(
+            self._conn,
+            "SELECT attempts, last_error, next_attempt_at, event_json "
+            "FROM event_delivery_retries "
+            "WHERE consumer = ? AND next_attempt_at <= ? "
+            "ORDER BY next_attempt_at ASC, sequence ASC LIMIT ?",
+            (consumer, float(now), limit),
+        )
+        return [
+            EventDelivery(
+                record=_record_from_json(row[3]),
+                attempts=int(row[0]),
+                last_error=row[1],
+                next_attempt_at=float(row[2]),
+            )
+            for row in rows
+        ]
+
+    async def clear_delivery_failure(self, consumer: str, event_id: str) -> None:
+        """清除指定事件的重试记录。"""
+        self._require_consumer(consumer)
+        await self._ensure_init()
+        await _event_execute(
+            self._conn,
+            "DELETE FROM event_delivery_retries "
+            "WHERE consumer = ? AND event_id = ?",
+            (consumer, event_id),
+        )
+
+    async def move_to_dead_letter(
+            self,
+            consumer: str,
+            record: EventRecord,
+            reason: str,
+    ) -> None:
+        """移入死信；死信总量达到配置上限时抛容量错误。"""
+        self._require_consumer(consumer)
+        await self._ensure_init()
+        conn: Any = self._conn
+        created_at = time.time()
+
+        async def _transaction(db: Any) -> None:
+            existing = await _event_fetch_one(
+                db,
+                "SELECT 1 FROM event_dead_letters "
+                "WHERE consumer = ? AND event_id = ?",
+                (consumer, record.event_id),
+            )
+            if existing is None:
+                row = await _event_fetch_one(
+                    db, "SELECT COUNT(*) FROM event_dead_letters"
+                )
+                total = int(row[0]) if row is not None else 0
+                if total >= self.config.max_dead_letters:
+                    raise EventStoreFullError(
+                        "dead_letter",
+                        self.config.max_dead_letters,
+                        consumer=consumer,
+                    )
+            retry = await _event_fetch_one(
+                db,
+                "SELECT attempts FROM event_delivery_retries "
+                "WHERE consumer = ? AND event_id = ?",
+                (consumer, record.event_id),
+            )
+            attempts = int(retry[0]) if retry is not None else 1
+            await _event_execute(
+                db,
+                "INSERT OR REPLACE INTO event_dead_letters "
+                "(consumer, event_id, sequence, attempts, reason, "
+                "created_at, event_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    consumer,
+                    record.event_id,
+                    record.sequence,
+                    attempts,
+                    str(reason),
+                    created_at,
+                    _record_to_json(record),
+                ),
+            )
+            await _event_execute(
+                db,
+                "DELETE FROM event_delivery_retries "
+                "WHERE consumer = ? AND event_id = ?",
+                (consumer, record.event_id),
+            )
+
+        await conn.run_transaction(_transaction)
+
+    async def list_dead_letters(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[EventDeadLetter]:
+        """分页查询死信；``consumer`` 为空时跨消费者查询。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        limit = min(int(limit), 1000)
+        if limit <= 0:
+            return []
+        await self._ensure_init()
+
+        sql = (
+            "SELECT consumer, event_id, sequence, attempts, reason, "
+            "created_at, event_json FROM event_dead_letters"
+        )
+        params: List[Any] = []
+        if consumer is not None:
+            sql += " WHERE consumer = ?"
+            params.append(consumer)
+        sql += (
+            " ORDER BY created_at ASC, sequence ASC, consumer ASC "
+            "LIMIT ? OFFSET ?"
+        )
+        params.extend([limit, offset])
+        rows = await _event_fetch_all(self._conn, sql, params)
+        return [
+            EventDeadLetter(
+                consumer=row[0],
+                event_id=row[1],
+                sequence=int(row[2]),
+                attempts=int(row[3]),
+                reason=row[4],
+                created_at=float(row[5]),
+                record=_record_from_json(row[6]),
+            )
+            for row in rows
+        ]
+
+    async def count_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """统计当前死信总量；``consumer`` 为空时跨消费者统计。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        await self._ensure_init()
+        sql = "SELECT COUNT(*) FROM event_dead_letters"
+        params: List[Any] = []
+        if consumer is not None:
+            sql += " WHERE consumer = ?"
+            params.append(consumer)
+        rows = await _event_fetch_all(self._conn, sql, params)
+        return int(rows[0][0]) if rows else 0
+
+    async def replay_dead_letter(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        """把死信重新放回重试队列，等待下一次投递。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        await self._ensure_init()
+        conn: Any = self._conn
+        replayed_at = time.time()
+
+        async def _transaction(db: Any) -> bool:
+            sql = (
+                "SELECT consumer, event_json FROM event_dead_letters "
+                "WHERE event_id = ?"
+            )
+            params: List[Any] = [event_id]
+            if consumer is not None:
+                sql += " AND consumer = ?"
+                params.append(consumer)
+            sql += " ORDER BY created_at ASC, sequence ASC LIMIT 1"
+            row = await _event_fetch_one(db, sql, params)
+            if row is None:
+                return False
+
+            name, event_json = row[0], row[1]
+            record = _record_from_json(event_json)
+            await _event_execute(
+                db,
+                "DELETE FROM event_dead_letters "
+                "WHERE consumer = ? AND event_id = ?",
+                (name, event_id),
+            )
+            await _event_execute(
+                db,
+                "INSERT OR REPLACE INTO event_delivery_retries "
+                "(consumer, event_id, sequence, attempts, "
+                "next_attempt_at, last_error, event_json) "
+                "VALUES (?, ?, ?, 0, ?, '', ?)",
+                (name, event_id, record.sequence, replayed_at, event_json),
+            )
+            return True
+
+        return bool(await conn.run_transaction(_transaction))
+
+    async def purge_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """删除死信；``consumer`` 为空时删除全部消费者的死信。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        await self._ensure_init()
+        if consumer is not None:
+            return await _event_execute(
+                self._conn,
+                "DELETE FROM event_dead_letters WHERE consumer = ?",
+                (consumer,),
+            )
+        return await _event_execute(
+            self._conn, "DELETE FROM event_dead_letters"
+        )
+
+    async def close(self) -> None:
+        """释放共享连接引用（注入连接的生命周期由调用方管理）"""
+        conn = self._conn
+        self._conn = None
+        self._initialized = False
+        if conn is not None and self._owns_connection:
+            await sqlite_compat.release_shared_connection(conn)
+
+    async def _make_room_in_transaction(
+            self,
+            db: Any,
+            need: int,
+    ) -> Optional[Tuple[int, int]]:
+        """为 ``need`` 条新事件腾出空间；生命周期事件不足时返回 None。
+
+        与 Memory 后端一致：先确认能删除足够数量再执行删除，避免「拒绝入队
+        但仍清掉旧事件」的部分副作用。
+        """
+        rows = await _event_fetch_all(
+            db,
+            "SELECT sequence, task_id FROM task_events "
+            "WHERE event_class = 'lifecycle' "
+            "ORDER BY sequence ASC LIMIT ?",
+            (need,),
+        )
+        if len(rows) < need:
+            return None
+        pairs = [(int(row[0]), str(row[1])) for row in rows]
+        await self._delete_events_in_transaction(db, pairs)
+        return len(pairs), max(sequence for sequence, _ in pairs)
+
+    async def _delete_events_in_transaction(
+            self,
+            db: Any,
+            pairs: List[Tuple[int, str]],
+    ) -> None:
+        """删除事件并回写总量、每任务计数与清理水位。"""
+        if not pairs:
+            return
+
+        grouped: Dict[str, Tuple[int, int]] = {}
+        for sequence, task_id in pairs:
+            count, max_sequence = grouped.get(task_id, (0, 0))
+            grouped[task_id] = (
+                count + 1,
+                max(max_sequence, sequence),
+            )
+
+        sequences = [sequence for sequence, _ in pairs]
+        # 分块删除，避免超出旧版 SQLite 的绑定变量上限（默认 999）
+        for start in range(0, len(sequences), 500):
+            chunk = sequences[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            await _event_execute(
+                db,
+                f"DELETE FROM task_events WHERE sequence IN ({placeholders})",
+                chunk,
+            )
+        for task_id, (count, max_sequence) in grouped.items():
+            await _event_execute(
+                db,
+                "INSERT OR IGNORE INTO task_event_meta "
+                "(task_id, last_pruned_sequence, event_count) "
+                "VALUES (?, 0, 0)",
+                (task_id,),
+            )
+            await _event_execute(
+                db,
+                "UPDATE task_event_meta SET "
+                "event_count = MAX(0, event_count - ?), "
+                "last_pruned_sequence = MAX(last_pruned_sequence, ?) "
+                "WHERE task_id = ?",
+                (count, max_sequence, task_id),
+            )
+
+        removed_count = len(pairs)
+        removed_max = max(sequences)
+        await _event_execute(
+            db,
+            "UPDATE event_store_meta SET "
+            "total_count = MAX(0, total_count - ?), "
+            "last_pruned_sequence = MAX(last_pruned_sequence, ?) "
+            "WHERE id = 1",
+            (removed_count, removed_max),
+        )
+
+    @staticmethod
+    def _validate_drafts(drafts: Sequence[EventDraft]) -> List[EventDraft]:
+        items = list(drafts)
+        for draft in items:
+            if not isinstance(draft, EventDraft):
+                raise TypeError("drafts must contain EventDraft instances")
+        return items
+
+    @staticmethod
+    def _require_consumer(consumer: str) -> None:
+        if not isinstance(consumer, str) or not consumer:
+            raise ValueError("consumer must be a non-empty string")
 
 
 def _row_to_checkpoint(row: Tuple[Any, ...]) -> CheckpointRecord:

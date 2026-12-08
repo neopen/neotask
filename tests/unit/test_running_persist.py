@@ -27,13 +27,15 @@ class CountingTaskRepository(MemoryTaskRepository):
         super().__init__()
         self.saved_fields = []
 
-    async def save_fields(self, task, fields):
+    async def save_fields(self, task, fields, *, events=()):
         self.saved_fields.append(tuple(fields))
-        return await super().save_fields(task, fields)
+        return await super().save_fields(task, fields, events=events)
 
-    async def save_fields_if_status(self, task, fields, expected):
+    async def save_fields_if_status(self, task, fields, expected, *, events=()):
         self.saved_fields.append(tuple(fields))
-        return await super().save_fields_if_status(task, fields, expected)
+        return await super().save_fields_if_status(
+            task, fields, expected, events=events
+        )
 
 
 @pytest.fixture
@@ -58,9 +60,9 @@ def _block_first_running_write(repo, monkeypatch):
             started.set()
             await release.wait()
 
-    async def blocked_save(task, fields, expected):
+    async def blocked_save(task, fields, expected, *, events=()):
         await wait_if_first(task)
-        return await original_save(task, fields, expected)
+        return await original_save(task, fields, expected, events=events)
 
     async def blocked_claim(task):
         await wait_if_first(task)
@@ -300,9 +302,9 @@ async def test_delete_waits_for_inflight_deferred_write(event_bus, monkeypatch):
     delete_called = asyncio.Event()
     original_delete = repo.delete
 
-    async def tracked_delete(task_id):
+    async def tracked_delete(task_id, *, events=()):
         delete_called.set()
-        return await original_delete(task_id)
+        return await original_delete(task_id, events=events)
 
     monkeypatch.setattr(repo, "delete", tracked_delete)
     flush = asyncio.create_task(manager.flush_deferred_running())

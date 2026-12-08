@@ -295,6 +295,90 @@ def coerce_group_limits(
 
 
 @dataclass
+class EventStoreConfig:
+    """持久化事件配置（v1.6，默认关闭）。
+
+    关闭时行为与 v1.5.1 完全一致：不建事件表/键，不产生额外写入。
+    保留期与 ``prune_interval`` 取 ``0`` 表示不按时间清理（仍受容量上限约束）。
+    """
+
+    enabled: bool = False
+    persist_progress: bool = False
+
+    #: 生命周期事件保留期（秒）；0 表示不按时间清理
+    terminal_retention_seconds: int = 86400
+    #: 进度事件保留期（秒）；0 表示不按时间清理，仅 persist_progress 时生效
+    progress_retention_seconds: int = 3600
+    #: 单节点事件总量上限
+    max_total_events: int = 1_000_000
+    #: 单任务事件条数上限
+    max_events_per_task: int = 1_000
+    #: 总量超限策略：reject 直接拒绝；prune_terminal 先清理最旧生命周期事件
+    overflow_policy: str = "reject"
+    #: 周期清理间隔（秒）；<=0 关闭周期清理
+    prune_interval: float = 60.0
+    prune_batch_size: int = 1_000
+
+    delivery_poll_interval: float = 0.5
+    delivery_batch_size: int = 100
+    delivery_max_attempts: int = 5
+    delivery_retry_base_seconds: float = 1.0
+    delivery_retry_max_seconds: float = 300.0
+
+    max_dead_letters: int = 10_000
+    #: 死信保留期（秒）；0 表示不按时间清理
+    dead_letter_retention_seconds: int = 604_800
+
+    def __post_init__(self) -> None:
+        if self.terminal_retention_seconds < 0:
+            raise ValueError("terminal_retention_seconds must be >= 0")
+        if self.progress_retention_seconds < 0:
+            raise ValueError("progress_retention_seconds must be >= 0")
+        if self.max_total_events < 1:
+            raise ValueError("max_total_events must be >= 1")
+        if self.max_events_per_task < 1:
+            raise ValueError("max_events_per_task must be >= 1")
+        if self.overflow_policy not in ("reject", "prune_terminal"):
+            raise ValueError("overflow_policy must be 'reject' or 'prune_terminal'")
+        if self.prune_interval < 0:
+            raise ValueError("prune_interval must be >= 0")
+        if self.prune_batch_size < 1:
+            raise ValueError("prune_batch_size must be >= 1")
+        if self.delivery_poll_interval <= 0:
+            raise ValueError("delivery_poll_interval must be > 0")
+        if self.delivery_batch_size < 1:
+            raise ValueError("delivery_batch_size must be >= 1")
+        if self.delivery_max_attempts < 1:
+            raise ValueError("delivery_max_attempts must be >= 1")
+        if self.delivery_retry_base_seconds <= 0:
+            raise ValueError("delivery_retry_base_seconds must be > 0")
+        if self.delivery_retry_max_seconds < self.delivery_retry_base_seconds:
+            raise ValueError(
+                "delivery_retry_max_seconds must be >= delivery_retry_base_seconds"
+            )
+        if self.max_dead_letters < 1:
+            raise ValueError("max_dead_letters must be >= 1")
+        if self.dead_letter_retention_seconds < 0:
+            raise ValueError("dead_letter_retention_seconds must be >= 0")
+
+
+def coerce_event_store(value: Any) -> EventStoreConfig:
+    """把 ``EventStoreConfig``、同名字典或 None 归一化为配置对象。"""
+    if value is None:
+        return EventStoreConfig()
+    if isinstance(value, EventStoreConfig):
+        return value
+    if isinstance(value, Mapping):
+        try:
+            return EventStoreConfig(**value)
+        except TypeError as exc:
+            raise TypeError(f"Invalid event store config: {value!r}") from exc
+    raise TypeError(
+        f"event store config must be EventStoreConfig or mapping, got {type(value)!r}"
+    )
+
+
+@dataclass
 class TaskPoolConfig:
     """TaskPool配置 - 专注于即时任务"""
 
@@ -331,6 +415,9 @@ class TaskPoolConfig:
     event_queue_max_size: Optional[int] = None  # 待处理事件队列上限；None 不设硬上限
     event_overflow_policy: str = "drop"  # 队列满时策略，目前仅支持 drop
     event_slow_handler_threshold: float = 1.0  # 单回调耗时告警阈值（秒）
+
+    # 持久化事件（v1.6）：默认关闭；启用后与状态写入同事务
+    event_store: EventStoreConfig = field(default_factory=EventStoreConfig)
 
     # 锁配置
     lock_type: str = "memory"
@@ -404,10 +491,15 @@ class TaskPoolConfig:
     def __post_init__(self):
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
+        self.event_store = coerce_event_store(self.event_store)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
             raise ValueError("rate_limit_defer_interval must be > 0")
+        if self.event_store.enabled and self.running_persist_delay > 0:
+            raise ValueError(
+                "running_persist_delay must be 0 when event_store is enabled"
+            )
         if not self.node_id:
             import os
             import socket
@@ -484,6 +576,9 @@ class SchedulerConfig:
     event_overflow_policy: str = "drop"  # 队列满时策略，目前仅支持 drop
     event_slow_handler_threshold: float = 1.0  # 单回调耗时告警阈值（秒）
 
+    # 持久化事件（v1.6）：默认关闭；启用后与状态写入同事务
+    event_store: EventStoreConfig = field(default_factory=EventStoreConfig)
+
     # 进度落库节流（时间间隔 或 增量阈值任一满足即写入）
     progress_flush_interval: float = DEFAULT_PROGRESS_FLUSH_INTERVAL
     progress_flush_delta: float = DEFAULT_PROGRESS_FLUSH_DELTA
@@ -528,10 +623,15 @@ class SchedulerConfig:
     def __post_init__(self) -> None:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
+        self.event_store = coerce_event_store(self.event_store)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
             raise ValueError("rate_limit_defer_interval must be > 0")
+        if self.event_store.enabled and self.running_persist_delay > 0:
+            raise ValueError(
+                "running_persist_delay must be 0 when event_store is enabled"
+            )
 
     @classmethod
     def memory(cls) -> "SchedulerConfig":

@@ -14,14 +14,27 @@ import copy
 import heapq
 import threading
 import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional, Dict, Iterable, List, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from neotask.common.exceptions import EventCursorExpiredError, EventStoreFullError
 from neotask.common.logger import debug, is_debug_enabled, warning
+from neotask.models.config import EventStoreConfig
+from neotask.models.event import (
+    EVENT_CLASS_LIFECYCLE,
+    EVENT_CLASS_PROGRESS,
+    EventDeadLetter,
+    EventDelivery,
+    EventDraft,
+    EventRecord,
+)
 from neotask.models.task import Task, TaskStatus
 from neotask.storage.base import (
     CheckpointRecord,
     CheckpointRepository,
+    EventRepository,
     TaskRepository,
     QueueRepository,
     new_cost_summary,
@@ -29,6 +42,24 @@ from neotask.storage.base import (
     recent_task_sort_key,
     waiting_timeout_at,
 )
+
+
+@dataclass
+class _TaskEventMeta:
+    """单任务事件水位与计数。"""
+
+    last_pruned_sequence: int = 0
+    event_count: int = 0
+
+
+@dataclass
+class _DeliveryRetry:
+    """进程内重投状态；保留事件快照以跨事件本体清理继续投递。"""
+
+    record: EventRecord
+    attempts: int
+    next_attempt_at: float
+    last_error: str = ""
 
 
 class MemoryTaskRepository(TaskRepository):
@@ -41,26 +72,59 @@ class MemoryTaskRepository(TaskRepository):
     def __init__(self):
         self._tasks: Dict[str, Task] = {}
         self._start_claims: Dict[str, Task] = {}
-        # 仓储可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁
-        self._lock = threading.Lock()
+        # 仓储可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁；
+        # RLock 允许在同一锁区间内追加共享锁的事件仓储（v1.6 原子写入）
+        self._lock = threading.RLock()
 
-    async def save(self, task: Task) -> None:
+    @property
+    def event_lock(self) -> Any:
+        """与内存事件仓储共享的写锁，用于同锁区间完成状态与事件写入。"""
+        return self._lock
+
+    async def _append_events_locked(
+            self,
+            events: Sequence[EventDraft],
+    ) -> None:
+        """在已持锁状态下追加事件；容量不足时在任务写入前失败。"""
+        if not events:
+            return
+        repository = self.event_repository
+        if repository is None:
+            raise RuntimeError(
+                "durable events requested but no event repository is attached"
+            )
+        await repository.append(events)
+
+    async def save(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> None:
         """保存任务（保存独立副本，避免外部修改）
 
         Args:
             task: 要保存的任务对象
+            events: 与本次写入同锁区间提交的事件草稿
         """
+        snapshot = task.clone()
         with self._lock:
-            self._tasks[task.task_id] = task.clone()
+            await self._append_events_locked(events)
+            self._tasks[task.task_id] = snapshot
             if task.status != TaskStatus.PENDING:
                 self._start_claims.pop(task.task_id, None)
             debug(f"Task {task.task_id} saved to memory repository")
 
-    async def save_batch(self, tasks: List[Task]) -> List[str]:
+    async def save_batch(
+            self,
+            tasks: List[Task],
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> List[str]:
         """批量保存任务（跳过已存在的 task_id）
 
         先完成整批拷贝，再一次性写入字典；任一任务拷贝失败都不会留下
-        半批数据。
+        半批数据。``events`` 只为实际新增的任务追加。
         """
         if not tasks:
             return []
@@ -70,19 +134,33 @@ class MemoryTaskRepository(TaskRepository):
 
         saved: List[str] = []
         with self._lock:
-            for task_id, snapshot in snapshots:
-                if task_id in self._tasks:
-                    continue
+            added = [
+                (task_id, snapshot)
+                for task_id, snapshot in snapshots
+                if task_id not in self._tasks
+            ]
+            saved_ids = {task_id for task_id, _ in added}
+            await self._append_events_locked([
+                draft for draft in events if draft.task_id in saved_ids
+            ])
+            for task_id, snapshot in added:
                 self._tasks[task_id] = snapshot
                 saved.append(task_id)
         return saved
 
-    async def save_if_absent(self, task: Task) -> bool:
-        """保存新任务（已存在则跳过），一次加锁完成查重与写入"""
+    async def save_if_absent(
+            self,
+            task: Task,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
+        """保存新任务（已存在则跳过），一次加锁完成查重、事件与写入"""
         with self._lock:
             if task.task_id in self._tasks:
                 return False
-            self._tasks[task.task_id] = task.clone()
+            snapshot = task.clone()
+            await self._append_events_locked(events)
+            self._tasks[task.task_id] = snapshot
         return True
 
     async def claim_start(self, task_id: str, node_id: str) -> bool:
@@ -119,13 +197,20 @@ class MemoryTaskRepository(TaskRepository):
             self._tasks[task.task_id] = stored.clone()
             return True
 
-    async def save_fields(self, task: Task, fields: Iterable[str]) -> bool:
+    async def save_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """只合并指定字段，避免字段更新顺带写入本地执行状态"""
         field_names = tuple(fields)
         with self._lock:
             stored = self._tasks.get(task.task_id)
             if stored is None:
                 return False
+            await self._append_events_locked(events)
             for field in field_names:
                 setattr(stored, field, getattr(task, field))
             if "status" in field_names or stored.status != TaskStatus.PENDING:
@@ -134,7 +219,12 @@ class MemoryTaskRepository(TaskRepository):
         return True
 
     async def save_fields_if_status(
-            self, task: Task, fields: Iterable[str], expected
+            self,
+            task: Task,
+            fields: Iterable[str],
+            expected,
+            *,
+            events: Sequence[EventDraft] = (),
     ) -> bool:
         """状态 CAS：在锁内比较当前状态，只合并请求字段"""
         expected_value = self._status_value(expected)
@@ -143,6 +233,7 @@ class MemoryTaskRepository(TaskRepository):
             stored = self._tasks.get(task.task_id)
             if stored is None or stored.status.value != expected_value:
                 return False
+            await self._append_events_locked(events)
             for field in field_names:
                 setattr(stored, field, getattr(task, field))
             self._tasks[task.task_id] = stored.clone()
@@ -169,17 +260,24 @@ class MemoryTaskRepository(TaskRepository):
                 debug(f"Task {task_id} not found in memory repository")
             return None
 
-    async def delete(self, task_id: str) -> bool:
+    async def delete(
+            self,
+            task_id: str,
+            *,
+            events: Sequence[EventDraft] = (),
+    ) -> bool:
         """删除任务
 
         Args:
             task_id: 任务ID
+            events: 仅在实际删除成功时追加的事件草稿
 
         Returns:
             是否成功删除
         """
         with self._lock:
             if task_id in self._tasks:
+                await self._append_events_locked(events)
                 del self._tasks[task_id]
                 self._start_claims.pop(task_id, None)
                 debug(f"Task {task_id} deleted from memory repository")
@@ -425,6 +523,501 @@ class MemoryCheckpointRepository(CheckpointRepository):
         """统计全部任务保留的 checkpoint 版本数"""
         with self._lock:
             return sum(len(records) for records in self._records.values())
+
+
+class MemoryEventRepository(EventRepository):
+    """进程内持久化事件存储（v1.6）。
+
+    数据结构：``OrderedDict`` 保存全局事件顺序，按任务维护事件 ID 队列，
+    另存消费者位点、重试状态与死信快照。所有操作共用一把锁；启用原子事件
+    写入时由工厂注入任务仓储的锁，使「任务状态 + 事件」在同一个线程锁区间
+    内完成。
+
+    与 SQLite / Redis 不同，进程重启后事件、位点、重试与死信全部丢失；
+    这里只承诺进程内重放与补偿。
+    """
+
+    def __init__(
+            self,
+            config: Optional[EventStoreConfig] = None,
+            *,
+            lock: Optional[Any] = None,
+    ):
+        self.config = config or EventStoreConfig(enabled=True)
+        self._lock = lock if lock is not None else threading.Lock()
+        self._events: Dict[str, EventRecord] = OrderedDict()
+        self._task_events: Dict[str, Deque[str]] = {}
+        self._task_meta: Dict[str, _TaskEventMeta] = {}
+        self._offsets: Dict[str, int] = {}
+        self._retries: Dict[str, Dict[str, _DeliveryRetry]] = {}
+        self._dead_letters: Dict[str, Dict[str, EventDeadLetter]] = {}
+        self._latest_sequence = 0
+        self._last_pruned_sequence = 0
+        self._count = 0
+
+    async def append(self, drafts: Sequence[EventDraft]) -> List[EventRecord]:
+        """原子追加事件；容量不足时不产生任何部分写入。"""
+        items = list(drafts)
+        if not items:
+            return []
+        for draft in items:
+            if not isinstance(draft, EventDraft):
+                raise TypeError("drafts must contain EventDraft instances")
+
+        with self._lock:
+            per_task: Dict[str, int] = {}
+            for draft in items:
+                per_task[draft.task_id] = per_task.get(draft.task_id, 0) + 1
+            for task_id, added in per_task.items():
+                meta = self._task_meta.get(task_id)
+                current = meta.event_count if meta is not None else 0
+                if current + added > self.config.max_events_per_task:
+                    raise EventStoreFullError(
+                        "task",
+                        self.config.max_events_per_task,
+                        task_id=task_id,
+                    )
+
+            if self._count + len(items) > self.config.max_total_events:
+                if self.config.overflow_policy != "prune_terminal":
+                    raise EventStoreFullError(
+                        "total", self.config.max_total_events
+                    )
+                # 只有能腾出足够空间时才删除，避免“拒绝入队但仍清掉旧事件”
+                if not self._make_room_locked(len(items)):
+                    raise EventStoreFullError(
+                        "total", self.config.max_total_events
+                    )
+
+            prepared: List[EventRecord] = []
+            next_sequence = self._latest_sequence
+            for draft in items:
+                next_sequence += 1
+                # 深拷贝在写入任何内部结构之前完成，拷贝失败不会留下半批事件
+                prepared.append(draft.to_record(next_sequence).clone())
+
+            self._latest_sequence = next_sequence
+            for record in prepared:
+                self._events[record.event_id] = record
+                self._task_events.setdefault(record.task_id, deque()).append(
+                    record.event_id
+                )
+                meta = self._task_meta.setdefault(record.task_id, _TaskEventMeta())
+                meta.event_count += 1
+                self._count += 1
+            return [record.clone() for record in prepared]
+
+    async def list_by_task(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types: Optional[Iterable[str]] = None,
+    ) -> List[EventRecord]:
+        """按任务查询事件；游标早于该任务清理水位时抛过期错误。"""
+        if after_sequence < 0:
+            raise ValueError("after_sequence must be >= 0")
+        limit = min(int(limit), 1000)
+        if limit <= 0:
+            return []
+        wanted = set(event_types) if event_types is not None else None
+
+        with self._lock:
+            meta = self._task_meta.get(task_id)
+            if meta is not None and after_sequence < meta.last_pruned_sequence:
+                raise EventCursorExpiredError(
+                    after_sequence,
+                    self._oldest_task_sequence_locked(task_id, meta),
+                    last_pruned_sequence=meta.last_pruned_sequence,
+                    task_id=task_id,
+                )
+
+            results: List[EventRecord] = []
+            for event_id in self._task_events.get(task_id, ()):
+                record = self._events.get(event_id)
+                if record is None or record.sequence <= after_sequence:
+                    continue
+                if wanted is not None and record.event_type not in wanted:
+                    continue
+                results.append(record.clone())
+                if len(results) >= limit:
+                    break
+            return results
+
+    async def list_after(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types: Optional[Iterable[str]] = None,
+    ) -> List[EventRecord]:
+        """跨任务查询事件；游标早于全局清理水位时抛过期错误。"""
+        if after_sequence < 0:
+            raise ValueError("after_sequence must be >= 0")
+        limit = min(int(limit), 1000)
+        if limit <= 0:
+            return []
+        wanted = set(event_types) if event_types is not None else None
+
+        with self._lock:
+            if after_sequence < self._last_pruned_sequence:
+                raise EventCursorExpiredError(
+                    after_sequence,
+                    self._oldest_global_sequence_locked(),
+                    last_pruned_sequence=self._last_pruned_sequence,
+                )
+
+            results: List[EventRecord] = []
+            for record in self._events.values():
+                if record.sequence <= after_sequence:
+                    continue
+                if wanted is not None and record.event_type not in wanted:
+                    continue
+                results.append(record.clone())
+                if len(results) >= limit:
+                    break
+            return results
+
+    async def get(self, event_id: str) -> Optional[EventRecord]:
+        """按事件 ID 读取；返回数据深拷贝。"""
+        with self._lock:
+            record = self._events.get(event_id)
+            return record.clone() if record is not None else None
+
+    async def latest_sequence(self) -> int:
+        """已分配的最大序号；清理不改变该值。"""
+        with self._lock:
+            return self._latest_sequence
+
+    async def oldest_sequence(self) -> int:
+        """当前仍保留的最小序号；空存储返回 0。"""
+        with self._lock:
+            for record in self._events.values():
+                return record.sequence
+            return 0
+
+    async def prune(self) -> int:
+        """按保留策略清理单批事件，并清理过期死信。"""
+        now = time.time()
+        lifecycle_retention = self.config.terminal_retention_seconds
+        progress_retention = self.config.progress_retention_seconds
+        with self._lock:
+            expired: List[str] = []
+            for event_id, record in self._events.items():
+                if record.event_class == EVENT_CLASS_PROGRESS:
+                    if (
+                        progress_retention > 0
+                        and record.timestamp < now - progress_retention
+                    ):
+                        expired.append(event_id)
+                elif (
+                    lifecycle_retention > 0
+                    and record.timestamp < now - lifecycle_retention
+                ):
+                    expired.append(event_id)
+            expired = expired[:max(1, int(self.config.prune_batch_size))]
+            for event_id in expired:
+                self._remove_event_locked(event_id)
+            self._prune_dead_letters_locked(now)
+            return len(expired)
+    async def purge_task(self, task_id: str) -> int:
+        """删除某任务的全部事件并推进该任务清理水位。"""
+        with self._lock:
+            event_ids = list(self._task_events.get(task_id, ()))
+            removed = 0
+            for event_id in event_ids:
+                if self._remove_event_locked(event_id):
+                    removed += 1
+            return removed
+
+    async def get_offset(self, consumer: str) -> int:
+        """读取消费者位点；未提交返回 0。"""
+        self._require_consumer(consumer)
+        with self._lock:
+            return self._offsets.get(consumer, 0)
+
+    async def commit_offset(self, consumer: str, sequence: int) -> None:
+        """提交消费者位点；允许回退，但不得越过已分配的最大序号。"""
+        self._require_consumer(consumer)
+        if sequence < 0:
+            raise ValueError("sequence must be >= 0")
+        with self._lock:
+            if sequence > self._latest_sequence:
+                raise ValueError(
+                    "cannot commit offset beyond latest event sequence"
+                )
+            self._offsets[consumer] = int(sequence)
+
+    async def record_delivery_failure(
+            self,
+            consumer: str,
+            record: EventRecord,
+            error: str,
+            next_attempt_at: float,
+    ) -> int:
+        """记录一次失败并返回累计失败次数。"""
+        self._require_consumer(consumer)
+        next_at = float(next_attempt_at)
+        if next_at < 0:
+            raise ValueError("next_attempt_at must be >= 0")
+        with self._lock:
+            entries = self._retries.setdefault(consumer, {})
+            state = entries.get(record.event_id)
+            attempts = (state.attempts if state is not None else 0) + 1
+            entries[record.event_id] = _DeliveryRetry(
+                record=record.clone(),
+                attempts=attempts,
+                next_attempt_at=next_at,
+                last_error=str(error),
+            )
+            return attempts
+
+    async def due_deliveries(
+            self,
+            consumer: str,
+            now: float,
+            limit: int,
+    ) -> List[EventDelivery]:
+        """返回已到期的重投快照，按到期时间与序号升序。"""
+        self._require_consumer(consumer)
+        limit = int(limit)
+        if limit <= 0:
+            return []
+        with self._lock:
+            entries = self._retries.get(consumer, {})
+            due = [
+                state for state in entries.values()
+                if state.next_attempt_at <= now
+            ]
+            due.sort(
+                key=lambda state: (
+                    state.next_attempt_at,
+                    state.record.sequence,
+                )
+            )
+            return [
+                EventDelivery(
+                    record=state.record.clone(),
+                    attempts=state.attempts,
+                    last_error=state.last_error,
+                    next_attempt_at=state.next_attempt_at,
+                )
+                for state in due[:limit]
+            ]
+
+    async def clear_delivery_failure(self, consumer: str, event_id: str) -> None:
+        """清除指定事件的重试记录。"""
+        self._require_consumer(consumer)
+        with self._lock:
+            entries = self._retries.get(consumer)
+            if entries is None:
+                return
+            entries.pop(event_id, None)
+            if not entries:
+                self._retries.pop(consumer, None)
+
+    async def move_to_dead_letter(
+            self,
+            consumer: str,
+            record: EventRecord,
+            reason: str,
+    ) -> None:
+        """移入死信；死信总量达到配置上限时抛容量错误。"""
+        self._require_consumer(consumer)
+        with self._lock:
+            entries = self._dead_letters.get(consumer)
+            already_exists = (
+                entries is not None and record.event_id in entries
+            )
+            total = sum(len(items) for items in self._dead_letters.values())
+            if not already_exists and total >= self.config.max_dead_letters:
+                raise EventStoreFullError(
+                    "dead_letter",
+                    self.config.max_dead_letters,
+                    consumer=consumer,
+                )
+
+            snapshot = record.clone()
+            retry = self._retries.get(consumer, {}).pop(record.event_id, None)
+            if consumer in self._retries and not self._retries[consumer]:
+                self._retries.pop(consumer, None)
+            if entries is None:
+                entries = OrderedDict()
+                self._dead_letters[consumer] = entries
+            entries[record.event_id] = EventDeadLetter(
+                consumer=consumer,
+                event_id=record.event_id,
+                sequence=record.sequence,
+                attempts=retry.attempts if retry is not None else 1,
+                reason=str(reason),
+                created_at=time.time(),
+                record=snapshot,
+            )
+
+    async def list_dead_letters(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[EventDeadLetter]:
+        """分页查询死信；指定消费者时只返回该消费者的死信。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+        limit = min(int(limit), 1000)
+        if limit <= 0:
+            return []
+        with self._lock:
+            consumers = [consumer] if consumer is not None else list(
+                self._dead_letters
+            )
+            items: List[EventDeadLetter] = []
+            for name in consumers:
+                items.extend(self._dead_letters.get(name, {}).values())
+            items.sort(
+                key=lambda item: (
+                    item.created_at,
+                    item.sequence,
+                    item.consumer,
+                )
+            )
+            return [item.clone() for item in items[offset:offset + limit]]
+
+    async def count_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """统计当前死信总量；指定消费者时只统计该消费者的死信。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        with self._lock:
+            if consumer is not None:
+                entries = self._dead_letters.get(consumer)
+                return len(entries) if entries is not None else 0
+            return sum(len(items) for items in self._dead_letters.values())
+
+    async def replay_dead_letter(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        """把死信重新放回重试队列，等待下一次投递。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        with self._lock:
+            consumers = [consumer] if consumer is not None else list(
+                self._dead_letters
+            )
+            for name in consumers:
+                entries = self._dead_letters.get(name)
+                if not entries:
+                    continue
+                letter = entries.get(event_id)
+                if letter is None:
+                    continue
+                snapshot = letter.record.clone()
+                entries.pop(event_id, None)
+                if not entries:
+                    self._dead_letters.pop(name, None)
+                self._retries.setdefault(name, {})[event_id] = _DeliveryRetry(
+                    record=snapshot,
+                    attempts=0,
+                    next_attempt_at=time.time(),
+                )
+                return True
+            return False
+
+    async def purge_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """删除死信；``consumer`` 为空时删除全部消费者的死信。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        with self._lock:
+            if consumer is not None:
+                entries = self._dead_letters.pop(consumer, None)
+                return len(entries) if entries is not None else 0
+            total = sum(len(items) for items in self._dead_letters.values())
+            self._dead_letters.clear()
+            return total
+
+    def _oldest_task_sequence_locked(
+            self,
+            task_id: str,
+            meta: _TaskEventMeta,
+    ) -> int:
+        """任务当前最早可见序号；无剩余事件时取水位下一条。"""
+        for event_id in self._task_events.get(task_id, ()):
+            record = self._events.get(event_id)
+            if record is not None:
+                return record.sequence
+        return meta.last_pruned_sequence + 1
+
+    def _oldest_global_sequence_locked(self) -> int:
+        """全局当前最早可见序号；空存储时取水位下一条。"""
+        for record in self._events.values():
+            return record.sequence
+        return self._last_pruned_sequence + 1
+
+    def _make_room_locked(self, incoming: int) -> bool:
+        """为 incoming 条新事件腾出空间；生命周期事件不足时返回 False。"""
+        need = self._count + incoming - self.config.max_total_events
+        if need <= 0:
+            return True
+        candidates = [
+            event_id for event_id, record in self._events.items()
+            if record.event_class == EVENT_CLASS_LIFECYCLE
+        ][:need]
+        if len(candidates) < need:
+            return False
+        for event_id in candidates:
+            self._remove_event_locked(event_id)
+        return True
+
+    def _remove_event_locked(self, event_id: str) -> bool:
+        """删除单个事件并回写计数与任务/全局水位。"""
+        record = self._events.pop(event_id, None)
+        if record is None:
+            return False
+
+        task_events = self._task_events.get(record.task_id)
+        if task_events is not None:
+            try:
+                task_events.remove(event_id)
+            except ValueError:
+                pass
+            if not task_events:
+                self._task_events.pop(record.task_id, None)
+
+        meta = self._task_meta.get(record.task_id)
+        if meta is None:
+            meta = _TaskEventMeta()
+            self._task_meta[record.task_id] = meta
+        meta.event_count = max(0, meta.event_count - 1)
+        meta.last_pruned_sequence = max(
+            meta.last_pruned_sequence, record.sequence
+        )
+        self._last_pruned_sequence = max(
+            self._last_pruned_sequence, record.sequence
+        )
+        self._count = max(0, self._count - 1)
+        return True
+
+    def _prune_dead_letters_locked(self, now: float) -> None:
+        retention = self.config.dead_letter_retention_seconds
+        if retention <= 0:
+            return
+        cutoff = now - retention
+        for name in list(self._dead_letters):
+            entries = self._dead_letters[name]
+            expired = [
+                event_id for event_id, letter in entries.items()
+                if letter.created_at < cutoff
+            ]
+            for event_id in expired:
+                entries.pop(event_id, None)
+            if not entries:
+                self._dead_letters.pop(name, None)
+
+    @staticmethod
+    def _require_consumer(consumer: str) -> None:
+        if not isinstance(consumer, str) or not consumer:
+            raise ValueError("consumer must be a non-empty string")
 
 
 class MemoryQueueRepository(QueueRepository):

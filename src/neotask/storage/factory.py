@@ -12,24 +12,33 @@ See LICENSE File For Details.
 
 from typing import Any, Tuple, Optional, cast
 from neotask.common.exceptions import UnsupportedFeatureError
-from neotask.models.config import StorageConfig, StorageType
+from neotask.models.config import (
+    EventStoreConfig,
+    StorageConfig,
+    StorageType,
+    coerce_event_store,
+)
 from neotask.storage.base import (
     CheckpointRepository,
+    EventRepository,
     TaskRepository,
     QueueRepository,
 )
 from neotask.storage.memory import (
     MemoryCheckpointRepository,
+    MemoryEventRepository,
     MemoryTaskRepository,
     MemoryQueueRepository,
 )
 from neotask.storage.redis import (
     RedisCheckpointRepository,
+    RedisEventRepository,
     RedisTaskRepository,
     RedisQueueRepository,
 )
 from neotask.storage.sqlite import (
     SQLiteCheckpointRepository,
+    SQLiteEventRepository,
     SQLiteTaskRepository,
     SQLiteQueueRepository,
 )
@@ -212,6 +221,54 @@ class StorageFactory:
             )
 
         raise UnsupportedFeatureError("checkpoint", str(storage_type))
+
+    @staticmethod
+    def create_event_repository(
+            config: StorageConfig,
+            event_config: Optional[EventStoreConfig] = None,
+            *,
+            task_repo: Optional[TaskRepository] = None,
+    ) -> Optional[EventRepository]:
+        """创建持久化事件仓储（v1.6）。
+
+        与 ``create_checkpoint_repo`` 一样独立成函数，不改 ``create()`` 的
+        返回签名。事件关闭时返回 ``None``；Memory 与任务仓储共享写锁。
+
+        Args:
+            config: 存储配置
+            event_config: 事件存储配置；None 视为关闭
+            task_repo: 可选的既有任务仓储，Memory 下用于共享锁
+
+        Raises:
+            UnsupportedFeatureError: 当前后端尚未实现事件存储
+        """
+        event_config = coerce_event_store(event_config)
+        if not event_config.enabled:
+            return None
+
+        storage_type = config.type
+        if storage_type == StorageType.MEMORY:
+            lock = getattr(task_repo, "event_lock", None)
+            return MemoryEventRepository(event_config, lock=lock)
+
+        if storage_type == StorageType.SQLITE:
+            pragmas = _sqlite_pragmas(config)
+            return SQLiteEventRepository(
+                config.sqlite_path,
+                config=event_config,
+                pragmas=pragmas,
+            )
+
+        if storage_type == StorageType.REDIS:
+            if not config.redis_url:
+                raise ValueError("Redis URL is required for Redis storage")
+            return RedisEventRepository(
+                config.redis_url,
+                config.redis_max_connections,
+                config=event_config,
+            )
+
+        raise UnsupportedFeatureError("event store", str(storage_type))
 
 
 class RepositoryFactory:

@@ -22,16 +22,22 @@ from neotask.common.constants import (
     DEFAULT_RUNNING_PERSIST_DELAY,
 )
 from neotask.common.logger import info, warning
-from neotask.common.exceptions import UnknownGroupError
+from neotask.common.exceptions import (
+    UnknownGroupError,
+    UnsupportedFeatureError,
+)
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
+from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.monitor.metrics import MetricsCollector
 from neotask.models.config import (
+    EventStoreConfig,
     GroupLimit,
     StorageType,
+    coerce_event_store,
     coerce_group_limit,
     coerce_group_limits,
 )
@@ -97,6 +103,9 @@ class EngineConfig:
     event_overflow_policy: str = "drop"  # 队列满时策略，目前仅支持 drop
     event_slow_handler_threshold: float = 1.0  # 单回调耗时告警阈值（秒）
 
+    # 持久化事件（v1.6）：默认关闭；启用后与状态写入同事务
+    event_store: EventStoreConfig = field(default_factory=EventStoreConfig)
+
     # 锁配置
     lock_type: str = "memory"
 
@@ -117,10 +126,15 @@ class EngineConfig:
     def __post_init__(self) -> None:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
+        self.event_store = coerce_event_store(self.event_store)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
             raise ValueError("rate_limit_defer_interval must be > 0")
+        if self.event_store.enabled and self.running_persist_delay > 0:
+            raise ValueError(
+                "running_persist_delay must be 0 when event_store is enabled"
+            )
         if not self.node_id:
             import os
             import socket
@@ -169,6 +183,8 @@ class TaskEngine:
         # 基础设施
         self._task_repo: Optional[TaskRepository] = None
         self._queue_repo: Optional[QueueRepository] = None
+        self._event_repo = None
+        self._event_dispatcher = None
         self._checkpoint_repo = checkpoint_repo
         self._owns_checkpoint_repo = False
         self._executor: Optional[TaskExecutor] = None
@@ -177,6 +193,7 @@ class TaskEngine:
 
         self._background_tasks: List[asyncio.Task] = []
         self._waiting_scan_task: Optional[asyncio.Task] = None
+        self._event_prune_task: Optional[asyncio.Task] = None
         self._stop_task: Optional[asyncio.Task] = None
         self._lifecycle_lock: Optional[asyncio.Lock] = None
         self._group_warned: set = set()
@@ -210,6 +227,10 @@ class TaskEngine:
             self._checkpoint_repo, "ensure_ready"
         ):
             await self._checkpoint_repo.ensure_ready()
+        if self._event_repo is not None and hasattr(
+            self._event_repo, "ensure_ready"
+        ):
+            await self._event_repo.ensure_ready()
 
         # 2. 初始化事件总线
         self._event_bus = EventBus(
@@ -239,6 +260,9 @@ class TaskEngine:
             running_persist_delay=self.config.running_persist_delay,
             checkpoint_repo=self._checkpoint_repo,
             checkpoint_keep_versions=self.config.checkpoint_keep_versions,
+            durable_events=self.config.event_store.enabled,
+            node_id=self.config.node_id,
+            persist_progress=self.config.event_store.persist_progress,
         )
 
         # 6. 初始化分发器
@@ -304,6 +328,17 @@ class TaskEngine:
             self._checkpoint_repo = StorageFactory.create_checkpoint_repo(storage_config)
             self._owns_checkpoint_repo = True
 
+        if self.config.event_store.enabled:
+            self._event_repo = StorageFactory.create_event_repository(
+                storage_config,
+                self.config.event_store,
+                task_repo=self._task_repo,
+            )
+            self._task_repo.attach_event_repository(self._event_repo)
+            self._event_dispatcher = DurableEventDispatcher(
+                self._event_repo, self.config.event_store
+            )
+
     async def _init_executor(self) -> None:
         """初始化执行器"""
         if self.config.executor_func is None:
@@ -337,6 +372,9 @@ class TaskEngine:
             await self._event_bus.start()
             await self._queue_scheduler.start()
 
+            if self._event_dispatcher is not None:
+                await self._event_dispatcher.start()
+
             if self.config.storage_type == StorageType.SQLITE:
                 assert self._lifecycle_manager is not None
                 assert self._queue_scheduler is not None
@@ -361,6 +399,14 @@ class TaskEngine:
             if self.config.waiting_scan_interval > 0:
                 self._waiting_scan_task = asyncio.create_task(
                     self._waiting_timeout_loop()
+                )
+
+            if (
+                self._event_repo is not None
+                and self.config.event_store.prune_interval > 0
+            ):
+                self._event_prune_task = asyncio.create_task(
+                    self._event_prune_loop()
                 )
 
             self._running = True
@@ -410,6 +456,10 @@ class TaskEngine:
         # 停止事件总线
         await self._event_bus.stop()
 
+        # 停止持久化事件拉取；未处理事件保留在存储中
+        if self._event_dispatcher is not None:
+            await self._event_dispatcher.stop()
+
         # 停止写回任务并落库剩余进度（必须在关闭存储连接之前）
         await self._lifecycle_manager.stop_progress_flusher()
 
@@ -422,6 +472,14 @@ class TaskEngine:
                 pass
             self._waiting_scan_task = None
 
+        if self._event_prune_task:
+            self._event_prune_task.cancel()
+            try:
+                await self._event_prune_task
+            except asyncio.CancelledError:
+                pass
+            self._event_prune_task = None
+
         # 关闭存储连接
         if hasattr(self._task_repo, 'close'):
             await self._task_repo.close()
@@ -429,6 +487,8 @@ class TaskEngine:
             await self._queue_repo.close()
         if self._checkpoint_repo is not None and hasattr(self._checkpoint_repo, 'close'):
             await self._checkpoint_repo.close()
+        if self._event_repo is not None and hasattr(self._event_repo, 'close'):
+            await self._event_repo.close()
         if self._owns_checkpoint_repo:
             self._checkpoint_repo = None
             self._owns_checkpoint_repo = False
@@ -509,6 +569,106 @@ class TaskEngine:
         """获取任务结果"""
         task = await self._lifecycle_manager.get_task(task_id)
         return task.result if task else None
+
+    def _require_event_repo(self):
+        if self._event_repo is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        return self._event_repo
+
+    async def list_task_events(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.list_by_task(
+            task_id, after_sequence, limit, event_types
+        )
+
+    async def list_events(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.list_after(
+            after_sequence, limit, event_types
+        )
+
+    async def get_event(self, event_id: str):
+        """按事件 ID 读取持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.get(event_id)
+
+    async def latest_event_sequence(self) -> int:
+        """已分配的最大事件序号"""
+        repository = self._require_event_repo()
+        return await repository.latest_sequence()
+
+    async def purge_task_events(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件"""
+        repository = self._require_event_repo()
+        return await repository.purge_task(task_id)
+
+    async def list_dead_letters(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ):
+        """查询事件死信，按创建时间升序"""
+        repository = self._require_event_repo()
+        return await repository.list_dead_letters(consumer, limit, offset)
+
+    async def replay_dead_letter(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        """把死信重新放回投递队列；找到并重放返回 True"""
+        repository = self._require_event_repo()
+        return bool(await repository.replay_dead_letter(event_id, consumer))
+
+    async def purge_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """删除事件死信，返回删除数量"""
+        repository = self._require_event_repo()
+        return int(await repository.purge_dead_letters(consumer))
+
+    async def register_event_consumer(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者"""
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.register(name, handler, start_from)
+
+    async def unregister_event_consumer(self, name: str) -> None:
+        """注销消费者；保留持久位点"""
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.unregister(name)
+
+    async def reset_event_consumer(self, name: str, sequence: int) -> None:
+        """显式回退/前跳消费者位点"""
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.reset(name, sequence)
 
     async def cancel(self, task_id: str) -> bool:
         """取消任务"""
@@ -649,6 +809,20 @@ class TaskEngine:
                 raise
             except Exception as e:
                 warning(f"Waiting timeout scan failed: {e}")
+
+    async def _event_prune_loop(self) -> None:
+        """按保留策略周期清理持久化事件与过期死信"""
+        interval = self.config.event_store.prune_interval
+        if self._event_repo is None or interval <= 0:
+            return
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await self._event_repo.prune()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                warning(f"Durable event prune failed: {e}")
 
     @property
     def event_bus(self) -> Optional[EventBus]:

@@ -81,6 +81,71 @@ class QueueFullError(TaskSchedulerError):
         self.queue_size = queue_size
 
 
+class EventStoreFullError(TaskSchedulerError):
+    """持久化事件达到容量上限（总量、单任务或死信）。
+
+    Args:
+        reason: ``"total"`` / ``"task"`` / ``"dead_letter"``
+        limit: 触发的上限值
+        task_id: 单任务超限时的任务 ID
+        consumer: 死信超限时的消费者名
+    """
+
+    def __init__(
+            self,
+            reason: str,
+            limit: int,
+            *,
+            task_id: Optional[str] = None,
+            consumer: Optional[str] = None,
+    ):
+        if reason == "task" and task_id:
+            message = f"Event store for task {task_id} is full (max: {limit})"
+        elif reason == "dead_letter":
+            scope = f" for consumer {consumer}" if consumer else ""
+            message = f"Event dead letter store{scope} is full (max: {limit})"
+        else:
+            message = f"Event store is full (max: {limit})"
+        super().__init__(message)
+        self.reason = reason
+        self.limit = limit
+        self.task_id = task_id
+        self.consumer = consumer
+
+
+class EventCursorExpiredError(TaskSchedulerError):
+    """事件游标落在已清理区间。
+
+    Args:
+        cursor: 调用方请求的 ``after_sequence``
+        oldest_sequence: 当前最早可能仍可读取的序号（仅作提示）
+        last_pruned_sequence: 已清理水位；游标小于它即过期
+        task_id: 单任务查询时的任务 ID
+    """
+
+    def __init__(
+            self,
+            cursor: int,
+            oldest_sequence: int,
+            *,
+            last_pruned_sequence: Optional[int] = None,
+            task_id: Optional[str] = None,
+    ):
+        scope = f" for task {task_id}" if task_id else ""
+        detail = (
+            f"; last pruned sequence: {last_pruned_sequence}"
+            if last_pruned_sequence is not None else ""
+        )
+        super().__init__(
+            f"Event cursor {cursor} has expired{scope} "
+            f"(oldest available sequence: {oldest_sequence}{detail})"
+        )
+        self.cursor = cursor
+        self.oldest_sequence = oldest_sequence
+        self.last_pruned_sequence = last_pruned_sequence
+        self.task_id = task_id
+
+
 class BatchSubmitError(TaskSchedulerError):
     """批量提交失败（默认全有或全无语义）
 

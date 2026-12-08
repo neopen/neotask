@@ -17,10 +17,21 @@ _HELP = """NeoTask CLI
 
 用法：
   neotask webui --executor M:F    启动单节点任务操作台（查看任务、signal/cancel/retry）
+  neotask events [参数...]        只读查看持久化事件（sqlite / redis 事件存储）
   neotask --benchmark [参数...]   运行轻量性能自测（用自己的 executor 验证吞吐/延迟）
   neotask benchmark [参数...]     同上（子命令写法）
   neotask --version               显示版本号
   neotask --help                  显示本帮助
+
+事件参数（neotask events --help 查看全部）：
+  --storage sqlite|redis  事件存储后端（默认 sqlite）
+  --sqlite-path PATH      sqlite 数据库路径
+  --redis-url URL         redis 连接地址
+  --task-id ID            只看某个任务的事件
+  --after N               只返回序号大于 N 的事件
+  --limit N               最多返回条数（默认 100）
+  --event-type TYPE       按事件类型过滤，可重复传入
+  --json                  输出 JSON，便于脚本消费
 
 基准参数（与 python -m neotask.benchmark 完全一致）：
   --executor MODULE:FUNC  执行器，如 my_tasks:handle 或 ./bench.py:my_task
@@ -53,6 +64,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from neotask.cli.commands.webui import main as webui_main
 
         return webui_main(args[1:])
+
+    if args[0] in ("events", "--events"):
+        # 延迟导入：只有真正读事件时才加载存储依赖
+        from neotask.cli.commands.events import main as events_main
+
+        return events_main(args[1:])
 
     if args[0] in ("--benchmark", "benchmark"):
         # 延迟导入：只有真正跑基准时才加载任务池依赖

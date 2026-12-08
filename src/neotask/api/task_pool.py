@@ -25,6 +25,7 @@ from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.core.heartbeat import HeartbeatManager, HeartbeatConfig
 from neotask.event.bus import EventBus, TaskEvent
+from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.lock.factory import LockFactory
@@ -125,6 +126,24 @@ class TaskPool:
         if self._checkpoint_repo is None and self._config.enable_checkpoint:
             self._checkpoint_repo = StorageFactory.create_checkpoint_repo(self._storage_config)
 
+        # v1.6 持久化事件仓储：默认关闭；三后端均在同一事务/脚本内原子写入
+        self._event_repo = None
+        if self._config.event_store.enabled:
+            self._event_repo = StorageFactory.create_event_repository(
+                self._storage_config,
+                self._config.event_store,
+                task_repo=self._task_repo,
+            )
+            self._task_repo.attach_event_repository(self._event_repo)
+
+        self._event_dispatcher = (
+            DurableEventDispatcher(self._event_repo, self._config.event_store)
+            if self._event_repo is not None
+            else None
+        )
+        # 周期清理累计删除的事件数（监控快照用）
+        self._event_pruned_total = 0
+
         # Blackboard 仅支持内存后端
         self._context_store = (
             MemoryContextStore() if self._config.storage_type == StorageType.MEMORY else None
@@ -158,6 +177,9 @@ class TaskPool:
             running_persist_delay=self._config.running_persist_delay,
             checkpoint_repo=self._checkpoint_repo,
             checkpoint_keep_versions=self._config.checkpoint_keep_versions,
+            durable_events=self._config.event_store.enabled,
+            node_id=self._config.node_id,
+            persist_progress=self._config.event_store.persist_progress,
         )
 
         # 初始化分发器
@@ -235,6 +257,7 @@ class TaskPool:
         self._reporter_manager = None
         self._cleanup_task: Optional[asyncio.Task] = None
         self._waiting_scan_task: Optional[asyncio.Task] = None
+        self._event_prune_task: Optional[asyncio.Task] = None
 
         # 内部计数器（事件驱动维护，供 get_stats / 监控使用）
         self._counter_lock = threading.Lock()
@@ -622,6 +645,12 @@ class TaskPool:
                     self._checkpoint_repo, "ensure_ready"
                 ):
                     await self._checkpoint_repo.ensure_ready()
+                if self._event_repo is not None and hasattr(
+                    self._event_repo, "ensure_ready"
+                ):
+                    await self._event_repo.ensure_ready()
+                if self._event_dispatcher is not None:
+                    await self._event_dispatcher.start()
                 # 启动核心组件
                 self._lifecycle.start_progress_flusher()
                 await self._event_bus.start()
@@ -676,6 +705,14 @@ class TaskPool:
                 if self._config.waiting_scan_interval > 0:
                     self._waiting_scan_task = asyncio.create_task(
                         self._waiting_timeout_loop()
+                    )
+
+                if (
+                    self._event_repo is not None
+                    and self._config.event_store.prune_interval > 0
+                ):
+                    self._event_prune_task = asyncio.create_task(
+                        self._event_prune_loop()
                     )
 
                 info(f"TaskPool started with node_id: {self._config.node_id}")
@@ -761,7 +798,9 @@ class TaskPool:
             await self._queue_scheduler.disable()
 
             # 停止终态清理与等待超时扫描循环
-            for task_attr in ("_cleanup_task", "_waiting_scan_task"):
+            for task_attr in (
+                "_cleanup_task", "_waiting_scan_task", "_event_prune_task",
+            ):
                 scan_task = getattr(self, task_attr)
                 if scan_task:
                     scan_task.cancel()
@@ -812,6 +851,10 @@ class TaskPool:
 
             await self._event_bus.stop()
 
+            # 停止持久化事件拉取；未处理事件保留在存储中，下次启动续读
+            if self._event_dispatcher is not None:
+                await self._event_dispatcher.stop()
+
             # 停止写回任务并落库剩余进度（必须在关闭存储连接之前）
             try:
                 await self._lifecycle.stop_progress_flusher()
@@ -822,6 +865,8 @@ class TaskPool:
             repos = [self._task_repo, self._queue_repo]
             if self._checkpoint_repo is not None:
                 repos.append(self._checkpoint_repo)
+            if self._event_repo is not None:
+                repos.append(self._event_repo)
             for repo in repos:
                 try:
                     await repo.close()
@@ -1250,6 +1295,189 @@ class TaskPool:
         """检查任务是否存在（异步）"""
         return await self._task_repo.exists(task_id)
 
+    def _require_event_repo(self):
+        if self._event_repo is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        return self._event_repo
+
+    def list_task_events(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件（同步）。
+
+        游标语义：``after_sequence`` 只返回序号更大的事件；早于该任务清理
+        水位时抛 ``EventCursorExpiredError``，不会静默跳过。
+        """
+        return self._run_coroutine(self.list_task_events_async(
+            task_id, after_sequence, limit, event_types
+        ))
+
+    async def list_task_events_async(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        repository = self._require_event_repo()
+        return await repository.list_by_task(
+            task_id, after_sequence, limit, event_types
+        )
+
+    def list_events(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件（同步）"""
+        return self._run_coroutine(self.list_events_async(
+            after_sequence, limit, event_types
+        ))
+
+    async def list_events_async(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        repository = self._require_event_repo()
+        return await repository.list_after(
+            after_sequence, limit, event_types
+        )
+
+    def get_event(self, event_id: str):
+        """按事件 ID 读取持久化事件（同步）；不存在返回 None"""
+        return self._run_coroutine(self.get_event_async(event_id))
+
+    async def get_event_async(self, event_id: str):
+        repository = self._require_event_repo()
+        return await repository.get(event_id)
+
+    def latest_event_sequence(self) -> int:
+        """已分配的最大事件序号（同步）"""
+        return self._run_coroutine(self.latest_event_sequence_async())
+
+    async def latest_event_sequence_async(self) -> int:
+        repository = self._require_event_repo()
+        return await repository.latest_sequence()
+
+    def purge_task_events(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件（同步），返回删除条数"""
+        return self._run_coroutine(self.purge_task_events_async(task_id))
+
+    async def purge_task_events_async(self, task_id: str) -> int:
+        repository = self._require_event_repo()
+        return await repository.purge_task(task_id)
+
+    def register_event_consumer(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者（同步）。
+
+        ``start_from="latest"`` 从注册时刻最新位点开始；``"earliest"`` 从当前
+        可见最早事件开始；已存在持久位点时以位点为准。
+        """
+        self._ensure_running()
+        self._run_coroutine(
+            self.register_event_consumer_async(name, handler, start_from)
+        )
+
+    async def register_event_consumer_async(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.register(name, handler, start_from)
+
+    def unregister_event_consumer(self, name: str) -> None:
+        """注销消费者（同步）；保留持久位点"""
+        self._ensure_running()
+        self._run_coroutine(self.unregister_event_consumer_async(name))
+
+    async def unregister_event_consumer_async(self, name: str) -> None:
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.unregister(name)
+
+    def reset_event_consumer(self, name: str, sequence: int) -> None:
+        """显式回退/前跳消费者位点（同步）"""
+        self._ensure_running()
+        self._run_coroutine(self.reset_event_consumer_async(name, sequence))
+
+    async def reset_event_consumer_async(
+            self, name: str, sequence: int
+    ) -> None:
+        if self._event_dispatcher is None:
+            raise UnsupportedFeatureError(
+                "durable events", "disabled in configuration"
+            )
+        await self._event_dispatcher.reset(name, sequence)
+
+    def list_dead_letters(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ):
+        """查询事件死信（同步），按创建时间升序"""
+        return self._run_coroutine(self.list_dead_letters_async(
+            consumer, limit, offset
+        ))
+
+    async def list_dead_letters_async(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ):
+        repository = self._require_event_repo()
+        return await repository.list_dead_letters(consumer, limit, offset)
+
+    def replay_dead_letter(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        """把死信重新放回投递队列（同步）；找到并重放返回 True"""
+        return bool(self._run_coroutine(
+            self.replay_dead_letter_async(event_id, consumer)
+        ))
+
+    async def replay_dead_letter_async(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        repository = self._require_event_repo()
+        return bool(await repository.replay_dead_letter(event_id, consumer))
+
+    def purge_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """删除事件死信（同步），返回删除数量"""
+        return int(self._run_coroutine(self.purge_dead_letters_async(consumer)))
+
+    async def purge_dead_letters_async(
+            self, consumer: Optional[str] = None
+    ) -> int:
+        repository = self._require_event_repo()
+        return int(await repository.purge_dead_letters(consumer))
+
     def list_tasks(
             self,
             status: Optional[Union[TaskStatus, str]] = None,
@@ -1673,6 +1901,20 @@ class TaskPool:
             except Exception as e:
                 warning(f"Terminal task cleanup failed: {e}")
 
+    async def _event_prune_loop(self) -> None:
+        """按保留策略周期清理持久化事件与过期死信"""
+        interval = self._config.event_store.prune_interval
+        if self._event_repo is None or interval <= 0:
+            return
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                self._event_pruned_total += await self._event_repo.prune()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                warning(f"Durable event prune failed: {e}")
+
     async def _waiting_timeout_loop(self) -> None:
         """周期把等待超时的任务转为 failed"""
         interval = self._config.waiting_scan_interval
@@ -1777,6 +2019,48 @@ class TaskPool:
         result: Dict[str, Any] = self._run_coroutine(self.get_metrics_async())
         return result
 
+    async def _event_metrics_snapshot(self) -> Dict[str, Any]:
+        """持久化事件监控快照：序号水位、消费者位点与 lag、清理/投递计数。
+
+        单个字段读取失败时保留 None 或已有计数，不影响整体监控快照。
+        """
+        repository = self._event_repo
+        if repository is None:
+            return {"enabled": False}
+
+        snapshot: Dict[str, Any] = {
+            "enabled": True,
+            "latest_sequence": None,
+            "oldest_sequence": None,
+            "pruned_total": self._event_pruned_total,
+            "dead_letter_count": None,
+            "consumers": {},
+            "consumer_lag": {},
+            "delivery": {"delivered": 0, "retried": 0, "dead_lettered": 0},
+        }
+        latest: Optional[int] = None
+        try:
+            latest = await repository.latest_sequence()
+            snapshot["latest_sequence"] = latest
+            snapshot["oldest_sequence"] = await repository.oldest_sequence()
+        except Exception as e:
+            debug(f"Metrics: event sequences unavailable: {e}")
+        try:
+            snapshot["dead_letter_count"] = await repository.count_dead_letters()
+        except Exception as e:
+            debug(f"Metrics: event dead letter count unavailable: {e}")
+        dispatcher = self._event_dispatcher
+        if dispatcher is not None:
+            consumers = dispatcher.consumers
+            snapshot["consumers"] = dict(consumers)
+            snapshot["delivery"] = dispatcher.stats
+            if latest is not None:
+                snapshot["consumer_lag"] = {
+                    name: max(0, latest - offset)
+                    for name, offset in consumers.items()
+                }
+        return snapshot
+
     async def get_metrics_async(self) -> Dict[str, Any]:
         """获取轻量监控快照（异步）"""
         counters = self._counter_snapshot()
@@ -1845,6 +2129,7 @@ class TaskPool:
             "group_running": self._worker_pool.get_group_running(),
             "group_deferrals": self._worker_pool.get_group_deferrals(),
             "group_deferrals_total": self._worker_pool.group_deferrals_total(),
+            "event_store": await self._event_metrics_snapshot(),
         }
 
     def on_metrics(

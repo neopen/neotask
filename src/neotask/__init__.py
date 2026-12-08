@@ -63,6 +63,13 @@ from neotask.core.signal import (
 # 事件总线
 from neotask.common.constants import EventType
 from neotask.event.bus import EventBus, TaskEvent
+from neotask.event.durable import DurableEventDispatcher
+from neotask.models.event import (
+    EventDeadLetter,
+    EventDelivery,
+    EventDraft,
+    EventRecord,
+)
 
 # 执行器
 from neotask.executor.base import TaskExecutor
@@ -81,22 +88,26 @@ from neotask.lock.factory import LockFactory, LockManager
 # 存储
 from neotask.storage.base import (
     CheckpointRepository,
+    EventRepository,
     QueueRepository,
     TaskRepository,
 )
 from neotask.storage.memory import (
     MemoryCheckpointRepository,
     MemoryContextStore,
+    MemoryEventRepository,
     MemoryQueueRepository,
     MemoryTaskRepository,
 )
 from neotask.storage.sqlite import (
     SQLiteCheckpointRepository,
+    SQLiteEventRepository,
     SQLiteQueueRepository,
     SQLiteTaskRepository,
 )
 from neotask.storage.redis import (
     RedisCheckpointRepository,
+    RedisEventRepository,
     RedisQueueRepository,
     RedisTaskRepository,
 )
@@ -123,6 +134,7 @@ from neotask.monitor.reporter import (
 # 模型
 from neotask.models.task import Task, TaskStatus, TaskPriority, BatchSubmitResult
 from neotask.models.config import (
+    EventStoreConfig,
     StorageConfig, StorageType, LockConfig, WorkerConfig,
     QueueConfig, ExecutorConfig, SchedulerConfig, GroupLimit
 )
@@ -132,6 +144,7 @@ from neotask.common.exceptions import (
     TaskSchedulerError, TaskNotFoundError, TaskError,
     TaskAlreadyExistsError, QueueFullError, BatchSubmitError, TimeoutError,
     NeoTaskError, UnsupportedFeatureError, UnknownGroupError,
+    EventStoreFullError, EventCursorExpiredError,
 )
 
 #
@@ -182,8 +195,13 @@ __all__ = [
 
     # 事件
     "EventBus",
+    "DurableEventDispatcher",
     "TaskEvent",
     "EventType",
+    "EventDraft",
+    "EventRecord",
+    "EventDelivery",
+    "EventDeadLetter",
 
     # 执行器
     "TaskExecutor",
@@ -204,16 +222,20 @@ __all__ = [
     "TaskRepository",
     "QueueRepository",
     "CheckpointRepository",
+    "EventRepository",
     "MemoryTaskRepository",
     "MemoryQueueRepository",
     "MemoryCheckpointRepository",
+    "MemoryEventRepository",
     "MemoryContextStore",
     "SQLiteTaskRepository",
     "SQLiteQueueRepository",
     "SQLiteCheckpointRepository",
+    "SQLiteEventRepository",
     "RedisTaskRepository",
     "RedisQueueRepository",
     "RedisCheckpointRepository",
+    "RedisEventRepository",
     "StorageFactory",
 
     # 队列
@@ -254,6 +276,7 @@ __all__ = [
     "QueueConfig",
     "ExecutorConfig",
     "GroupLimit",
+    "EventStoreConfig",
 
     # 异常
     "TaskSchedulerError",
@@ -265,4 +288,6 @@ __all__ = [
     "NeoTaskError",
     "UnsupportedFeatureError",
     "UnknownGroupError",
+    "EventStoreFullError",
+    "EventCursorExpiredError",
 ]

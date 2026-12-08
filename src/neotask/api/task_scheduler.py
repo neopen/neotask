@@ -109,6 +109,7 @@ class TaskScheduler:
             checkpoint_keep_versions=self._config.checkpoint_keep_versions,
             waiting_timeout=self._config.waiting_timeout,
             waiting_scan_interval=self._config.waiting_scan_interval,
+            event_store=self._config.event_store,
         )
 
         self._pool = TaskPool(executor, pool_config, checkpoint_repo)
@@ -1140,6 +1141,114 @@ class TaskScheduler:
             是否存在
         """
         return await self._pool.task_exists_async(task_id)
+
+    def list_task_events(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件（同步）"""
+        return self._pool.list_task_events(
+            task_id, after_sequence, limit, event_types
+        )
+
+    async def list_task_events_async(
+            self,
+            task_id: str,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """按任务查询持久化事件（异步）"""
+        return await self._pool.list_task_events_async(
+            task_id, after_sequence, limit, event_types
+        )
+
+    def list_events(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件（同步）"""
+        return self._pool.list_events(
+            after_sequence, limit, event_types
+        )
+
+    async def list_events_async(
+            self,
+            after_sequence: int = 0,
+            limit: int = 100,
+            event_types=None,
+    ):
+        """跨任务查询持久化事件（异步）"""
+        return await self._pool.list_events_async(
+            after_sequence, limit, event_types
+        )
+
+    def get_event(self, event_id: str):
+        """按事件 ID 读取持久化事件（同步）"""
+        return self._pool.get_event(event_id)
+
+    async def get_event_async(self, event_id: str):
+        """按事件 ID 读取持久化事件（异步）"""
+        return await self._pool.get_event_async(event_id)
+
+    def latest_event_sequence(self) -> int:
+        """已分配的最大事件序号（同步）"""
+        return self._pool.latest_event_sequence()
+
+    async def latest_event_sequence_async(self) -> int:
+        """已分配的最大事件序号（异步）"""
+        return await self._pool.latest_event_sequence_async()
+
+    def purge_task_events(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件（同步）"""
+        return self._pool.purge_task_events(task_id)
+
+    async def purge_task_events_async(self, task_id: str) -> int:
+        """删除某任务的全部持久化事件（异步）"""
+        return await self._pool.purge_task_events_async(task_id)
+
+    def register_event_consumer(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者（同步）"""
+        self._pool.register_event_consumer(name, handler, start_from)
+
+    async def register_event_consumer_async(
+            self,
+            name: str,
+            handler,
+            start_from: str = "latest",
+    ) -> None:
+        """注册持久化事件消费者（异步）"""
+        await self._pool.register_event_consumer_async(
+            name, handler, start_from
+        )
+
+    def unregister_event_consumer(self, name: str) -> None:
+        """注销消费者（同步）；保留持久位点"""
+        self._pool.unregister_event_consumer(name)
+
+    async def unregister_event_consumer_async(self, name: str) -> None:
+        """注销消费者（异步）；保留持久位点"""
+        await self._pool.unregister_event_consumer_async(name)
+
+    def reset_event_consumer(self, name: str, sequence: int) -> None:
+        """显式回退/前跳消费者位点（同步）"""
+        self._pool.reset_event_consumer(name, sequence)
+
+    async def reset_event_consumer_async(
+            self, name: str, sequence: int
+    ) -> None:
+        """显式回退/前跳消费者位点（异步）"""
+        await self._pool.reset_event_consumer_async(name, sequence)
 
     def get_children(self, task_id: str) -> List[str]:
         """列出指定任务的子任务 ID（同步）"""

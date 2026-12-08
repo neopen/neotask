@@ -27,12 +27,13 @@ from neotask.models.config import (
     StorageConfig,
     TaskPoolConfig,
 )
+from neotask.models.event import EVENT_CLASS_PROGRESS
 from neotask.models.task import TaskStatus
 from neotask.storage.factory import StorageFactory
 from neotask.storage.memory import MemoryEventRepository, MemoryTaskRepository
 
 
-async def build_memory(event_config=None):
+async def build_memory(event_config=None, persist_progress=False):
     task_repo = MemoryTaskRepository()
     event_repo = MemoryEventRepository(
         event_config or EventStoreConfig(enabled=True),
@@ -43,6 +44,7 @@ async def build_memory(event_config=None):
         task_repo,
         durable_events=True,
         node_id="node-1",
+        persist_progress=persist_progress,
     )
     return task_repo, event_repo, manager
 
@@ -305,6 +307,65 @@ class TestSQLiteLifecycleEvents:
             assert (await task_repo.get("t1")).status == TaskStatus.PENDING
         finally:
             await close_sqlite(task_repo, event_repo)
+
+
+class TestProgressDurableEvents:
+    async def test_progress_events_disabled_by_default(self):
+        _, event_repo, manager = await build_memory()
+        await manager.create_task({"n": 1}, task_id="t1")
+
+        assert await manager.update_progress("t1", 0.5, "half") is True
+        assert [
+            e.event_type for e in await event_repo.list_by_task("t1")
+        ] == [EventType.CREATED]
+
+    async def test_progress_events_throttled_and_forced_at_full(self):
+        _, event_repo, manager = await build_memory(persist_progress=True)
+        await manager.create_task({"n": 1}, task_id="t1")
+
+        assert await manager.update_progress("t1", 0.1, "start") is True
+        assert await manager.update_progress("t1", 0.2, "skip") is True
+        assert await manager.update_progress("t1", 1.0, "done") is True
+
+        events = await event_repo.list_by_task("t1")
+        assert [e.event_type for e in events] == [
+            EventType.CREATED,
+            EventType.PROGRESS,
+            EventType.PROGRESS,
+        ]
+        assert [e.sequence for e in events] == [1, 2, 3]
+        assert events[1].data["progress"] == 0.1
+        assert events[1].data["message"] == "start"
+        assert events[1].event_class == EVENT_CLASS_PROGRESS
+        assert events[1].node_id == "node-1"
+        assert events[2].data["progress"] == 1.0
+
+    async def test_progress_capacity_full_keeps_update_successful(self):
+        _, event_repo, manager = await build_memory(
+            EventStoreConfig(enabled=True, max_events_per_task=1),
+            persist_progress=True,
+        )
+        await manager.create_task({"n": 1}, task_id="t1")
+
+        assert await manager.update_progress("t1", 0.5) is True
+        assert [
+            e.event_type for e in await event_repo.list_by_task("t1")
+        ] == [EventType.CREATED]
+
+    async def test_terminal_task_writes_no_progress_event(self):
+        _, event_repo, manager = await build_memory(persist_progress=True)
+        await manager.create_task({"n": 1}, task_id="t1")
+        await manager.start_task("t1", "node-1")
+        await manager.complete_task("t1", "ok")
+
+        assert await manager.update_progress("t1", 0.5) is False
+        assert [
+            e.event_type for e in await event_repo.list_by_task("t1")
+        ] == [
+            EventType.CREATED,
+            EventType.STARTED,
+            EventType.COMPLETED,
+        ]
 
 
 def test_task_pool_sqlite_persists_lifecycle_events(tmp_path):

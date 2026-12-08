@@ -262,6 +262,7 @@ class TaskEngine:
             checkpoint_keep_versions=self.config.checkpoint_keep_versions,
             durable_events=self.config.event_store.enabled,
             node_id=self.config.node_id,
+            persist_progress=self.config.event_store.persist_progress,
         )
 
         # 6. 初始化分发器

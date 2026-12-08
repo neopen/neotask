@@ -47,6 +47,10 @@ from neotask.utils.async_utils import run_uninterruptibly
 #: 该行为固定、不提供配置项，避免业务方高频上报把存储写放大。
 PROGRESS_MIN_WRITE_INTERVAL = 0.5
 
+#: 持久化进度事件的最小写入间隔（秒）。进度事件不参与状态事务，按间隔节流后
+#: 独立追加；到达 100% 时强制写入，保证终态前最后一次进度可回放。
+PROGRESS_EVENT_MIN_INTERVAL = 1.0
+
 
 class _DeferredRunningWrite:
     """一条延迟落库的 RUNNING 状态句柄
@@ -98,6 +102,7 @@ class TaskLifecycleManager:
             checkpoint_keep_versions: int = 5,
             durable_events: bool = False,
             node_id: str = "",
+            persist_progress: bool = False,
     ):
         self._task_repo = task_repo
         self._event_bus = event_bus
@@ -133,6 +138,9 @@ class TaskLifecycleManager:
         # v1.6 持久化事件：与状态写入同事务提交事件草稿
         self._durable_events = durable_events
         self._event_node_id = node_id
+        # P1 进度事件：不进状态事务，按最小间隔独立追加，仅在事件存储启用时生效
+        self._persist_progress = bool(persist_progress) and durable_events
+        self._progress_event_state: Dict[str, float] = {}
         if durable_events and running_persist_delay > 0:
             raise ValueError(
                 "running_persist_delay must be 0 when durable events are enabled"
@@ -609,7 +617,50 @@ class TaskLifecycleManager:
                 "timestamp": time.time(),
             }
         )
+        await self._persist_progress_event(
+            task_id, task.progress, task.progress_message
+        )
         return True
+
+    async def _persist_progress_event(
+            self,
+            task_id: str,
+            progress: float,
+            message: str,
+    ) -> None:
+        """按最小间隔独立追加持久化进度事件（P1）
+
+        进度事件不参与状态事务：写入失败或事件容量已满只记告警，不影响本次
+        进度上报，避免可选能力把业务侧进度调用变成失败来源。
+        """
+        if not self._persist_progress:
+            return
+
+        now = time.monotonic()
+        last = self._progress_event_state.get(task_id)
+        if last is not None and progress < 1.0 and \
+                now - last < PROGRESS_EVENT_MIN_INTERVAL:
+            return
+        self._progress_event_state[task_id] = now
+
+        repository = self._task_repo.event_repository
+        if repository is None:
+            return
+
+        draft = EventDraft(
+            EventType.PROGRESS,
+            task_id,
+            {
+                "progress": progress,
+                "message": message,
+                "timestamp": time.time(),
+            },
+            node_id=self._event_node_id,
+        )
+        try:
+            await repository.append((draft,))
+        except Exception as exc:
+            warning(f"Persist progress event for {task_id} failed: {exc}")
 
 
     def _should_flush_progress(self, task_id: str, progress: float) -> bool:
@@ -643,6 +694,7 @@ class TaskLifecycleManager:
     def _clear_progress_flush(self, task_id: str) -> None:
         """任务结束时清理进度节流与待刷状态"""
         self._progress_flush_state.pop(task_id, None)
+        self._progress_event_state.pop(task_id, None)
         with self._lock:
             self._pending_progress.pop(task_id, None)
             self._progress_dirty.discard(task_id)
@@ -2151,3 +2203,4 @@ class TaskLifecycleManager:
             self._terminal_cache_ids.clear()
             self._terminal_cache_set.clear()
         self._progress_flush_state.clear()
+        self._progress_event_state.clear()

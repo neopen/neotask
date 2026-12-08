@@ -573,6 +573,9 @@ CREATE TABLE IF NOT EXISTS event_dead_letters (
 - **EventBus**：状态写入提交后才发布，顺序与当前一致；启用持久化事件不改变其丢弃策略。
 - **进度节流**：任务进度字段的写回节流保持不变；P1 持久化进度事件另按
   `progress_retention_seconds` 与最小间隔节流，不进入生命周期事件保留盘。
+  实现上由 `TaskLifecycleManager` 在 `update_progress` 后独立追加（不进状态事务，
+  间隔 `PROGRESS_EVENT_MIN_INTERVAL=1s`，100% 强制写入）；容量不足或写入失败只记
+  告警，不影响进度上报本身。
 - **终态清理**：任务行删除不影响事件；`purge_task_events` 是独立的显式清理。
 - **恢复与回收**：恢复/回收写入走同一 `save_fields_if_status`，事件随 CAS 成功写入；
   CAS 失败不写事件。

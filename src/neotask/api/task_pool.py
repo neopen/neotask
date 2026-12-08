@@ -177,6 +177,7 @@ class TaskPool:
             checkpoint_keep_versions=self._config.checkpoint_keep_versions,
             durable_events=self._config.event_store.enabled,
             node_id=self._config.node_id,
+            persist_progress=self._config.event_store.persist_progress,
         )
 
         # 初始化分发器

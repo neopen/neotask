@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
-from neotask.web.routes import stats_router, tasks_router
+from neotask.web.routes import events_router, stats_router, tasks_router
 
 
 def create_app(ops: Any, dashboard_html: str, token_required: bool) -> FastAPI:
@@ -28,6 +28,7 @@ def create_app(ops: Any, dashboard_html: str, token_required: bool) -> FastAPI:
     app = FastAPI(title="NeoTask Task Dashboard")
     app.include_router(stats_router.build_router(ops))
     app.include_router(tasks_router.build_router(ops))
+    app.include_router(events_router.build_router(ops))
 
     @app.get("/", response_class=HTMLResponse)
     async def root():

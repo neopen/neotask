@@ -57,7 +57,9 @@ class DurableEventDispatcher:
         self._repository = repository
         self._config = config
         self._consumers: Dict[str, _ConsumerState] = {}
-        self._lock = asyncio.Lock()
+        # 惰性创建：Python 3.8 的 asyncio.Lock 构造要求线程存在事件循环，
+        # 而 Dispatcher 会在 TaskPool/Engine 启动循环之前被构造。
+        self._lock: Optional[asyncio.Lock] = None
         self._running = False
         # 投递计数：仅在消费协程所在的循环线程内累加，读取不加锁
         self._delivered = 0
@@ -81,8 +83,14 @@ class DurableEventDispatcher:
             "dead_lettered": self._dead_lettered,
         }
 
+    def _event_lock(self) -> asyncio.Lock:
+        """惰性创建协程锁，保证在事件循环内首次使用时才绑定"""
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
     async def start(self) -> None:
-        async with self._lock:
+        async with self._event_lock():
             if self._running:
                 return
             self._running = True
@@ -95,7 +103,7 @@ class DurableEventDispatcher:
                     )
 
     async def stop(self) -> None:
-        async with self._lock:
+        async with self._event_lock():
             if not self._running:
                 return
             self._running = False
@@ -127,7 +135,7 @@ class DurableEventDispatcher:
         if start_from not in ("latest", "earliest"):
             raise ValueError("start_from must be 'latest' or 'earliest'")
 
-        async with self._lock:
+        async with self._event_lock():
             if name in self._consumers:
                 raise ValueError(f"consumer already registered: {name}")
             offset = await self._repository.get_offset(name)
@@ -149,7 +157,7 @@ class DurableEventDispatcher:
     async def unregister(self, name: str) -> None:
         """注销消费者；保留持久位点便于后续重新注册续读。"""
         self._validate_name(name)
-        async with self._lock:
+        async with self._event_lock():
             state = self._consumers.pop(name, None)
             if state is None:
                 return
@@ -171,7 +179,7 @@ class DurableEventDispatcher:
                 "cannot reset offset beyond latest event sequence"
             )
         await self._repository.commit_offset(name, sequence)
-        async with self._lock:
+        async with self._event_lock():
             state = self._consumers.get(name)
             if state is not None:
                 state.offset = sequence

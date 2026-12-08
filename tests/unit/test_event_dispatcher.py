@@ -263,3 +263,15 @@ class TestEventDispatcherControl:
             await wait_until(lambda: received == [3])
         finally:
             await dispatcher.stop()
+
+
+def test_dispatcher_constructs_without_running_event_loop():
+    """Python 3.8：无运行中循环的线程构造 Dispatcher 不得触碰事件循环"""
+    dispatcher = DurableEventDispatcher(make_repo(), dispatcher_config())
+
+    assert dispatcher.consumers == {}
+    assert dispatcher.stats == {
+        "delivered": 0,
+        "retried": 0,
+        "dead_lettered": 0,
+    }

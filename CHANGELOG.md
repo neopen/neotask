@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.6.0](https://github.com/neopen/neotask/compare/v1.5.1...v1.6.0) (2026-12-08)
+
+
+### ✨ Features (新功能)
+
+* v1.6.0 单节点可靠持久化事件 ([#79](https://github.com/neopen/neotask/issues/79)) ([cf6a08b](https://github.com/neopen/neotask/commit/cf6a08b1837734870ef9ad903144cf8886e1ba86))
+
 ## [1.5.1](https://github.com/neopen/neotask/compare/v1.5.0...v1.5.1) (2026-12-06)
 
 

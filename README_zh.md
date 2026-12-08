@@ -53,6 +53,9 @@
 - **人工介入** *(v1.3)* - 任务可等待外部信号唤醒，并释放 worker 槽位
 - **分组限流** *(v1.5)* - 按业务分组限制进程内并发与启动速率
 - **周期去重** *(v1.5)* - 多实例周期执行按确定性 slot ID 去重，避免重复执行
+- **可靠持久化事件** *(v1.6，默认关闭)* - 生命周期事件与状态变更同事务写入（Memory/SQLite/Redis）；至少一次投递、消费者位点、退避重试、死信、容量守卫与背压
+- **持久化进度事件** *(v1.6，默认关闭)* - 按节流间隔落库 `task.progress`，使用独立保留期
+- **事件巡检** *(v1.6)* - 只读事件接口（`/api/events`、SSE 流）、`neotask events` 命令，以及 `get_metrics()` 的 `event_store` 段
 
 ------
 
@@ -147,7 +150,7 @@ graph TB
 
 **发展路线图**
 
-**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情与 signal / cancel / retry，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
+**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情、signal / cancel / retry 与持久化事件只读视图，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
 
 ```mermaid
 timeline
@@ -368,6 +371,44 @@ pool.wait_for_result(task_id)
 进度会同时写回任务记录（`get_task(task_id)["progress"]`），任务成功时自动收敛为
 `1.0`。在任务执行上下文之外调用是安全的空操作（返回 `False`）。
 
+### 可靠持久化事件（v1.6，默认关闭）
+
+开启事件存储后，生命周期事件与任务状态变更在同一事务内写入；消费者按持久化位点
+续读，投递失败按指数退避重试，最终进入消费者死信而不是被丢弃：
+
+```python
+from neotask import EventStoreConfig, TaskPool, TaskPoolConfig
+
+config = TaskPoolConfig.sqlite("tasks.db")
+config.event_store = EventStoreConfig(
+    enabled=True,
+    persist_progress=False,   # 开启后按节流间隔持久化 task.progress 事件
+    delivery_max_attempts=5,
+)
+
+async def audit(record):      # 至少一次投递：按 record.event_id 去重
+    print(record.sequence, record.event_type, record.task_id)
+
+with TaskPool(executor=my_executor, config=config) as pool:
+    pool.register_event_consumer("audit", audit, start_from="earliest")
+    task_id = pool.submit({"job": 1})
+    pool.wait_for_result(task_id)
+
+    records = pool.list_task_events(task_id)   # created -> started -> completed
+    pool.get_metrics()["event_store"]          # 序号水位、lag、投递计数
+```
+
+无需启动任务池即可巡检事件，也可通过操作台只读接口
+（`/api/events`、`/api/tasks/{id}/events`、SSE `/api/events/stream`）查看：
+
+```bash
+neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
+```
+
+事件独立于任务行保留，并按自身保留策略清理；容量超限抛 `EventStoreFullError`
+而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。
+详见 [docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md)。
+
 ### 轻量性能自测
 
 官方基准只代表某台机器、某组参数。判断“性能是否符合我的场景”，最快的方法是用自己的
@@ -518,7 +559,9 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
   请调小 `scan_interval` 或启用时间轮（`enable_time_wheel=True`）。
 - **操作台与指标导出**：`neotask webui --executor 模块:函数` 启动单节点操作台——状态筛选、
   搜索、分页与每页条数同步到 URL，列表支持批量取消/重试，详情抽屉展示事件时间线、
-  checkpoint 预览与父子任务跳转。加 `--metrics` 会在 `/metrics` 暴露 Prometheus 文本
+  checkpoint 预览与父子任务跳转。持久化事件另外提供只读接口
+  `/api/events`、`/api/tasks/{id}/events` 与 SSE 流 `/api/events/stream`，
+  `neotask events` 可直接从事件存储巡检。加 `--metrics` 会在 `/metrics` 暴露 Prometheus 文本
   （`--metrics-path` 可改路径）；嵌入式使用可传 `WebUIServer(..., enable_metrics=True)`，
   或把 `MetricsExporter` 挂到自己的 FastAPI 应用。
 

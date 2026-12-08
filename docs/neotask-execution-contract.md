@@ -239,7 +239,7 @@ failed  → pending   （手动重试）
 事件名由 `neotask.EventType` 提供；仅启用沙箱时派发。事件不携带容器 ID、runtime 参数、
 Socket 或挂载路径。
 
-### 8.5 持久化事件（v1.6 规划）
+### 8.5 持久化事件（v1.6）
 
 v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig.enabled`，默认关闭），
 用于重放、恢复与补偿。启用后：
@@ -265,6 +265,14 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
   `EventStoreFullError`；游标落在已清理区间抛 `EventCursorExpiredError`，不静默跳回最早事件。
 - EventBus 与持久化消费者相互独立，`TaskEvent` 与 `EventRecord` 不自动互转。
 - Memory 后端只保证进程内重放，重启即丢失，不构成崩溃恢复承诺。
+- 查询与运维接口：`list_task_events` / `list_events` / `get_event` /
+  `latest_event_sequence` / `purge_task_events`、消费者注册/注销/位点重置，以及
+  `list_dead_letters` / `replay_dead_letter` / `purge_dead_letters`；三后端语义一致。
+  进度事件默认不持久化，`EventStoreConfig.persist_progress=True` 时按最小间隔节流
+  独立追加（100% 强制写入），容量不足只记告警、不影响进度上报。
+- 只读视图复用上述查询接口：`GET /api/events`、`GET /api/events/{event_id}`、
+  `GET /api/tasks/{task_id}/events`、SSE `GET /api/events/stream`，以及
+  `neotask events` 命令；`get_metrics()` 快照包含 `event_store` 段。
 
 设计细节见 [单节点可靠事件与持久化 Outbox](./neotask-v1.6-reliable-events-design.md)。
 

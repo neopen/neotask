@@ -113,7 +113,13 @@ while time.monotonic() < deadline:
         if len(fh.read().splitlines()) >= int(expected):
             break
     time.sleep(0.02)
-time.sleep(0.5)  # 留出位点提交时间
+# 等待位点真正提交：lag=0 后再退出，避免固定 sleep 在负载下过早结束
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    lag = pool.get_metrics()["event_store"]["consumer_lag"]
+    if lag.get("audit") == 0:
+        break
+    time.sleep(0.02)
 pool.shutdown()
 """
 

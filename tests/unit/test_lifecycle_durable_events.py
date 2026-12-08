@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/12/7
 """
 
+import asyncio
 import time
 
 import pytest
@@ -413,6 +414,66 @@ def test_task_pool_wires_redis_durable_events():
     pool = TaskPool(executor=lambda data: data, config=config)
     assert isinstance(pool._event_repo, RedisEventRepository)
     assert pool._task_repo.event_repository is pool._event_repo
+
+
+def test_task_pool_dead_letter_management(tmp_path):
+    config = TaskPoolConfig.sqlite(str(tmp_path / "dlq.db"))
+    config.event_store = EventStoreConfig(enabled=True, prune_interval=0)
+
+    with TaskPool(executor=lambda data: data, config=config) as pool:
+        task_id = pool.submit({"n": 1})
+        pool.wait_for_result(task_id, timeout=10)
+
+        async def _fill():
+            repository = pool._event_repo
+            records = await repository.list_after()
+            await repository.move_to_dead_letter("audit", records[0], "demo")
+            await repository.move_to_dead_letter("audit", records[1], "demo")
+
+        asyncio.run(_fill())
+
+        letters = pool.list_dead_letters(consumer="audit")
+        assert [letter.event_id for letter in letters] == ["evt_1", "evt_2"]
+        assert pool.replay_dead_letter("evt_1", "audit") is True
+        assert pool.replay_dead_letter("evt_404", "audit") is False
+        assert [
+            letter.event_id for letter in pool.list_dead_letters(consumer="audit")
+        ] == ["evt_2"]
+        assert pool.purge_dead_letters("audit") == 1
+        assert pool.list_dead_letters() == []
+
+
+def test_task_pool_metrics_include_event_store(tmp_path):
+    config = TaskPoolConfig.sqlite(str(tmp_path / "metrics.db"))
+    config.event_store = EventStoreConfig(enabled=True, prune_interval=0)
+
+    with TaskPool(executor=lambda data: data, config=config) as pool:
+        task_id = pool.submit({"n": 1})
+        pool.wait_for_result(task_id, timeout=10)
+        snapshot = pool.get_metrics()["event_store"]
+
+    assert snapshot["enabled"] is True
+    assert snapshot["latest_sequence"] == 3
+    assert snapshot["oldest_sequence"] == 1
+    assert snapshot["dead_letter_count"] == 0
+    assert snapshot["pruned_total"] == 0
+    assert snapshot["consumers"] == {}
+    assert snapshot["consumer_lag"] == {}
+    assert snapshot["delivery"] == {
+        "delivered": 0,
+        "retried": 0,
+        "dead_lettered": 0,
+    }
+
+
+def test_task_pool_metrics_mark_event_store_disabled():
+    with TaskPool(
+        executor=lambda data: data,
+        config=TaskPoolConfig.memory(),
+    ) as pool:
+        snapshot = pool.get_metrics()["event_store"]
+
+    assert snapshot == {"enabled": False}
 
 
 def test_task_pool_consumer_receives_lifecycle_events(tmp_path):

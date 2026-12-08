@@ -883,6 +883,16 @@ class MemoryEventRepository(EventRepository):
             )
             return [item.clone() for item in items[offset:offset + limit]]
 
+    async def count_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """统计当前死信总量；指定消费者时只统计该消费者的死信。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        with self._lock:
+            if consumer is not None:
+                entries = self._dead_letters.get(consumer)
+                return len(entries) if entries is not None else 0
+            return sum(len(items) for items in self._dead_letters.values())
+
     async def replay_dead_letter(
             self,
             event_id: str,

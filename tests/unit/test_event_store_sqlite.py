@@ -396,6 +396,8 @@ class TestSQLiteEventDelivery:
             records = await repo.append([make_draft(task_id="t1") for _ in range(3)])
             await repo.move_to_dead_letter("c1", records[0], "bad")
             await repo.move_to_dead_letter("c2", records[1], "bad")
+            assert await repo.count_dead_letters() == 2
+            assert await repo.count_dead_letters("c1") == 1
             with pytest.raises(EventStoreFullError) as excinfo:
                 await repo.move_to_dead_letter("c1", records[2], "bad")
             assert excinfo.value.reason == "dead_letter"
@@ -415,6 +417,7 @@ class TestSQLiteEventDelivery:
 
             assert len(await repo.list_dead_letters(consumer="c1")) == 1
             assert await repo.purge_dead_letters("c1") == 1
+            assert await repo.count_dead_letters() == 0
             assert await repo.purge_dead_letters() == 0
         finally:
             await repo.close()

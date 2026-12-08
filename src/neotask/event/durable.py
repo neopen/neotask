@@ -59,6 +59,10 @@ class DurableEventDispatcher:
         self._consumers: Dict[str, _ConsumerState] = {}
         self._lock = asyncio.Lock()
         self._running = False
+        # 投递计数：仅在消费协程所在的循环线程内累加，读取不加锁
+        self._delivered = 0
+        self._retried = 0
+        self._dead_lettered = 0
 
     @property
     def consumers(self) -> Dict[str, int]:
@@ -66,6 +70,15 @@ class DurableEventDispatcher:
         return {
             name: state.offset
             for name, state in self._consumers.items()
+        }
+
+    @property
+    def stats(self) -> Dict[str, Any]:
+        """投递计数快照（成功 / 重试 / 死信）"""
+        return {
+            "delivered": self._delivered,
+            "retried": self._retried,
+            "dead_lettered": self._dead_lettered,
         }
 
     async def start(self) -> None:
@@ -243,6 +256,7 @@ class DurableEventDispatcher:
                     self._config.delivery_retry_max_seconds,
                 ),
             )
+            self._retried += 1
             if attempts >= self._config.delivery_max_attempts:
                 try:
                     await self._repository.move_to_dead_letter(
@@ -255,6 +269,7 @@ class DurableEventDispatcher:
                         f"queue is full: {full}"
                     )
                     return False
+                self._dead_lettered += 1
                 await self._commit(state, record.sequence)
                 debug(
                     f"Durable event {record.event_id} moved to dead letter "
@@ -267,6 +282,7 @@ class DurableEventDispatcher:
             state.name, record.event_id
         )
         await self._commit(state, record.sequence)
+        self._delivered += 1
         return True
 
     async def _commit(self, state: _ConsumerState, sequence: int) -> None:

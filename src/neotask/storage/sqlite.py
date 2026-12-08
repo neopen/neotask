@@ -2310,6 +2310,19 @@ class SQLiteEventRepository(EventRepository):
             for row in rows
         ]
 
+    async def count_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """统计当前死信总量；``consumer`` 为空时跨消费者统计。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        await self._ensure_init()
+        sql = "SELECT COUNT(*) FROM event_dead_letters"
+        params: List[Any] = []
+        if consumer is not None:
+            sql += " WHERE consumer = ?"
+            params.append(consumer)
+        rows = await _event_fetch_all(self._conn, sql, params)
+        return int(rows[0][0]) if rows else 0
+
     async def replay_dead_letter(
             self,
             event_id: str,

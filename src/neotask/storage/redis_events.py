@@ -930,6 +930,15 @@ class RedisEventRepository(EventRepository):
         )
         return letters[offset:offset + limit]
 
+    async def count_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """统计当前死信总量；指定消费者时读取该消费者的死信索引大小。"""
+        if consumer is not None:
+            self._require_consumer(consumer)
+        client = await self._get_client()
+        if consumer is not None:
+            return int(await client.zcard(_EVENT_DLQ_PREFIX + consumer))
+        return int(await client.get(_EVENT_DLQ_COUNT_KEY) or 0)
+
     async def replay_dead_letter(
             self,
             event_id: str,

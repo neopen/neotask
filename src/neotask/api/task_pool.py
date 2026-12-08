@@ -141,6 +141,8 @@ class TaskPool:
             if self._event_repo is not None
             else None
         )
+        # 周期清理累计删除的事件数（监控快照用）
+        self._event_pruned_total = 0
 
         # Blackboard 仅支持内存后端
         self._context_store = (
@@ -1428,6 +1430,54 @@ class TaskPool:
             )
         await self._event_dispatcher.reset(name, sequence)
 
+    def list_dead_letters(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ):
+        """查询事件死信（同步），按创建时间升序"""
+        return self._run_coroutine(self.list_dead_letters_async(
+            consumer, limit, offset
+        ))
+
+    async def list_dead_letters_async(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ):
+        repository = self._require_event_repo()
+        return await repository.list_dead_letters(consumer, limit, offset)
+
+    def replay_dead_letter(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        """把死信重新放回投递队列（同步）；找到并重放返回 True"""
+        return bool(self._run_coroutine(
+            self.replay_dead_letter_async(event_id, consumer)
+        ))
+
+    async def replay_dead_letter_async(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        repository = self._require_event_repo()
+        return bool(await repository.replay_dead_letter(event_id, consumer))
+
+    def purge_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """删除事件死信（同步），返回删除数量"""
+        return int(self._run_coroutine(self.purge_dead_letters_async(consumer)))
+
+    async def purge_dead_letters_async(
+            self, consumer: Optional[str] = None
+    ) -> int:
+        repository = self._require_event_repo()
+        return int(await repository.purge_dead_letters(consumer))
+
     def list_tasks(
             self,
             status: Optional[Union[TaskStatus, str]] = None,
@@ -1859,7 +1909,7 @@ class TaskPool:
         while True:
             try:
                 await asyncio.sleep(interval)
-                await self._event_repo.prune()
+                self._event_pruned_total += await self._event_repo.prune()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1969,6 +2019,48 @@ class TaskPool:
         result: Dict[str, Any] = self._run_coroutine(self.get_metrics_async())
         return result
 
+    async def _event_metrics_snapshot(self) -> Dict[str, Any]:
+        """持久化事件监控快照：序号水位、消费者位点与 lag、清理/投递计数。
+
+        单个字段读取失败时保留 None 或已有计数，不影响整体监控快照。
+        """
+        repository = self._event_repo
+        if repository is None:
+            return {"enabled": False}
+
+        snapshot: Dict[str, Any] = {
+            "enabled": True,
+            "latest_sequence": None,
+            "oldest_sequence": None,
+            "pruned_total": self._event_pruned_total,
+            "dead_letter_count": None,
+            "consumers": {},
+            "consumer_lag": {},
+            "delivery": {"delivered": 0, "retried": 0, "dead_lettered": 0},
+        }
+        latest: Optional[int] = None
+        try:
+            latest = await repository.latest_sequence()
+            snapshot["latest_sequence"] = latest
+            snapshot["oldest_sequence"] = await repository.oldest_sequence()
+        except Exception as e:
+            debug(f"Metrics: event sequences unavailable: {e}")
+        try:
+            snapshot["dead_letter_count"] = await repository.count_dead_letters()
+        except Exception as e:
+            debug(f"Metrics: event dead letter count unavailable: {e}")
+        dispatcher = self._event_dispatcher
+        if dispatcher is not None:
+            consumers = dispatcher.consumers
+            snapshot["consumers"] = dict(consumers)
+            snapshot["delivery"] = dispatcher.stats
+            if latest is not None:
+                snapshot["consumer_lag"] = {
+                    name: max(0, latest - offset)
+                    for name, offset in consumers.items()
+                }
+        return snapshot
+
     async def get_metrics_async(self) -> Dict[str, Any]:
         """获取轻量监控快照（异步）"""
         counters = self._counter_snapshot()
@@ -2037,6 +2129,7 @@ class TaskPool:
             "group_running": self._worker_pool.get_group_running(),
             "group_deferrals": self._worker_pool.get_group_deferrals(),
             "group_deferrals_total": self._worker_pool.group_deferrals_total(),
+            "event_store": await self._event_metrics_snapshot(),
         }
 
     def on_metrics(

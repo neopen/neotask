@@ -586,6 +586,12 @@ CREATE TABLE IF NOT EXISTS event_dead_letters (
 
 - 指标（沿用 `monitor/metrics.py`）：事件写入总数/失败数、当前事件总量、清理删除数、
   各消费者位点与 lag、投递成功/重试/死信数、死信总量。
+  `get_metrics()` 快照新增 `event_store` 段：`latest_sequence` / `oldest_sequence` /
+  `pruned_total` / `dead_letter_count` / `consumers` / `consumer_lag` /
+  `delivery{delivered,retried,dead_lettered}`（事件未启用时为 `{"enabled": false}`）。
+- 只读视图：`GET /api/events`、`GET /api/events/{event_id}`、`GET /api/tasks/{id}/events`、
+  SSE `GET /api/events/stream`，以及 `neotask events` 命令，均复用同一查询接口；
+  事件存储未启用返回 501，游标过期返回 409（不静默跳过）。
 - 日志（`common/logger.py`，禁止 `print`/`getLogger`）：容量拒绝、游标过期、重试耗尽、
   死信满背压、清理批次摘要；DEBUG 级别记录单事件写入/投递。
 - 健康检查可暴露 `event_store_enabled`、`event_store_lag`（可选）。

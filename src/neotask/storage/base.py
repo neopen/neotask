@@ -820,6 +820,11 @@ class EventRepository(ABC):
         pass
 
     @abstractmethod
+    async def count_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """统计当前死信总量；``consumer`` 为空时跨消费者统计。"""
+        pass
+
+    @abstractmethod
     async def replay_dead_letter(
             self,
             event_id: str,

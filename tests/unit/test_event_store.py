@@ -482,12 +482,16 @@ class TestMemoryEventDelivery:
         assert len(letters) == 1
         assert letters[0].attempts == 1
         assert letters[0].reason == "retry exhausted"
+        assert await repo.count_dead_letters() == 1
+        assert await repo.count_dead_letters("consumer-a") == 1
+        assert await repo.count_dead_letters("consumer-b") == 0
 
         await repo.move_to_dead_letter("consumer-a", second, "bad")
         with pytest.raises(EventStoreFullError) as error:
             await repo.move_to_dead_letter("consumer-a", third, "bad")
         assert error.value.reason == "dead_letter"
         assert error.value.consumer == "consumer-a"
+        assert await repo.count_dead_letters() == 2
 
         assert [letter.event_id for letter in await repo.list_dead_letters()] == [
             first.event_id,
@@ -507,7 +511,9 @@ class TestMemoryEventDelivery:
 
         await repo.move_to_dead_letter("consumer-a", third, "bad")
         assert await repo.replay_dead_letter("evt_missing") is False
+        assert await repo.count_dead_letters() == 2
         assert await repo.purge_dead_letters("consumer-a") == 2
+        assert await repo.count_dead_letters() == 0
         assert await repo.purge_dead_letters() == 0
 
     async def test_dead_letter_snapshot_survives_event_purge(self):

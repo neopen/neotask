@@ -109,6 +109,11 @@ class TestEventDispatcherDelivery:
             assert await repo.due_deliveries(
                 "c1", time.time() + 1, 10
             ) == []
+            assert dispatcher.stats == {
+                "delivered": 1,
+                "retried": 1,
+                "dead_lettered": 0,
+            }
         finally:
             await dispatcher.stop()
 
@@ -143,6 +148,9 @@ class TestEventDispatcherDelivery:
         assert len(letters) == 1
         assert letters[0].event_id == "evt_1"
         assert await repo.get_offset("c1") == 1
+        assert dispatcher.stats["dead_lettered"] == 1
+        assert dispatcher.stats["retried"] == 2
+        assert dispatcher.stats["delivered"] == 0
 
     async def test_dead_letter_full_applies_backpressure(self):
         repo = make_repo(max_dead_letters=1)

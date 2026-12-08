@@ -617,6 +617,30 @@ class TaskEngine:
         repository = self._require_event_repo()
         return await repository.purge_task(task_id)
 
+    async def list_dead_letters(
+            self,
+            consumer: Optional[str] = None,
+            limit: int = 100,
+            offset: int = 0,
+    ):
+        """查询事件死信，按创建时间升序"""
+        repository = self._require_event_repo()
+        return await repository.list_dead_letters(consumer, limit, offset)
+
+    async def replay_dead_letter(
+            self,
+            event_id: str,
+            consumer: Optional[str] = None,
+    ) -> bool:
+        """把死信重新放回投递队列；找到并重放返回 True"""
+        repository = self._require_event_repo()
+        return bool(await repository.replay_dead_letter(event_id, consumer))
+
+    async def purge_dead_letters(self, consumer: Optional[str] = None) -> int:
+        """删除事件死信，返回删除数量"""
+        repository = self._require_event_repo()
+        return int(await repository.purge_dead_letters(consumer))
+
     async def register_event_consumer(
             self,
             name: str,

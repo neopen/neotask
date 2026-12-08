@@ -252,7 +252,7 @@ graph LR
 
 ### 安装
 
-**环境要求**：Python ≥ 3.8。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis、psutil 等为可选扩展，按需安装。
+**环境要求**：Python ≥ 3.10。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis、psutil 等为可选扩展，按需安装。
 
 ```sh
 # 基础安装

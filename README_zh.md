@@ -4,7 +4,7 @@
     <strong>轻量级 Python 异步任务队列管理器 · 无需外部服务 · 开箱即用，支持分布式多节点任务</strong>
   </p>
   <p align="center">
-    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.8+-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
+    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.10+-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License"></a>
   </p>
   <p align="center">
@@ -256,7 +256,7 @@ timeline
 
 ### 安装
 
-**环境要求**：Python ≥ 3.8。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis（`neotask[redis]`）、psutil（`neotask[monitor]`）、单节点操作台（`neotask[ui]`）与 Prometheus 导出器（`neotask[metrics]`）等为可选扩展，按需安装。
+**环境要求**：Python ≥ 3.10。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis（`neotask[redis]`）、psutil（`neotask[monitor]`）、单节点操作台（`neotask[ui]`）与 Prometheus 导出器（`neotask[metrics]`）等为可选扩展，按需安装。
 
 ```sh
 # 基础安装

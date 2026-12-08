@@ -122,7 +122,7 @@ P0 首批先落地路线图要求的六个事件，完成原子写与崩溃恢�
 - 开启后：SQLite / Redis 跨进程重启保留；Memory 仅进程内可重放，重启丢失并在文档中明确。
 - 开启后强制 `running_persist_delay == 0`：延迟 RUNNING 落库会跳过 `started` 状态写入，
   无法与 `task.started` 同事务。引擎/任务池启动时校验，冲突直接 `ValueError`。
-- 保持 Python 3.8 兼容：只用 `typing`、`asyncio` 既有原语，不引入 `asyncio.to_thread` 等新 API。
+- 保持 Python 3.10 兼容：只用 `typing`、`asyncio` 既有原语，不引入 3.11+ 独有 API。
 
 ---
 
@@ -663,7 +663,7 @@ CREATE TABLE IF NOT EXISTS event_dead_letters (
 - 消费者崩溃窗口：位点前后各杀一次，验证重复/不重复语义。
 - 三后端事件查询、重放、死信语义一致；Memory 仅进程内边界用例。
 - 与 v1.3 等待/信号、v1.5 slot 去重、分组限流、终态清理的交互回归。
-- Python 3.8/3.9/当前版本兼容（CI 覆盖）。
+- Python 3.10/3.13 兼容（CI 覆盖）。
 
 ### 性能
 

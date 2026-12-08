@@ -35,8 +35,6 @@ classifiers = [
     "Operating System :: OS Independent",
     # 编程语言
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -48,7 +46,7 @@ classifiers = [
     "Topic :: System :: Distributed Computing",
 ]
 
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = [
     "aiosqlite>=0.19.0",  # SQLite 存储支持
     "croniter>=1.0.0",    # Cron 表达式支持
@@ -174,7 +172,7 @@ sections = ["FUTURE", "STDLIB", "THIRDPARTY", "FIRSTPARTY", "LOCALFOLDER"]
 # ========== 类型检查配置 ==========
 
 [tool.mypy]
-python_version = "3.8"
+python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 warn_unused_ignores = true

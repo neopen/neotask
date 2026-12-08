@@ -4,7 +4,7 @@
     <strong>Distributed Task Scheduling System / 轻量级 Python 异步分布式任务队列管理器</strong>
   </p>
   <p align="center">
-    <a href="https://www.python.org/" target="_blank"><img src="https://img.shields.io/badge/python-3.8+-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
+    <a href="https://www.python.org/" target="_blank"><img src="https://img.shields.io/badge/python-3.10+-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License"></a>
   </p>
   <p align="center">
@@ -270,7 +270,7 @@ timeline
 
 ### Installation
 
-**Requirements**: Python ≥ 3.8. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis (`neotask[redis]`), psutil (`neotask[monitor]`), the single-node operations panel (`neotask[ui]`), and the Prometheus exporter (`neotask[metrics]`) are optional extras.
+**Requirements**: Python ≥ 3.10. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis (`neotask[redis]`), psutil (`neotask[monitor]`), the single-node operations panel (`neotask[ui]`), and the Prometheus exporter (`neotask[metrics]`) are optional extras.
 
 ```sh
 # Basic installation

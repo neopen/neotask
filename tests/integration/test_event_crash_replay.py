@@ -64,6 +64,7 @@ os._exit(0)  # 任务已终态提交，但不做任何优雅停机
 _CONSUMER_CRASH_CHILD = r"""
 import os
 import sys
+import time
 
 from neotask import TaskPool, TaskPoolConfig
 from neotask.models.config import EventStoreConfig
@@ -81,9 +82,17 @@ async def handler(record):
         fh.write(record.event_id + "\n")
     os._exit(0)  # 在提交位点之前崩溃
 
-pool.register_event_consumer("audit", handler, start_from="earliest")
+# 先等任务终态写完全部事件，再启动消费者：否则消费者可能在
+# task.created 阶段就崩溃退出，导致 completed 事件从未产生
 pool.submit({"n": 1}, task_id=task_id)
 pool.wait_for_result(task_id, timeout=30)
+pool.register_event_consumer("audit", handler, start_from="earliest")
+# handler 在首次投递时会自行 os._exit(0)；这里只负责在投递始终未发生时兜底退出
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    if os.path.exists(journal) and os.path.getsize(journal) > 0:
+        break
+    time.sleep(0.02)
 os._exit(1)  # 消费协程本应先行崩溃退出
 """
 

@@ -297,7 +297,11 @@ async def test_batch_operations(reporter: TestReporter):
     results = pool.wait_all(task_ids[:10], timeout=5)
     elapsed = time.time() - start
 
-    success_count = sum(1 for r in results.values() if r is not None and "error" not in str(r))
+    # v1.7：wait_all 返回与输入顺序一致的结果视图列表
+    success_count = sum(
+        1 for view in results
+        if view is not None and view["status"] == "success"
+    )
 
     reporter.add_result(TestResult(
         name="批量等待",

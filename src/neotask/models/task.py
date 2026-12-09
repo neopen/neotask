@@ -83,6 +83,19 @@ def _elapsed_ms(start: Optional[datetime], end: Optional[datetime]) -> Optional[
         return None
 
 
+def _parse_json_field(value: Any, expected_type: type):
+    """解析对象/数组字段：storage 可能给已解析值或 JSON 文本"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, expected_type):
+        return value
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, expected_type) else None
+
+
 @dataclass
 class Task:
     """Task entity representing a unit of work."""
@@ -106,6 +119,20 @@ class Task:
     failure_reason: Optional[str] = None
     #: 业务分组，仅用于本进程的分组并发/速率限制；None 表示不分组
     group: Optional[str] = None
+    #: v1.7 业务类型（可索引）
+    task_type: str = ""
+    #: v1.7 批次 ID（可索引）
+    batch_id: str = ""
+    #: v1.7 业务标签（语义为集合，顺序不参与查询）
+    tags: List[str] = field(default_factory=list)
+    #: v1.7 任意 JSON 元数据；只有白名单键承诺索引查询
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    #: v1.7 单任务重试次数覆盖；None 继承全局配置
+    max_retries: Optional[int] = None
+    #: v1.7 单任务重试间隔覆盖（秒）；None 继承全局配置
+    retry_delay: Optional[float] = None
+    #: v1.7 结构化错误；仅终态失败任务有值
+    error_info: Optional[Dict[str, Any]] = None
     #: checkpoint 版本号，0 表示没有 checkpoint
     checkpoint_version: int = 0
     #: 父任务 ID；仅建立关联，父子完成汇总由调用方负责
@@ -140,6 +167,13 @@ class Task:
             "error": self.error or "",
             "failure_reason": self.failure_reason or "",
             "task_group": self.group or "",
+            "task_type": self.task_type or "",
+            "batch_id": self.batch_id or "",
+            "tags": list(self.tags or []),
+            "metadata": dict(self.metadata or {}),
+            "max_retries": self.max_retries,
+            "retry_delay": self.retry_delay,
+            "error_info": dict(self.error_info) if self.error_info else None,
             "checkpoint_version": self.checkpoint_version,
             "parent_task_id": self.parent_task_id or "",
             "estimated_cost": self.estimated_cost,
@@ -167,6 +201,11 @@ class Task:
         if self.result is not None:
             clone.result = copy.deepcopy(self.result)
         clone.cost_tracking = copy.deepcopy(self.cost_tracking)
+        clone.tags = list(self.tags or [])
+        clone.metadata = copy.deepcopy(self.metadata or {})
+        clone.error_info = (
+            copy.deepcopy(self.error_info) if self.error_info else None
+        )
         return clone
 
     @classmethod
@@ -205,6 +244,19 @@ class Task:
             error=data.get("error"),
             failure_reason=data.get("failure_reason") or None,
             group=data.get("task_group") or None,
+            task_type=data.get("task_type") or "",
+            batch_id=data.get("batch_id") or "",
+            tags=_parse_json_field(data.get("tags"), list) or [],
+            metadata=_parse_json_field(data.get("metadata"), dict) or {},
+            max_retries=(
+                int(data["max_retries"])
+                if data.get("max_retries") is not None else None
+            ),
+            retry_delay=(
+                float(data["retry_delay"])
+                if data.get("retry_delay") is not None else None
+            ),
+            error_info=_parse_json_field(data.get("error_info"), dict),
             checkpoint_version=int(data.get("checkpoint_version") or 0),
             parent_task_id=data.get("parent_task_id") or None,
             estimated_cost=float(data.get("estimated_cost") or 0.0),
@@ -265,6 +317,7 @@ class Task:
         self.completed_at = None
         self.result = None
         self.error = None
+        self.error_info = None
         self.failure_reason = None
         self.node_id = ""
         self.progress = 0.0

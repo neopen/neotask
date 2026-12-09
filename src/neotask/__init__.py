@@ -15,32 +15,30 @@ __author__ = "neopen"
 
 # API 入口
 from neotask.api.task_pool import MetricsSubscription, TaskPool, TaskPoolConfig
-from neotask.api.task_scheduler import TaskScheduler, SchedulerConfig
-from neotask.core.engine import TaskEngine, EngineConfig
+from neotask.api.task_scheduler import SchedulerConfig, TaskScheduler
 
-# 核心组件
-from neotask.core.lifecycle import TaskLifecycleManager
-from neotask.core.dispatcher import TaskDispatcher
-from neotask.core.future import TaskFuture, FutureManager
-from neotask.core.progress import (
-    ProgressReporter,
-    get_progress_reporter,
-    report_progress,
-    report_progress_sync,
-)
+# 公共常量与错误码
+from neotask.common.constants import EventType
+from neotask.common.error_codes import TaskErrorCode
 
-# 业务级失败登记
-from neotask.core.failure import (
-    BusinessFailure,
-    get_failure_recorder,
-    report_failure,
-)
-
-# 成本上报
-from neotask.core.cost import (
-    CostRecorder,
-    get_cost_recorder,
-    report_cost,
+# 异常
+from neotask.common.exceptions import (
+    BatchSubmitError,
+    EventCursorExpiredError,
+    EventStoreFullError,
+    IdempotencyConflictError,
+    InvalidTaskFieldError,
+    NeoTaskError,
+    QueueFullError,
+    TaskAlreadyExistsError,
+    TaskError,
+    TaskNotFoundError,
+    TaskSchedulerError,
+    TimeoutError,
+    UnknownGroupError,
+    UnsupportedFeatureError,
+    UnsupportedQueryError,
+    WaitAllTimeoutError,
 )
 
 # Checkpoint 断点续跑
@@ -53,6 +51,32 @@ from neotask.core.checkpoint import (
     save_checkpoint_sync,
 )
 
+# 成本上报
+from neotask.core.cost import (
+    CostRecorder,
+    get_cost_recorder,
+    report_cost,
+)
+from neotask.core.dispatcher import TaskDispatcher
+from neotask.core.engine import EngineConfig, TaskEngine
+
+# 业务级失败登记
+from neotask.core.failure import (
+    BusinessFailure,
+    get_failure_recorder,
+    report_failure,
+)
+from neotask.core.future import FutureManager, TaskFuture
+
+# 核心组件
+from neotask.core.lifecycle import TaskLifecycleManager
+from neotask.core.progress import (
+    ProgressReporter,
+    get_progress_reporter,
+    report_progress,
+    report_progress_sync,
+)
+
 # 人工介入：等待外部信号
 from neotask.core.signal import (
     SIGNAL_DATA_KEY,
@@ -60,30 +84,74 @@ from neotask.core.signal import (
     wait_for_signal_sync,
 )
 
-# 事件总线
-from neotask.common.constants import EventType
+# 分布式组件
+from neotask.distributed import (
+    ConsistentHashSharder,
+    Coordinator,
+    CoordinatorConfig,
+    NodeInfo,
+    NodeManager,
+    NodeStatus,
+    Sharder,
+)
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.event.durable import DurableEventDispatcher
+from neotask.executor.async_executor import AsyncExecutor
+
+# 执行器
+from neotask.executor.base import TaskExecutor
+from neotask.executor.factory import ExecutorFactory
+from neotask.executor.process_executor import ProcessExecutor
+from neotask.executor.thread_executor import ThreadExecutor
+
+# 锁
+from neotask.lock.base import TaskLock
+from neotask.lock.factory import LockFactory, LockManager
+from neotask.lock.memory import MemoryLock
+from neotask.lock.redis import RedisLock
+from neotask.lock.watchdog import WatchDog
+from neotask.models.config import (
+    EventStoreConfig,
+    ExecutorConfig,
+    GroupLimit,
+    LockConfig,
+    QueueConfig,
+    SchedulerConfig,
+    StorageConfig,
+    StorageType,
+    WorkerConfig,
+)
 from neotask.models.event import (
     EventDeadLetter,
     EventDelivery,
     EventDraft,
     EventRecord,
 )
+from neotask.models.idempotency import (
+    IDEMPOTENCY_KEY_MAX_LENGTH,
+    IdempotencyRecord,
+)
+from neotask.models.query import TaskQuery
 
-# 执行器
-from neotask.executor.base import TaskExecutor
-from neotask.executor.async_executor import AsyncExecutor
-from neotask.executor.thread_executor import ThreadExecutor
-from neotask.executor.process_executor import ProcessExecutor
-from neotask.executor.factory import ExecutorFactory
+# 模型
+from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
+from neotask.monitor.health import HealthChecker, HealthStatus, SystemHealthChecker
 
-# 锁
-from neotask.lock.base import TaskLock
-from neotask.lock.memory import MemoryLock
-from neotask.lock.redis import RedisLock
-from neotask.lock.watchdog import WatchDog
-from neotask.lock.factory import LockFactory, LockManager
+# 监控
+from neotask.monitor.metrics import MetricsCollector, TaskMetrics
+from neotask.monitor.reporter import (
+    ConsoleReporter,
+    FileReporter,
+    MetricsReporter,
+    PrometheusReporter,
+    ReporterManager,
+)
+
+# 队列
+from neotask.queue.base import BaseQueue, QueueItem
+from neotask.queue.delayed_queue import DelayedQueue
+from neotask.queue.priority_queue import PriorityQueue
+from neotask.queue.queue_scheduler import QueueScheduler
 
 # 存储
 from neotask.storage.base import (
@@ -92,6 +160,7 @@ from neotask.storage.base import (
     QueueRepository,
     TaskRepository,
 )
+from neotask.storage.factory import StorageFactory
 from neotask.storage.memory import (
     MemoryCheckpointRepository,
     MemoryContextStore,
@@ -99,60 +168,22 @@ from neotask.storage.memory import (
     MemoryQueueRepository,
     MemoryTaskRepository,
 )
-from neotask.storage.sqlite import (
-    SQLiteCheckpointRepository,
-    SQLiteEventRepository,
-    SQLiteQueueRepository,
-    SQLiteTaskRepository,
-)
 from neotask.storage.redis import (
     RedisCheckpointRepository,
     RedisEventRepository,
     RedisQueueRepository,
     RedisTaskRepository,
 )
-from neotask.storage.factory import StorageFactory
-
-# 队列
-from neotask.queue.base import BaseQueue, QueueItem
-from neotask.queue.priority_queue import PriorityQueue
-from neotask.queue.delayed_queue import DelayedQueue
-from neotask.queue.queue_scheduler import QueueScheduler
+from neotask.storage.sqlite import (
+    SQLiteCheckpointRepository,
+    SQLiteEventRepository,
+    SQLiteQueueRepository,
+    SQLiteTaskRepository,
+)
 
 # Worker
 from neotask.worker.pool import WorkerPool, WorkerStats
-from neotask.worker.supervisor import WorkerSupervisor, SupervisorConfig
-
-# 监控
-from neotask.monitor.metrics import MetricsCollector, TaskMetrics
-from neotask.monitor.health import HealthChecker, SystemHealthChecker, HealthStatus
-from neotask.monitor.reporter import (
-    MetricsReporter, ConsoleReporter, FileReporter,
-    PrometheusReporter, ReporterManager
-)
-
-# 模型
-from neotask.models.task import Task, TaskStatus, TaskPriority, BatchSubmitResult
-from neotask.models.config import (
-    EventStoreConfig,
-    StorageConfig, StorageType, LockConfig, WorkerConfig,
-    QueueConfig, ExecutorConfig, SchedulerConfig, GroupLimit
-)
-
-# 异常
-from neotask.common.exceptions import (
-    TaskSchedulerError, TaskNotFoundError, TaskError,
-    TaskAlreadyExistsError, QueueFullError, BatchSubmitError, TimeoutError,
-    NeoTaskError, UnsupportedFeatureError, UnknownGroupError,
-    EventStoreFullError, EventCursorExpiredError,
-)
-
-#
-from neotask.distributed import (
-    NodeManager, NodeInfo, NodeStatus,
-    Coordinator, CoordinatorConfig,
-    Sharder, ConsistentHashSharder
-)
+from neotask.worker.supervisor import SupervisorConfig, WorkerSupervisor
 
 __all__ = [
     # 版本
@@ -269,6 +300,10 @@ __all__ = [
     "TaskPriority",
     "BatchSubmitResult",
     "BatchSubmitError",
+    "TaskQuery",
+    "TaskErrorCode",
+    "IdempotencyRecord",
+    "IDEMPOTENCY_KEY_MAX_LENGTH",
     "StorageConfig",
     "StorageType",
     "LockConfig",
@@ -290,4 +325,8 @@ __all__ = [
     "UnknownGroupError",
     "EventStoreFullError",
     "EventCursorExpiredError",
+    "InvalidTaskFieldError",
+    "IdempotencyConflictError",
+    "UnsupportedQueryError",
+    "WaitAllTimeoutError",
 ]

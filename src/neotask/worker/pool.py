@@ -16,7 +16,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Optional, cast
 
-from neotask.common.logger import debug, is_debug_enabled, warning, error
+from neotask.common.error_codes import (
+    DEFAULT_TRACEBACK_MAX_BYTES,
+    TaskErrorCode,
+    build_error_info,
+)
+from neotask.common.logger import debug, error, is_debug_enabled, warning
 from neotask.core.checkpoint import (
     CheckpointContext,
     reset_checkpoint_context,
@@ -46,14 +51,14 @@ from neotask.core.signal import (
 )
 from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
-from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.models.config import GroupLimit
+from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import TaskRepository
 from neotask.utils.async_utils import run_uninterruptibly
 from neotask.worker.group_gate import GroupGate
-from neotask.worker.prefetcher import TaskPrefetcher, PrefetchConfig, PrefetchStrategy
+from neotask.worker.prefetcher import PrefetchConfig, PrefetchStrategy, TaskPrefetcher
 
 # 任务失败重试会立即重新入队，而上一轮执行者此时可能仍在收尾、尚未释放任务
 # 锁。取到重试副本的 worker 必须先短暂等待锁释放，不能直接把副本丢弃。
@@ -100,6 +105,7 @@ class WorkerPool:
             group_limits: Optional[Dict[str, GroupLimit]] = None,
             group_limit_default: Optional[GroupLimit] = None,
             rate_limit_defer_interval: float = 0.05,
+            error_traceback_max_bytes: int = DEFAULT_TRACEBACK_MAX_BYTES,
     ):
         self._executor = executor
         self._task_repo = task_repo
@@ -134,6 +140,8 @@ class WorkerPool:
         # 重试配置
         self._max_retries = 3
         self._retry_delay = 1.0
+        # v1.7 失败任务结构化错误中保存的堆栈上限（字节）；0 关闭
+        self._error_traceback_max_bytes = max(0, int(error_traceback_max_bytes))
         # 已重新入队、仍在延迟窗口内等待执行的重试任务（监控用）
         self._pending_retries: set = set()
 
@@ -692,6 +700,11 @@ class WorkerPool:
                     await self._handle_task_failure(
                         task_id, err, current_retry, worker_id,
                         cost_recorder.payload() or None,
+                        error_info=build_error_info(
+                            TaskErrorCode.TASK_TIMEOUT,
+                            retryable=False,
+                            max_traceback_bytes=self._error_traceback_max_bytes,
+                        ),
                     )
 
                 except Exception as e:
@@ -700,6 +713,12 @@ class WorkerPool:
                     await self._handle_task_failure(
                         task_id, err, current_retry, worker_id,
                         cost_recorder.payload() or None,
+                        error_info=build_error_info(
+                            TaskErrorCode.HANDLER_ERROR,
+                            exception=e,
+                            retryable=True,
+                            max_traceback_bytes=self._error_traceback_max_bytes,
+                        ),
                     )
 
                 except BaseException as e:
@@ -712,6 +731,12 @@ class WorkerPool:
                     await self._handle_task_failure(
                         task_id, err, current_retry, worker_id,
                         cost_recorder.payload() or None,
+                        error_info=build_error_info(
+                            TaskErrorCode.EXECUTOR_ERROR,
+                            exception=e,
+                            retryable=True,
+                            max_traceback_bytes=self._error_traceback_max_bytes,
+                        ),
                     )
 
             finally:
@@ -772,6 +797,10 @@ class WorkerPool:
                 error_msg,
                 failure_reason=recorder.reason,
                 cost=cost,
+                error_info=build_error_info(
+                    TaskErrorCode.BUSINESS_FAILURE,
+                    retryable=False,
+                ),
             )
         except Exception as save_err:
             warning(
@@ -885,20 +914,32 @@ class WorkerPool:
             retry_count: int,
             worker_id: int,
             cost: Optional[Dict[str, Any]] = None,
+            error_info: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """处理任务失败和重试"""
+        """处理任务失败和重试（重试策略优先采用任务级覆盖）"""
         # 重新获取最新任务状态
         task = await self._lifecycle.get_task(task_id)
         if not task:
             return
 
-        debug(f"Handling failure for task {task_id}, retry_count={retry_count}, max_retries={self._max_retries}")
+        max_retries = (
+            task.max_retries
+            if task.max_retries is not None
+            else self._max_retries
+        )
+        retry_delay = (
+            task.retry_delay
+            if task.retry_delay is not None
+            else self._retry_delay
+        )
 
-        if retry_count < self._max_retries:
+        debug(f"Handling failure for task {task_id}, retry_count={retry_count}, max_retries={max_retries}")
+
+        if retry_count < max_retries:
             # 需要重试
             new_retry_count = retry_count + 1
 
-            debug(f"Retrying task {task_id} (attempt {new_retry_count}/{self._max_retries})")
+            debug(f"Retrying task {task_id} (attempt {new_retry_count}/{max_retries})")
 
             # 成本属于已经发生的消耗，重试前先落库，避免被下一轮覆盖
             if cost:
@@ -907,7 +948,7 @@ class WorkerPool:
             # 更新重试计数，重置状态为 PENDING（CAS：任务已被取消/完成时不再重试）
             if not await self._lifecycle.prepare_retry(
                     task_id, new_retry_count, error_msg,
-                    max_retries=self._max_retries,
+                    max_retries=max_retries,
             ):
                 warning(
                     f"Task {task_id} cannot be retried: "
@@ -916,7 +957,7 @@ class WorkerPool:
                 return
 
             # 重新入队（带延迟）
-            delay = self._retry_delay * new_retry_count
+            delay = retry_delay * new_retry_count
             requeued = await self._queue.push(task_id, task.priority.value, delay=delay)
 
             if not requeued:
@@ -924,7 +965,8 @@ class WorkerPool:
                 err = f"{error_msg} (retry requeue failed: queue rejected task)"
                 error(f"Task {task_id} cannot be requeued: {err}")
                 failed = await self._lifecycle.fail_task(
-                    task_id, err, allow_pending=True, cost=cost
+                    task_id, err, allow_pending=True, cost=cost,
+                    error_info=error_info,
                 )
                 if not failed:
                     # CAS 失败说明任务已被其它执行者终结（成功或已投递死信），
@@ -949,8 +991,10 @@ class WorkerPool:
                 self._mark_pending_retry(task_id)
         else:
             # 超过最大重试次数，标记为失败
-            debug(f"Task {task_id} exceeded max retries ({self._max_retries}), marking as FAILED")
-            failed = await self._lifecycle.fail_task(task_id, error_msg, cost=cost)
+            debug(f"Task {task_id} exceeded max retries ({max_retries}), marking as FAILED")
+            failed = await self._lifecycle.fail_task(
+                task_id, error_msg, cost=cost, error_info=error_info
+            )
             if not failed:
                 warning(
                     f"Task {task_id} already finalized by another executor, "

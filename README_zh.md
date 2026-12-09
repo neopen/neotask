@@ -475,6 +475,12 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `await neotask.wait_for_signal(signal, timeout=None)`        | 在 Handler 内挂起为 `waiting`，信号到达后返回 payload |
 | `pool.signal(task_id, payload=None)`                         | 唤醒 `waiting` 任务并重新入队（先到先得） |
 | `pool.list_tasks(status=None, limit=100, offset=0)`          | 按状态列出任务（如 `"waiting"`；非法状态名抛 `ValueError`） |
+| `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 结构化字段与幂等提交：同键同参数返回原 task_id，同键不同参数抛 `IdempotencyConflictError` |
+| `pool.submit(..., max_retries=1, retry_delay=0)`             | 单任务重试覆盖（缺省继承全局配置）                            |
+| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
+| `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | 仅删除终态匹配任务，返回 `{matched, deleted, skipped_non_terminal}` |
+| `pool.wait_all(task_ids, timeout=None)`                      | 共享截止时间并行等待；结果按输入顺序返回（缺失为 `None`），超时抛 `WaitAllTimeoutError` |
+| `pool.get_idempotency_record(key)` / `pool.purge_idempotency_records(before=None)` | 查询或清理幂等记录 |
 | `pool.on_progress(handler)`                                  | 订阅进度事件                                                 |
 | `scheduler.submit_delayed(data, delay_seconds)`              | 提交延时任务                                                 |
 | `scheduler.submit_interval(data, interval_seconds)`          | 提交周期任务                                                 |
@@ -502,8 +508,13 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
 
 - **`get_result` 与 `wait_for_result` 的区别**：`wait_for_result(task_id)` 直接返回
   executor 的原始结果；`get_result(task_id)` 返回元数据包装字典
-  `{task_id, status, result, error, failure_reason, parent_task_id, estimated_cost,
-  cost_tracking, queue_wait_ms, duration_ms, created_at, completed_at}`，真实结果在 `result` 字段。
+  `{task_id, status, result, error, error_info, failure_reason, task_type, batch_id,
+  tags, metadata, parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
+  duration_ms, created_at, completed_at}`，真实结果在 `result` 字段。
+  `error_info` 为 v1.7 结构化错误（`{code, exception_type, retryable, traceback}`）。
+- **`wait_all` 返回类型（v1.7）**：返回与输入顺序一致的结果视图列表（缺失为
+  `None`，重复 ID 重复输出），替换旧的 `task_id → 结果` 字典；共享截止时间
+  超时抛 `WaitAllTimeoutError`，携带部分 `results` 与 `timed_out`。
 - **成本上报**：在执行器内调用 `neotask.report_cost(tokens_in=..., tokens_out=...,
   api_calls=..., estimated_cost=..., currency="USD")`；进程执行器或任务结束后才拿到
   的用量改用 `pool.report_cost(task_id, ...)`。多次上报按字段累加。任务上报过成本时，
@@ -575,6 +586,9 @@ config = TaskPoolConfig(
     worker_concurrency=10,      # 并发 Worker 数
     max_retries=3,              # 重试次数
     storage_type="sqlite",      # 存储类型
+    idempotency_ttl=86400,      # 幂等记录保留期（v1.7）
+    metadata_index_keys=["region"],  # 可索引 metadata 键白名单（v1.7）
+    error_traceback_max_bytes=4096,  # 失败堆栈上限（v1.7）
 )
 
 pool = TaskPool(executor=process, config=config)

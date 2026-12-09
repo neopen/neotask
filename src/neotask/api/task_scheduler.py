@@ -16,7 +16,16 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional, Any, Dict, List, Callable, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Union,
+)
 
 from neotask.api.task_pool import MetricsSubscription, TaskPool, TaskPoolConfig
 from neotask.common.exceptions import UnknownGroupError
@@ -110,6 +119,9 @@ class TaskScheduler:
             waiting_timeout=self._config.waiting_timeout,
             waiting_scan_interval=self._config.waiting_scan_interval,
             event_store=self._config.event_store,
+            idempotency_ttl=self._config.idempotency_ttl,
+            metadata_index_keys=list(self._config.metadata_index_keys),
+            error_traceback_max_bytes=self._config.error_traceback_max_bytes,
         )
 
         self._pool = TaskPool(executor, pool_config, checkpoint_repo)
@@ -550,6 +562,14 @@ class TaskScheduler:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
     ) -> str:
         """提交延时任务
 
@@ -559,6 +579,16 @@ class TaskScheduler:
             task_id: 任务ID（可选，自动生成）
             priority: 优先级
             ttl: 任务超时时间（秒）
+            group: 业务分组
+            task_type: 业务类型（v1.7）
+            batch_id: 业务批次 ID（v1.7）
+            tags: 业务标签（v1.7）
+            metadata: 业务元数据（v1.7）
+            max_retries: 单任务重试次数覆盖（v1.7）
+            retry_delay: 单任务重试间隔覆盖（v1.7）
+            idempotency_key: 幂等键（v1.7）；启用时跳过时间轮，
+                直接走存储层原子幂等提交
+            idempotency_ttl: 幂等记录存活时间（秒），缺省取 SchedulerConfig.idempotency_ttl
 
         Returns:
             任务ID
@@ -566,12 +596,28 @@ class TaskScheduler:
         设计模式: Delegation Pattern - 委托给TaskPool
         """
         self._ensure_running()
-        if self._time_wheel and delay_seconds > 0:
+        if self._time_wheel and delay_seconds > 0 and idempotency_key is None:
             return self._run_async(self._submit_delayed_via_time_wheel(
-                data, delay_seconds, task_id, priority, ttl, group
+                data, delay_seconds, task_id, priority, ttl, group,
+                task_type=task_type, batch_id=batch_id, tags=tags,
+                metadata=metadata, max_retries=max_retries,
+                retry_delay=retry_delay,
             ))
         return self._pool.submit(
-            data, task_id, priority, delay_seconds, ttl, group=group
+            data,
+            task_id=task_id,
+            priority=priority,
+            delay=delay_seconds,
+            ttl=ttl,
+            group=group,
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=tags,
+            metadata=metadata,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            idempotency_key=idempotency_key,
+            idempotency_ttl=idempotency_ttl,
         )
 
     async def submit_delayed_async(
@@ -582,28 +628,42 @@ class TaskScheduler:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
     ) -> str:
-        """提交延时任务（异步版本）
-
-        Args:
-            data: 任务数据
-            delay_seconds: 延迟秒数
-            task_id: 任务ID（可选，自动生成）
-            priority: 优先级
-            ttl: 任务超时时间（秒）
-
-        Returns:
-            任务ID
+        """提交延时任务（异步版本）；参数语义同 :meth:`submit_delayed`。
 
         设计模式: Delegation Pattern - 委托给TaskPool
         """
         self._ensure_running()
-        if self._time_wheel and delay_seconds > 0:
+        if self._time_wheel and delay_seconds > 0 and idempotency_key is None:
             return await self._submit_delayed_via_time_wheel(
-                data, delay_seconds, task_id, priority, ttl, group
+                data, delay_seconds, task_id, priority, ttl, group,
+                task_type=task_type, batch_id=batch_id, tags=tags,
+                metadata=metadata, max_retries=max_retries,
+                retry_delay=retry_delay,
             )
         return await self._pool.submit_async(
-            data, task_id, priority, delay_seconds, ttl, group=group
+            data,
+            task_id=task_id,
+            priority=priority,
+            delay=delay_seconds,
+            ttl=ttl,
+            group=group,
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=tags,
+            metadata=metadata,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            idempotency_key=idempotency_key,
+            idempotency_ttl=idempotency_ttl,
         )
 
     def submit_at(
@@ -614,6 +674,14 @@ class TaskScheduler:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
     ) -> str:
         """在指定时间点执行任务
 
@@ -630,7 +698,13 @@ class TaskScheduler:
         设计模式: Adapter Pattern - 将时间点转换为延迟秒数
         """
         delay_seconds = max(0.0, (execute_at - datetime.now()).total_seconds())
-        return self.submit_delayed(data, delay_seconds, task_id, priority, ttl, group)
+        return self.submit_delayed(
+            data, delay_seconds, task_id, priority, ttl, group,
+            task_type=task_type, batch_id=batch_id, tags=tags,
+            metadata=metadata, max_retries=max_retries,
+            retry_delay=retry_delay, idempotency_key=idempotency_key,
+            idempotency_ttl=idempotency_ttl,
+        )
 
     async def submit_at_async(
             self,
@@ -640,11 +714,23 @@ class TaskScheduler:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
     ) -> str:
         """在指定时间点执行任务（异步版本）"""
         delay_seconds = max(0.0, (execute_at - datetime.now()).total_seconds())
         return await self.submit_delayed_async(
-            data, delay_seconds, task_id, priority, ttl, group
+            data, delay_seconds, task_id, priority, ttl, group,
+            task_type=task_type, batch_id=batch_id, tags=tags,
+            metadata=metadata, max_retries=max_retries,
+            retry_delay=retry_delay, idempotency_key=idempotency_key,
+            idempotency_ttl=idempotency_ttl,
         )
 
     async def _submit_delayed_via_time_wheel(
@@ -655,6 +741,12 @@ class TaskScheduler:
             priority: Union[int, TaskPriority],
             ttl: int,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
     ) -> str:
         """通过时间轮提交延时任务
 
@@ -663,7 +755,10 @@ class TaskScheduler:
         超过时间轮量程（槽位数 × tick × max_rounds）时退回 TaskPool 的延时队列。
         """
         created_id = await self._pool.create_pending_task_async(
-            data, task_id, priority, ttl, group=group
+            data, task_id, priority, ttl, group=group,
+            task_type=task_type, batch_id=batch_id, tags=tags,
+            metadata=metadata, max_retries=max_retries,
+            retry_delay=retry_delay,
         )
 
         priority_value = priority.value if isinstance(priority, TaskPriority) else int(priority)

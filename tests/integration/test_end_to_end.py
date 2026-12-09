@@ -131,12 +131,12 @@ class TestEndToEnd:
 
         assert len(task_ids) == 50
 
-        # 批量等待
+        # 批量等待（v1.7：结果按输入顺序返回）
         results = await pool.wait_all_async(task_ids, timeout=30)
 
         assert len(results) == 50
-        for task_id in task_ids:
-            assert task_id in results
+        for task_id, view in zip(task_ids, results):
+            assert view["task_id"] == task_id
 
     @pytest.mark.asyncio
     async def test_queue_management(self, task_pool):

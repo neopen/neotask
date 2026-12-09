@@ -10,11 +10,22 @@ See LICENSE File For Details.
 @Time: 2026/3/27 23:54
 """
 
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
-import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
+
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.event import (
     EventDeadLetter,
@@ -22,6 +33,11 @@ from neotask.models.event import (
     EventDraft,
     EventRecord,
 )
+from neotask.models.idempotency import (
+    IdempotencyRecord,
+    IdempotencySubmitResult,
+)
+from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskStatus
 
 
@@ -375,6 +391,48 @@ class TaskRepository(ABC):
         matched.sort(key=recent_task_sort_key)
         return matched[offset:offset + limit]
 
+    async def query_tasks(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Task]:
+        """按 ``TaskQuery`` 查询任务（稳定排序，分页）。
+
+        默认实现分页扫描各状态集合后过滤，任何后端都能工作；内置后端均
+        覆盖为索引/下推查询。``metadata`` 白名单校验由调用方在入口完成。
+        """
+        limit = normalize_limit(limit)
+        offset = normalize_offset(offset)
+        matched = [
+            task
+            for task in await self._scan_all_tasks()
+            if query.matches(task)
+        ]
+        matched.sort(key=recent_task_sort_key)
+        return [task.clone() for task in matched[offset:offset + limit]]
+
+    async def count_tasks(self, query: TaskQuery) -> int:
+        """统计匹配 ``TaskQuery`` 的任务总数（忽略分页）。"""
+        return sum(
+            1 for task in await self._scan_all_tasks() if query.matches(task)
+        )
+
+    async def _scan_all_tasks(self) -> List[Task]:
+        """默认后端的分页全量扫描；仅调用 ``list_by_status`` 的公开契约。"""
+        tasks: List[Task] = []
+        for status in TaskStatus:
+            scan_offset = 0
+            while True:
+                batch = await self.list_by_status(
+                    status, limit=1000, offset=scan_offset
+                )
+                tasks.extend(batch)
+                if len(batch) < 1000:
+                    break
+                scan_offset += len(batch)
+        return tasks
+
     async def count_by_status(self, status: TaskStatus) -> int:
         """统计指定状态的任务数量。
 
@@ -613,6 +671,52 @@ class TaskRepository(ABC):
     async def exists(self, task_id: str) -> bool:
         """Check if task exists."""
         pass
+
+    async def submit_with_idempotency(
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            idempotency_key: str,
+            request_digest: str,
+            expires_at: float,
+            delay: float = 0.0,
+            events: Sequence[EventDraft] = (),
+            push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
+            remove: Optional[Callable[[str], Awaitable[bool]]] = None,
+    ) -> Optional[IdempotencySubmitResult]:
+        """原子完成「幂等记录判定 → 建任务 → 入队 → 写记录」。
+
+        Returns:
+            None: 后端不支持原子幂等提交，调用方应走非原子回退
+            :class:`IdempotencySubmitResult`: 结果码 created / duplicate /
+                conflict / full。``full`` 表示队列已满且未留下任何记录或任务；
+                ``duplicate`` 不重复入队、不重复发事件。
+
+        内置三后端均提供原子实现（Memory 单锁区间 + 回调入队、SQLite 单事务、
+        Redis 单条 Lua）。
+        """
+        return None
+
+    async def get_idempotency_record(
+            self, idempotency_key: str
+    ) -> Optional[IdempotencyRecord]:
+        """读取幂等记录；不存在或后端不支持时返回 None。"""
+        return None
+
+    async def put_idempotency_record(self, record: IdempotencyRecord) -> None:
+        """写入/覆盖幂等记录；仅用于不支持原子提交后端的回退路径。"""
+        return None
+
+    async def purge_idempotency_records(
+            self, before: Optional[float] = None
+    ) -> int:
+        """删除已过期（或 ``created_at < before``）的幂等记录，返回删除数。
+
+        默认无操作；内置后端覆盖。存储层不做后台清理，只在写入时惰性覆盖
+        过期键，主动清理由调用方通过该接口触发。
+        """
+        return 0
 
     async def close(self) -> None:
         """Release underlying resources; no-op for memory implementations."""

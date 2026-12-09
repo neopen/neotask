@@ -10,10 +10,20 @@ See LICENSE File For Details.
 @Time: 2026/3/27 23:55
 """
 
-import time
 import json
+import time
+import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING, List, Optional, Any, Tuple, Dict, Iterable, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from neotask.utils import redis_compat
 
@@ -37,16 +47,25 @@ from neotask.common.exceptions import (
     UnsupportedFeatureError,
 )
 from neotask.models.event import EventDraft
+from neotask.models.idempotency import (
+    IdempotencyRecord,
+    IdempotencySubmitResult,
+    IdempotencySubmitStatus,
+    canonical_json,
+)
+from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.base import (
     CheckpointRecord,
     CheckpointRepository,
-    TaskRepository,
     QueueRepository,
+    TaskRepository,
     waiting_timeout_at,
 )
 from neotask.storage.redis_events import (
     RedisEventRepository as RedisEventRepository,
+)
+from neotask.storage.redis_events import (
     build_event_script,
 )
 
@@ -79,6 +98,134 @@ _SIGNAL_TIMEOUT_READY_KEY = redis_key("signal_timeouts:ready")
 #: 全量任务创建时间索引：score 取创建时间戳的负值，ZRANGE 即新到旧且同时间按 ID 升序。
 _CREATED_INDEX_KEY = redis_key("tasks:created")
 _CREATED_INDEX_READY_KEY = redis_key("tasks:created:ready")
+
+#: v1.7 结构化查询索引：type/batch/group/tag/meta 各一个集合，成员为 task_id。
+#: 一次回填标记覆盖老库升级；新任务在创建路径同步写入。
+_QUERY_INDEX_ROOT = redis_key("tasks:index")
+_QUERY_INDEX_READY_KEY = redis_key("tasks:index:ready")
+
+#: v1.7 幂等记录键前缀：<prefix><idempotency_key> → 记录 JSON
+_IDEMPOTENCY_PREFIX = redis_key("idempotency:")
+
+
+def _query_index_key(dimension: str, value: str) -> str:
+    """结构化查询索引集合键"""
+    return f"{_QUERY_INDEX_ROOT}:{dimension}:{value}"
+
+
+def _metadata_index_value(key: str, value: Any) -> str:
+    """metadata 索引值；带键长度前缀，避免 ``a:b`` 与 ``a``/``b:..`` 歧义"""
+    text = str(key)
+    return f"{len(text)}:{text}:{canonical_json(value)}"
+
+
+def _query_index_pairs(task_dict: Dict[str, Any]) -> List[str]:
+    """把任务的可索引字段展开成 ``[set_key, task_id, ...]``。
+
+    ``task_type`` / ``batch_id`` / ``group`` 为空不建索引；标签逐项、
+    metadata 逐键（值为规范化 JSON）。这些字段创建后不再变更，因此只在新
+    建路径与删除路径维护成员关系。
+    """
+    task_id = str(task_dict.get("task_id") or "")
+    if not task_id:
+        return []
+
+    pairs: List[str] = []
+
+    def add(dimension: str, value: Any) -> None:
+        if value is None:
+            return
+        text = str(value)
+        if not text:
+            return
+        pairs.extend([_query_index_key(dimension, text), task_id])
+
+    add("type", task_dict.get("task_type"))
+    add("batch", task_dict.get("batch_id"))
+    add("group", task_dict.get("task_group"))
+    for tag in task_dict.get("tags") or ():
+        add("tag", tag)
+
+    metadata = task_dict.get("metadata")
+    if isinstance(metadata, dict):
+        for key, value in metadata.items():
+            pairs.extend([
+                _query_index_key("meta", _metadata_index_value(key, value)),
+                task_id,
+            ])
+    return pairs
+
+
+_INDEX_LUA = """
+local mode = ARGV[1]
+for i = 2, #ARGV, 2 do
+    if mode == 'add' then
+        redis.call('SADD', ARGV[i], ARGV[i + 1])
+    else
+        redis.call('SREM', ARGV[i], ARGV[i + 1])
+    end
+end
+return 1
+"""
+
+#: v1.7 幂等提交脚本：记录判定 → 查重 → 事件预检 → 容量校验 → 任务/索引/队列/记录。
+#: 返回 ``[code, task_id]``：1 创建 / 2 重复 / 3 摘要冲突 / 0 队列已满 / -1 ID 已存在。
+#:
+#: KEYS: 1=任务键 2=幂等记录键 3=优先队列 4=延迟队列 5=延迟优先级 6=创建时间索引
+#: ARGV: 1=任务 JSON 2=task_id 3=队列上限 4=优先级 5=delay 6=当前时间 7=摘要
+#:       8=记录过期时间 9=状态 10=父任务 ID 11=幂等键 12=状态索引前缀
+#:       13=父子索引前缀 14=创建索引 score 15..N=结构化查询索引集合键
+_SUBMIT_IDEMPOTENT_LUA_BODY = """
+local record = redis.call('GET', KEYS[2])
+if record then
+    local ok, decoded = pcall(cjson.decode, record)
+    if ok and type(decoded) == 'table' then
+        if tonumber(decoded['expires_at']) > tonumber(ARGV[6]) then
+            if decoded['request_digest'] == ARGV[7] then
+                return cjson.encode({2, decoded['task_id']})
+            end
+            return cjson.encode({3, ''})
+        end
+    end
+end
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return cjson.encode({-1, ''})
+end
+--EV:PRECHECK
+local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
+if size >= tonumber(ARGV[3]) then
+    return cjson.encode({0, ''})
+end
+local ok, current = pcall(cjson.decode, ARGV[1])
+if ok and type(current) == 'table' then
+    current['restore_pending'] = true
+    ARGV[1] = cjson.encode(current)
+end
+redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SADD', ARGV[12] .. ARGV[9], ARGV[2])
+if ARGV[10] ~= '' then
+    redis.call('SADD', ARGV[13] .. ARGV[10], ARGV[2])
+end
+redis.call('ZADD', KEYS[6], ARGV[14], ARGV[2])
+if tonumber(ARGV[5]) > 0 then
+    redis.call('ZADD', KEYS[4], tonumber(ARGV[6]) + tonumber(ARGV[5]), ARGV[2])
+    redis.call('HSET', KEYS[5], ARGV[2], ARGV[4])
+else
+    redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+end
+for i = 15, #ARGV do
+    redis.call('SADD', ARGV[i], ARGV[2])
+end
+redis.call('SET', KEYS[2], cjson.encode({
+    idempotency_key = ARGV[11],
+    task_id = ARGV[2],
+    request_digest = ARGV[7],
+    created_at = tonumber(ARGV[6]),
+    expires_at = tonumber(ARGV[8]),
+}))
+--EV:COMMIT
+return cjson.encode({1, ARGV[2]})
+"""
 
 
 def _parse_timestamp(value: Any) -> Optional[float]:
@@ -391,6 +538,7 @@ _SAVE_IF_ABSENT_LUA = _plain_script(_SAVE_IF_ABSENT_LUA_BODY)
 _SAVE_LUA = _plain_script(_SAVE_LUA_BODY)
 _SUBMIT_LUA = _plain_script(_SUBMIT_LUA_BODY)
 _SUBMIT_BATCH_LUA = _plain_script(_SUBMIT_BATCH_LUA_BODY)
+_SUBMIT_IDEMPOTENT_LUA = _plain_script(_SUBMIT_IDEMPOTENT_LUA_BODY)
 
 #: 显式入队：在同一 Lua 中更新恢复标记并写入队列。
 #: KEYS: 1=任务 2=即时队列 3=延迟队列 4=延迟优先级
@@ -766,6 +914,8 @@ class RedisTaskRepository(TaskRepository):
         self._cas_script: Optional[Any] = None
         self._update_fields_script: Optional[Any] = None
         self._delete_script: Optional[Any] = None
+        self._index_script: Optional[Any] = None
+        self._submit_idempotent_script: Optional[Any] = None
         self._expiry_key = _TERMINAL_EXPIRY_KEY
         #: 事件版脚本缓存：key 为脚本名，避免每次写入都重新注册
         self._event_scripts: Dict[str, Any] = {}
@@ -785,6 +935,69 @@ class RedisTaskRepository(TaskRepository):
 
     async def ensure_ready(self) -> None:
         await self._ensure_created_index()
+        await self._ensure_query_index()
+
+    async def _apply_index_pairs(self, mode: str, pairs: Sequence[str]) -> None:
+        """按 ``mode``（add/rem）批量维护结构化查询索引成员"""
+        if not pairs:
+            return
+        client = await self._get_client()
+        if self._index_script is None:
+            self._index_script = client.register_script(_INDEX_LUA)
+        await self._index_script(keys=[], args=[mode, *pairs])
+
+    async def _index_task_dicts(self, task_dicts: Sequence[Dict[str, Any]]) -> None:
+        """新任务写入后补齐结构化查询索引（集合写入幂等）"""
+        pairs: List[str] = []
+        for task_dict in task_dicts:
+            pairs.extend(_query_index_pairs(task_dict))
+        await self._apply_index_pairs("add", pairs)
+
+    async def _unindex_task_ids(self, task_ids: Sequence[str]) -> None:
+        """删除任务前先读取 JSON，摘除其结构化查询索引成员"""
+        if not task_ids:
+            return
+        client = await self._get_client()
+        raws = await client.mget([self._task_key(task_id) for task_id in task_ids])
+        pairs: List[str] = []
+        for raw in raws:
+            if not raw:
+                continue
+            try:
+                task_dict = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            pairs.extend(_query_index_pairs(task_dict))
+        await self._apply_index_pairs("rem", pairs)
+
+    async def _ensure_query_index(self) -> None:
+        """为升级前的任务一次性回填 v1.7 结构化查询索引"""
+        client = await self._get_client()
+        if await client.exists(_QUERY_INDEX_READY_KEY):
+            return
+
+        cursor = 0
+        while True:
+            cursor, entries = await client.zscan(
+                _CREATED_INDEX_KEY, cursor=cursor, count=500
+            )
+            task_ids = [str(member) for member, _ in entries]
+            if task_ids:
+                raws = await client.mget(
+                    [self._task_key(task_id) for task_id in task_ids]
+                )
+                task_dicts = []
+                for raw in raws:
+                    if not raw:
+                        continue
+                    try:
+                        task_dicts.append(json.loads(raw))
+                    except (ValueError, TypeError):
+                        continue
+                await self._index_task_dicts(task_dicts)
+            if cursor == 0:
+                break
+        await client.set(_QUERY_INDEX_READY_KEY, "1")
 
     async def _ensure_created_index(self) -> None:
         """为升级前的任务回填创建时间索引；每个库只执行一次。"""
@@ -930,10 +1143,12 @@ class RedisTaskRepository(TaskRepository):
             )
             outcome = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
             event_repo.check_append_result(outcome)
+            await self._index_task_dicts([task_dict])
             return
         if self._save_script is None:
             self._save_script = client.register_script(_SAVE_LUA)
         await self._save_script(keys=keys, args=args)
+        await self._index_task_dicts([task_dict])
 
     async def save_if_absent(
             self,
@@ -969,13 +1184,18 @@ class RedisTaskRepository(TaskRepository):
             )
             outcome = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
             event_repo.check_append_result(outcome)
-            return int(outcome) == 1
+            created = int(outcome) == 1
+            if created:
+                await self._index_task_dicts([task_dict])
+            return created
         script = self._save_if_absent_script
         if script is None:
             script = client.register_script(_SAVE_IF_ABSENT_LUA)
             self._save_if_absent_script = script
-        created = await script(keys=keys, args=args)
-        return int(created) == 1
+        created = int(await script(keys=keys, args=args)) == 1
+        if created:
+            await self._index_task_dicts([task_dict])
+        return created
 
     async def save_if_absent_and_enqueue(
             self,
@@ -1034,6 +1254,8 @@ class RedisTaskRepository(TaskRepository):
         outcome = int(outcome)
         if outcome < 0:
             raise TaskAlreadyExistsError(task.task_id)
+        # 队列满时任务仍已落库（与既有语义一致），索引也要同步写入
+        await self._index_task_dicts([task_dict])
         return outcome == 1
 
     async def save_batch_if_absent_and_enqueue(
@@ -1079,6 +1301,10 @@ class RedisTaskRepository(TaskRepository):
                 self._submit_batch_script = client.register_script(_SUBMIT_BATCH_LUA)
             raw = await self._submit_batch_script(keys=keys, args=args)
         decoded = json.loads(raw)
+        saved_ids = set(decoded[0])
+        await self._index_task_dicts([
+            task.to_dict() for task in tasks if task.task_id in saved_ids
+        ])
         return list(decoded[0]), [bool(value) for value in decoded[1]]
 
     async def mark_restorable_and_enqueue(
@@ -1207,7 +1433,12 @@ class RedisTaskRepository(TaskRepository):
                 ],
             )
             event_repo.check_append_result(raw)
-            return [str(value) for value in json.loads(raw)]
+            saved_ids = [str(value) for value in json.loads(raw)]
+            saved_set = set(saved_ids)
+            await self._index_task_dicts([
+                task.to_dict() for task in tasks if task.task_id in saved_set
+            ])
+            return saved_ids
 
         script = self._save_if_absent_script
         if script is None:
@@ -1240,11 +1471,13 @@ class RedisTaskRepository(TaskRepository):
             )
 
         outcomes = await pipe.execute()
-        return [
-            task.task_id
+        created = [
+            task
             for task, outcome in zip(tasks, outcomes)
             if int(outcome) == 1
         ]
+        await self._index_task_dicts([task.to_dict() for task in created])
+        return [task.task_id for task in created]
 
     async def get(self, task_id: str) -> Optional[Task]:
         """获取任务"""
@@ -1266,6 +1499,7 @@ class RedisTaskRepository(TaskRepository):
     ) -> bool:
         """原子删除任务实体与全部派生索引（1 次往返）"""
         client = await self._get_client()
+        await self._unindex_task_ids([task_id])
         keys = self._delete_keys(task_id)
         if events:
             event_keys, event_args, event_repo = self._event_section(events)
@@ -1295,6 +1529,7 @@ class RedisTaskRepository(TaskRepository):
             return 0
 
         client = await self._get_client()
+        await self._unindex_task_ids(task_ids)
         script = self._get_delete_script(client)
         pipe = client.pipeline()
         for task_id in task_ids:
@@ -1320,6 +1555,7 @@ class RedisTaskRepository(TaskRepository):
         if not candidates:
             return []
 
+        await self._unindex_task_ids(candidates)
         script = self._get_delete_script(client)
         pipe = client.pipeline()
         for task_id in candidates:
@@ -1698,6 +1934,253 @@ class RedisTaskRepository(TaskRepository):
         client = await self._get_client()
         key = self._task_key(task_id)
         return await client.exists(key) > 0
+
+    async def _candidate_set_key(
+            self,
+            client: Any,
+            query: TaskQuery,
+            temp_keys: List[str],
+    ) -> Optional[str]:
+        """把查询条件编译成候选集合键。
+
+        Returns:
+            None: 无过滤条件（直接用创建时间索引分页）
+            "": 条件不可能命中（如空状态列表）
+            str: 候选集合键
+        """
+        sets: List[str] = []
+
+        statuses = query.normalized_statuses()
+        if statuses is not None:
+            if not statuses:
+                return ""
+            if len(statuses) == 1:
+                sets.append(self._status_key(statuses[0]))
+            else:
+                union_key = redis_key(f"query:u:{uuid.uuid4().hex}")
+                await client.sunionstore(
+                    union_key, [self._status_key(s) for s in statuses]
+                )
+                temp_keys.append(union_key)
+                sets.append(union_key)
+
+        if query.task_type is not None:
+            sets.append(_query_index_key("type", query.task_type))
+        if query.batch_id is not None:
+            sets.append(_query_index_key("batch", query.batch_id))
+        if query.task_group is not None:
+            sets.append(_query_index_key("group", query.task_group))
+        for tag in query.normalized_tags():
+            sets.append(_query_index_key("tag", tag))
+        for key, value in query.normalized_metadata().items():
+            sets.append(
+                _query_index_key("meta", _metadata_index_value(key, value))
+            )
+
+        if not sets:
+            return None
+        if len(sets) == 1:
+            return sets[0]
+        intersect_key = redis_key(f"query:i:{uuid.uuid4().hex}")
+        await client.sinterstore(intersect_key, sets)
+        temp_keys.append(intersect_key)
+        return intersect_key
+
+    async def query_tasks(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Task]:
+        """结构化查询：集合交 + 创建时间 ZSET，分页保持稳定顺序"""
+        client = await self._get_client()
+        limit = normalize_limit(limit)
+        offset = normalize_offset(offset)
+        temp_keys: List[str] = []
+        try:
+            candidate = await self._candidate_set_key(client, query, temp_keys)
+            if candidate == "":
+                return []
+            if candidate is None:
+                task_ids = await client.zrange(
+                    _CREATED_INDEX_KEY, offset, offset + limit - 1
+                )
+            else:
+                ranked_key = redis_key(f"query:z:{uuid.uuid4().hex}")
+                await client.zinterstore(
+                    ranked_key,
+                    [_CREATED_INDEX_KEY, candidate],
+                    aggregate="MIN",
+                )
+                temp_keys.append(ranked_key)
+                task_ids = await client.zrange(
+                    ranked_key, offset, offset + limit - 1
+                )
+        finally:
+            if temp_keys:
+                await client.delete(*temp_keys)
+
+        tasks: List[Task] = []
+        for task_id in task_ids:
+            task = await self.get(str(task_id))
+            if task is not None:
+                tasks.append(task)
+        return tasks
+
+    async def count_tasks(self, query: TaskQuery) -> int:
+        client = await self._get_client()
+        temp_keys: List[str] = []
+        try:
+            candidate = await self._candidate_set_key(client, query, temp_keys)
+            if candidate == "":
+                return 0
+            if candidate is None:
+                return int(await client.zcard(_CREATED_INDEX_KEY))
+            ranked_key = redis_key(f"query:z:{uuid.uuid4().hex}")
+            await client.zinterstore(
+                ranked_key,
+                [_CREATED_INDEX_KEY, candidate],
+                aggregate="MIN",
+            )
+            temp_keys.append(ranked_key)
+            return int(await client.zcard(ranked_key))
+        finally:
+            if temp_keys:
+                await client.delete(*temp_keys)
+
+    async def submit_with_idempotency(
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            idempotency_key: str,
+            request_digest: str,
+            expires_at: float,
+            delay: float = 0.0,
+            events: Sequence[EventDraft] = (),
+            push: Any = None,
+            remove: Any = None,
+    ) -> Optional[IdempotencySubmitResult]:
+        """单条 Lua 完成幂等判定、容量校验、任务/索引/队列/记录写入"""
+        client = await self._get_client()
+        task_dict = task.to_dict()
+        keys = [
+            self._task_key(task.task_id),
+            f"{_IDEMPOTENCY_PREFIX}{idempotency_key}",
+            _QUEUE_PRIORITY_KEY,
+            _QUEUE_DELAYED_KEY,
+            _QUEUE_DELAYED_PRIORITY_KEY,
+            _CREATED_INDEX_KEY,
+        ]
+        index_pairs = _query_index_pairs(task_dict)
+        index_keys = index_pairs[0::2]
+        args: List[Any] = [
+            json.dumps(task_dict, default=str),
+            task.task_id,
+            max_size,
+            task.priority.value,
+            delay,
+            time.time(),
+            request_digest,
+            expires_at,
+            task.status.value,
+            task.parent_task_id or "",
+            idempotency_key,
+            redis_key("status:"),
+            redis_key("parent:"),
+            _created_index_score(task_dict),
+            *index_keys,
+        ]
+
+        if events:
+            event_keys, event_args, event_repo = self._event_section(events)
+            script = self._get_event_script(
+                client,
+                "submit_idempotent",
+                _SUBMIT_IDEMPOTENT_LUA_BODY,
+                len(keys),
+                len(args),
+            )
+            raw = await script(keys=[*keys, *event_keys], args=[*args, *event_args])
+            event_repo.check_append_result(raw)
+        else:
+            if self._submit_idempotent_script is None:
+                self._submit_idempotent_script = client.register_script(
+                    _SUBMIT_IDEMPOTENT_LUA
+                )
+            raw = await self._submit_idempotent_script(keys=keys, args=args)
+
+        code, task_id = json.loads(raw)
+        code = int(code)
+        if code < 0:
+            raise TaskAlreadyExistsError(task.task_id)
+        if code == 1:
+            return IdempotencySubmitResult(
+                IdempotencySubmitStatus.CREATED, str(task_id)
+            )
+        if code == 2:
+            return IdempotencySubmitResult(
+                IdempotencySubmitStatus.DUPLICATE, str(task_id)
+            )
+        if code == 3:
+            return IdempotencySubmitResult(IdempotencySubmitStatus.CONFLICT)
+        return IdempotencySubmitResult(IdempotencySubmitStatus.FULL)
+
+    async def get_idempotency_record(
+            self, idempotency_key: str
+    ) -> Optional[IdempotencyRecord]:
+        client = await self._get_client()
+        raw = await client.get(f"{_IDEMPOTENCY_PREFIX}{idempotency_key}")
+        if not raw:
+            return None
+        try:
+            return IdempotencyRecord.from_storage(json.loads(raw))
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    async def put_idempotency_record(self, record: IdempotencyRecord) -> None:
+        client = await self._get_client()
+        await client.set(
+            f"{_IDEMPOTENCY_PREFIX}{record.idempotency_key}",
+            json.dumps(record.to_storage_dict(), default=str),
+        )
+
+    async def purge_idempotency_records(
+            self, before: Optional[float] = None
+    ) -> int:
+        client = await self._get_client()
+        cutoff = float(before) if before is not None else time.time()
+        deleted = 0
+        cursor = 0
+        while True:
+            cursor, keys = await client.scan(
+                cursor=cursor, match=f"{_IDEMPOTENCY_PREFIX}*", count=500
+            )
+            if keys:
+                raws = await client.mget(keys)
+                stale = []
+                for key, raw in zip(keys, raws):
+                    if not raw:
+                        stale.append(key)
+                        continue
+                    try:
+                        payload = json.loads(raw)
+                    except (ValueError, TypeError):
+                        stale.append(key)
+                        continue
+                    expires_at = float(payload.get("expires_at") or 0)
+                    created_at = float(payload.get("created_at") or 0)
+                    is_stale = (
+                        expires_at <= cutoff if before is None
+                        else created_at < cutoff
+                    )
+                    if is_stale:
+                        stale.append(key)
+                if stale:
+                    deleted += int(await client.delete(*stale))
+            if cursor == 0:
+                break
+        return deleted
 
     async def close(self) -> None:
         """Close Redis connection."""

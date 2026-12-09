@@ -13,20 +13,20 @@ See LICENSE File For Details.
 import asyncio
 import threading
 import time
-from typing import Optional, List, Dict, Any, Set
 from dataclasses import dataclass, field
-from enum import Enum
 from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, List, Optional, Set
 
 from neotask.common.constants import EventType
 from neotask.common.logger import warning
-from neotask.models.task import Task, TaskStatus
-from neotask.storage.base import TaskRepository
-from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
-from neotask.queue.queue_scheduler import QueueScheduler
+from neotask.event.bus import EventBus, TaskEvent
 from neotask.lock.base import TaskLock
 from neotask.lock.scanner import LockScanner, LockScannerConfig
-from neotask.event.bus import EventBus, TaskEvent
+from neotask.models.task import Task, TaskStatus
+from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
+from neotask.queue.queue_scheduler import QueueScheduler
+from neotask.storage.base import TaskRepository
 from neotask.utils.async_utils import run_uninterruptibly
 
 
@@ -362,12 +362,22 @@ class TaskReclaimer:
             回收结果
         """
         try:
-            # 检查重试次数
+            # 检查重试次数（任务级覆盖优先于回收器全局配置）
             retry_count = getattr(task, 'retry_count', 0)
+            max_retries = (
+                task.max_retries
+                if task.max_retries is not None
+                else self._config.max_retries
+            )
+            retry_delay = (
+                task.retry_delay
+                if task.retry_delay is not None
+                else self._config.retry_delay
+            )
             original_node_id = task.node_id
             original_error = task.error
 
-            if self._config.enable_auto_requeue and retry_count < self._config.max_retries:
+            if self._config.enable_auto_requeue and retry_count < max_retries:
                 # 重试：更新重试计数，重新入队
                 new_retry_count = retry_count + 1
 
@@ -377,15 +387,16 @@ class TaskReclaimer:
                     task.status = TaskStatus.PENDING
                     task.retry_count = new_retry_count
                     task.error = f"Reclaimed due to {reason.value}"
+                    task.error_info = None
                     task.node_id = ""
                     if not await self._task_repo.save_fields_if_status(
                             task,
-                            ("status", "retry_count", "error", "node_id"),
+                            ("status", "retry_count", "error", "error_info", "node_id"),
                             TaskStatus.RUNNING,
                     ):
                         return None
 
-                    delay = self._config.retry_delay * new_retry_count
+                    delay = retry_delay * new_retry_count
                     try:
                         requeued = await self._queue.push(
                             task.task_id, task.priority.value, delay=delay
@@ -469,7 +480,7 @@ class TaskReclaimer:
                     task_id=task.task_id,
                     reason=reason,
                     success=True,
-                    message=f"Requeued (retry {new_retry_count}/{self._config.max_retries})"
+                    message=f"Requeued (retry {new_retry_count}/{max_retries})"
                 )
             else:
                 # 超过重试次数，标记为失败

@@ -109,6 +109,8 @@ class TestSQLiteGroupStorage:
 
         conn = sqlite3.connect(db_path)
         try:
+            # v1.7 起 task_group 有查询索引；模拟旧库前先摘掉索引再删列
+            conn.execute("DROP INDEX IF EXISTS idx_tasks_group")
             conn.execute("ALTER TABLE tasks DROP COLUMN task_group")
             conn.commit()
         finally:

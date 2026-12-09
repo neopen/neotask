@@ -1,0 +1,89 @@
+name: Bug 报告
+description: 报告 NeoTask 运行中的异常行为
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请尽量提供完整信息，否则很难定位问题。
+        如果是使用问题，请先去 Discussions 提问。
+
+  - type: input
+    id: python-version
+    attributes:
+      label: Python 版本
+      placeholder: "例如：3.11.9"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: "例如：Ubuntu 22.04 / macOS 14 / Windows 11"
+    validations:
+      required: true
+
+  - type: input
+    id: neotask-version
+    attributes:
+      label: NeoTask 版本
+      placeholder: "例如：1.5.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: storage
+    attributes:
+      label: 存储后端
+      options:
+        - memory
+        - SQLite
+        - Redis
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序列出最小操作步骤
+      placeholder: |
+        1. 配置 ...
+        2. 提交任务 ...
+        3. 出现错误 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: traceback
+    attributes:
+      label: 错误日志 / Traceback
+      description: 完整粘贴 traceback，不要截图
+      render: python
+    validations:
+      required: false
+
+  - type: textarea
+    id: minimal-repro
+    attributes:
+      label: 最小复现代码
+      description: 能独立运行并复现问题的最小代码片段
+      render: python
+    validations:
+      required: false

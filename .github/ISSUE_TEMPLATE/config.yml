@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用问题 / 配置求助
+    url: https://github.com/neopen/neotask/discussions/categories/q-a
+    about: 请勿用 Issue 提问使用问题，去 Discussions 的 Q&A 分类
+  - name: 功能想法讨论
+    url: https://github.com/neopen/neotask/discussions/categories/ideas
+    about: 还不确定是否要开 Issue？先在 Ideas 里聊

@@ -1,0 +1,28 @@
+name: 功能请求
+description: 建议 NeoTask 增加或改进的能力
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: 背景
+      description: 你遇到了什么场景，为什么现有能力不够用？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案
+      description: 你希望 NeoTask 怎么做？
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案
+      description: 你考虑过其他做法吗？
+    validations:
+      required: false

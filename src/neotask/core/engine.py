@@ -12,7 +12,15 @@ See LICENSE File For Details.
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Any, List, Union
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Union,
+)
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,
@@ -21,18 +29,18 @@ from neotask.common.constants import (
     DEFAULT_PROGRESS_FLUSH_INTERVAL,
     DEFAULT_RUNNING_PERSIST_DELAY,
 )
-from neotask.common.logger import info, warning
 from neotask.common.exceptions import (
     UnknownGroupError,
     UnsupportedFeatureError,
+    WaitAllTimeoutError,
 )
+from neotask.common.logger import info, warning
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
 from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
-from neotask.monitor.metrics import MetricsCollector
 from neotask.models.config import (
     EventStoreConfig,
     GroupLimit,
@@ -41,9 +49,11 @@ from neotask.models.config import (
     coerce_group_limit,
     coerce_group_limits,
 )
-from neotask.models.task import TaskPriority, TaskStatus
+from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
+from neotask.models.task import Task, TaskPriority, TaskStatus
+from neotask.monitor.metrics import MetricsCollector
 from neotask.queue.queue_scheduler import QueueScheduler
-from neotask.storage.base import TaskRepository, QueueRepository
+from neotask.storage.base import QueueRepository, TaskRepository
 from neotask.storage.factory import StorageFactory
 from neotask.utils.async_utils import run_uninterruptibly
 from neotask.worker.pool import WorkerPool
@@ -98,6 +108,13 @@ class EngineConfig:
     # 队列配置
     queue_max_size: int = 10000
 
+    # v1.7 幂等提交：记录保留期（秒），独立于任务 ttl；0 表示不保留记录
+    idempotency_ttl: int = 86400
+    # v1.7 可索引的 metadata 键白名单；只有登记的键承诺索引查询
+    metadata_index_keys: List[str] = field(default_factory=list)
+    # v1.7 失败任务保存的堆栈上限（字节）；0 关闭
+    error_traceback_max_bytes: int = 4096
+
     # 事件总线背压：默认无界队列保持向后兼容；有界队列满时丢弃新事件并计数告警
     event_queue_max_size: Optional[int] = None  # 待处理事件队列上限；None 不设硬上限
     event_overflow_policy: str = "drop"  # 队列满时策略，目前仅支持 drop
@@ -131,6 +148,13 @@ class EngineConfig:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
             raise ValueError("rate_limit_defer_interval must be > 0")
+        if self.idempotency_ttl < 0:
+            raise ValueError("idempotency_ttl must be >= 0")
+        if self.error_traceback_max_bytes < 0:
+            raise ValueError("error_traceback_max_bytes must be >= 0")
+        self.metadata_index_keys = [
+            str(key) for key in self.metadata_index_keys if str(key).strip()
+        ]
         if self.event_store.enabled and self.running_persist_delay > 0:
             raise ValueError(
                 "running_persist_delay must be 0 when event_store is enabled"
@@ -285,6 +309,7 @@ class TaskEngine:
             group_limits=self.config.group_limits,
             group_limit_default=self.config.group_limit_default,
             rate_limit_defer_interval=self.config.rate_limit_defer_interval,
+            error_traceback_max_bytes=self.config.error_traceback_max_bytes,
         )
 
         # 8. 初始化Worker监督者（修复：WorkerSupervisor 只需要 worker_pool）
@@ -512,6 +537,14 @@ class TaskEngine:
             delay: float = 0,
             ttl: int = 3600,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
     ) -> str:
         """提交任务
 
@@ -522,6 +555,14 @@ class TaskEngine:
             delay: 延迟执行时间（秒）
             ttl: 任务超时时间（秒）
             group: 业务分组（可选），用于进程内分组并发/速率限制
+            task_type: 业务类型（v1.7）
+            batch_id: 业务批次 ID（v1.7）
+            tags: 业务标签（v1.7）
+            metadata: 业务元数据（v1.7）
+            max_retries: 单任务重试次数覆盖（v1.7）
+            retry_delay: 单任务重试间隔覆盖（v1.7）
+            idempotency_key: 幂等键（v1.7）
+            idempotency_ttl: 幂等记录存活时间（秒）
 
         Returns:
             task_id
@@ -534,6 +575,18 @@ class TaskEngine:
             delay=delay,
             ttl=ttl,
             group=group,
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=tags,
+            metadata=metadata,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            idempotency_key=idempotency_key,
+            idempotency_ttl=(
+                self.config.idempotency_ttl
+                if idempotency_ttl is None
+                else idempotency_ttl
+            ),
         )
 
     def _check_group(self, group: Optional[str]) -> None:
@@ -750,17 +803,130 @@ class TaskEngine:
     async def wait_all(
             self,
             task_ids: List[str],
-            timeout: float = 300
-    ) -> Dict[str, Any]:
-        """等待所有任务完成"""
-        results = {}
-        for task_id in task_ids:
-            try:
-                result = await self.wait(task_id, timeout)
-                results[task_id] = result
-            except Exception as e:
-                results[task_id] = {"error": str(e)}
-        return results
+            timeout: Optional[float] = None,
+    ) -> List[Optional[Dict[str, Any]]]:
+        """等待全部任务结束，返回与输入顺序一致的结果视图列表。
+
+        不存在的任务位置为 ``None``；失败/取消按结果视图返回；超时抛
+        :class:`WaitAllTimeoutError`。
+        """
+        if not task_ids:
+            return []
+
+        views: List[Optional[Dict[str, Any]]] = [None] * len(task_ids)
+        pending: Dict[str, List[int]] = {}
+        for index, task_id in enumerate(task_ids):
+            pending.setdefault(task_id, []).append(index)
+
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+
+        while pending:
+            pending_ids = list(pending)
+            fetched = await asyncio.gather(*(
+                self._lifecycle_manager.get_task(task_id, refresh=True)
+                for task_id in pending_ids
+            ))
+            for task_id, task in zip(pending_ids, fetched):
+                indexes = pending.get(task_id)
+                if indexes is None:
+                    continue
+                if task is None:
+                    pending.pop(task_id)
+                    continue
+                if task.status.is_terminal():
+                    view = self._result_view(task)
+                    for index in indexes:
+                        views[index] = view
+                    pending.pop(task_id)
+
+            if not pending:
+                break
+
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise WaitAllTimeoutError(
+                    results=list(views),
+                    timed_out=list(pending),
+                    timeout=timeout,
+                )
+            await asyncio.sleep(
+                0.05 if remaining is None else min(0.05, remaining)
+            )
+        return views
+
+    @staticmethod
+    def _result_view(task: Task) -> Dict[str, Any]:
+        """契约第 7 节结果视图"""
+        return {
+            "task_id": task.task_id,
+            "status": task.status.value,
+            "result": task.result,
+            "error": task.error,
+            "error_info": dict(task.error_info) if task.error_info else None,
+            "failure_reason": task.failure_reason,
+            "task_type": task.task_type,
+            "batch_id": task.batch_id,
+            "tags": list(task.tags or []),
+            "metadata": dict(task.metadata or {}),
+            "parent_task_id": task.parent_task_id,
+            "estimated_cost": task.estimated_cost,
+            "cost_tracking": task.cost_tracking,
+            "queue_wait_ms": task.queue_wait_ms,
+            "duration_ms": task.duration_ms,
+            "created_at": task.created_at.isoformat() if task.created_at else None,
+            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+        }
+
+    # ========== 结构化查询 / 清理（v1.7） ==========
+
+    def _validate_query(self, query: TaskQuery) -> TaskQuery:
+        query.validate_metadata_keys(self.config.metadata_index_keys)
+        return query
+
+    async def query_tasks(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """按结构化条件查询任务"""
+        query = self._validate_query(query)
+        tasks = await self._lifecycle_manager.query_tasks(
+            query, normalize_limit(limit), normalize_offset(offset)
+        )
+        return [task.to_dict() for task in tasks]
+
+    async def count_tasks(self, query: TaskQuery) -> int:
+        """统计匹配任务总数（忽略分页）"""
+        return await self._lifecycle_manager.count_tasks(
+            self._validate_query(query)
+        )
+
+    async def purge_tasks(
+            self,
+            query: TaskQuery,
+            max_tasks: int = 1000,
+    ) -> Dict[str, int]:
+        """按查询删除终态任务，返回 ``{matched, deleted, skipped_non_terminal}``"""
+        return await self._lifecycle_manager.purge_tasks(
+            self._validate_query(query), max_tasks
+        )
+
+    async def get_idempotency_record(
+            self, idempotency_key: str
+    ) -> Optional[Dict[str, Any]]:
+        """读取幂等记录；不存在返回 None"""
+        record = await self._lifecycle_manager.get_idempotency_record(
+            idempotency_key
+        )
+        return record.to_dict() if record else None
+
+    async def purge_idempotency_records(
+            self, before: Optional[float] = None
+    ) -> int:
+        """清理幂等记录（``before=None`` 时清理已过期记录）"""
+        return await self._lifecycle_manager.purge_idempotency_records(before)
 
     # ========== 管理 API ==========
 

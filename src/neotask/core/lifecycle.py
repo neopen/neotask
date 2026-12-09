@@ -17,7 +17,6 @@ import random
 import socket
 import threading
 import time
-
 from collections import deque
 from datetime import datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union
@@ -30,6 +29,7 @@ from neotask.common.constants import (
     DEFAULT_RUNNING_PERSIST_DELAY,
     EventType,
 )
+from neotask.common.error_codes import TaskErrorCode, build_error_info
 from neotask.common.exceptions import TaskAlreadyExistsError, TaskNotFoundError
 from neotask.common.logger import debug, info, is_debug_enabled, warning
 from neotask.core.checkpoint import CHECKPOINT_DATA_KEY
@@ -37,10 +37,11 @@ from neotask.core.future import FutureManager
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.models.event import EventDraft
+from neotask.models.idempotency import IdempotencyRecord, IdempotencySubmitResult
+from neotask.models.query import TaskQuery
 from neotask.models.task import Task, TaskPriority, TaskStats, TaskStatus
 from neotask.storage.base import CheckpointRepository, TaskRepository
 from neotask.utils.async_utils import run_uninterruptibly
-
 
 #: 进度落库硬性最小间隔（秒）。同一任务两次进度写入间隔小于该值时跳过存储
 #: 写入，但 ``task.progress`` 事件仍会正常推送，保证订阅方实时可见。
@@ -170,6 +171,12 @@ class TaskLifecycleManager:
             parent_task_id: Optional[str] = None,
             restore_pending: bool = True,
             group: Optional[str] = None,
+            task_type: str = "",
+            batch_id: str = "",
+            tags: Optional[List[str]] = None,
+            metadata: Optional[Dict[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -191,6 +198,12 @@ class TaskLifecycleManager:
             parent_task_id=parent_task_id,
             restore_pending=restore_pending,
             group=group,
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=list(tags or []),
+            metadata=dict(metadata or {}),
+            max_retries=max_retries,
+            retry_delay=retry_delay,
         )
 
         if not await self._task_repo.save_if_absent(
@@ -219,6 +232,12 @@ class TaskLifecycleManager:
             parent_task_id: Optional[str] = None,
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
             group: Optional[str] = None,
+            task_type: str = "",
+            batch_id: str = "",
+            tags: Optional[List[str]] = None,
+            metadata: Optional[Dict[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -241,6 +260,12 @@ class TaskLifecycleManager:
             parent_task_id=parent_task_id,
             restore_pending=False,
             group=group,
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=list(tags or []),
+            metadata=dict(metadata or {}),
+            max_retries=max_retries,
+            retry_delay=retry_delay,
         )
 
         created_data = task.to_dict()
@@ -266,6 +291,44 @@ class TaskLifecycleManager:
         await self._emit_event(EventType.CREATED, task_id, created_data)
 
         return task, queued
+
+    async def create_task_and_enqueue_idempotent(
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            idempotency_key: str,
+            request_digest: str,
+            expires_at: float,
+            delay: float = 0.0,
+            push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
+            remove: Optional[Callable[[str], Awaitable[bool]]] = None,
+    ) -> Optional[IdempotencySubmitResult]:
+        """原子幂等提交（创建 + 入队 + 记录）。
+
+        Returns:
+            None: 后端不支持原子实现，调用方需走非原子回退
+            结果对象: created / duplicate / conflict / full
+        """
+        created_data = task.to_dict()
+        created_events = self._event_drafts(
+            EventType.CREATED, task.task_id, created_data
+        )
+        result = await self._task_repo.submit_with_idempotency(
+            task,
+            max_size,
+            idempotency_key=idempotency_key,
+            request_digest=request_digest,
+            expires_at=expires_at,
+            delay=delay,
+            events=created_events,
+            push=push,
+            remove=remove,
+        )
+        if result is not None and result.created:
+            self._cache_discard(task.task_id)
+            await self._emit_event(EventType.CREATED, task.task_id, created_data)
+        return result
 
     async def _enqueue_created_task(
             self, task_id: str, priority: int
@@ -305,6 +368,12 @@ class TaskLifecycleManager:
             ttl: int = 3600,
             restore_pending: bool = True,
             group: Optional[str] = None,
+            task_type: str = "",
+            batch_id: str = "",
+            tags: Optional[List[str]] = None,
+            metadata: Optional[Dict[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -332,6 +401,12 @@ class TaskLifecycleManager:
                 ttl=ttl,
                 restore_pending=restore_pending,
                 group=group,
+                task_type=task_type,
+                batch_id=batch_id,
+                tags=list(tags or []),
+                metadata=dict(metadata or {}),
+                max_retries=max_retries,
+                retry_delay=retry_delay,
             ))
         return tasks
 
@@ -1611,6 +1686,10 @@ class TaskLifecycleManager:
                 f"Timed out waiting for signal '{signal}'",
                 allow_waiting=True,
                 failure_reason="waiting_timeout",
+                error_info=build_error_info(
+                    TaskErrorCode.WAITING_TIMEOUT,
+                    retryable=False,
+                ),
                 # 扫描可能在非执行节点上运行：直接用在存储中读到的快照判定，
                 # 不能回读本实例缓存（可能仍是任务创建时的 PENDING 副本）
                 snapshot=task,
@@ -1717,6 +1796,7 @@ class TaskLifecycleManager:
             cost: Optional[Dict[str, Any]] = None,
             allow_waiting: bool = False,
             snapshot: Optional[Task] = None,
+            error_info: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """任务失败
 
@@ -1734,6 +1814,8 @@ class TaskLifecycleManager:
             allow_waiting: 是否允许终结等待中的任务（等待超时）
             snapshot: 调用方已从存储读到的最新任务快照（如超时扫描）。
                 给出时直接用它判定，避免本实例缓存落后于其它节点的写入。
+            error_info: 结构化错误（v1.7）；终态失败时随任务与
+                ``task.failed`` 事件落库
         """
         task = snapshot if snapshot is not None else await self.get_task(task_id)
 
@@ -1772,10 +1854,14 @@ class TaskLifecycleManager:
         if cost:
             self._merge_cost(shadow, cost)
             fields.extend(("estimated_cost", "cost_tracking"))
+        if error_info is not None:
+            shadow.error_info = dict(error_info)
+            fields.append("error_info")
 
         shadow.fail(error, failure_reason)
         event_data = {
             "error": error,
+            "error_info": dict(error_info) if error_info is not None else None,
             "old_status": old_status.value,
             "reason": shadow.failure_reason,
             "cost": cost,
@@ -1887,7 +1973,7 @@ class TaskLifecycleManager:
         # 手动重试同样从最近一次 checkpoint 恢复（data 与标记一起写回）
         fields = [
             "status", "started_at", "completed_at", "result", "error",
-            "node_id", "progress", "progress_message",
+            "error_info", "node_id", "progress", "progress_message",
             "queue_wait_ms", "duration_ms", "data", "checkpoint_version",
             "restore_pending",
         ]
@@ -1952,10 +2038,11 @@ class TaskLifecycleManager:
         shadow = self._shadow_task(task)
         shadow.retry_count = retry_count
         shadow.error = error
+        shadow.error_info = None
         shadow.status = TaskStatus.PENDING
         shadow.node_id = ""
 
-        fields = ["retry_count", "error", "status", "node_id"]
+        fields = ["retry_count", "error", "error_info", "status", "node_id"]
         # 自动重试同样续跑：把最近 checkpoint 注入 task.data 并落库
         if await self.resume_from_checkpoint(shadow):
             fields.extend(("data", "checkpoint_version"))
@@ -2173,6 +2260,64 @@ class TaskLifecycleManager:
         if status:
             return await self._task_repo.list_by_status(status, limit, offset)
         return await self._task_repo.list_recent(limit, offset)
+
+    # ========== v1.7 结构化查询 / 幂等记录 ==========
+
+    async def query_tasks(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Task]:
+        """按结构化条件查询任务（稳定顺序见契约第 7.2 节）。"""
+        return await self._task_repo.query_tasks(query, limit, offset)
+
+    async def count_tasks(self, query: TaskQuery) -> int:
+        """统计匹配任务总数（忽略分页）。"""
+        return await self._task_repo.count_tasks(query)
+
+    async def purge_tasks(
+            self,
+            query: TaskQuery,
+            max_tasks: int = 1000,
+    ) -> Dict[str, int]:
+        """按查询删除终态任务，返回 ``{matched, deleted, skipped_non_terminal}``。
+
+        ``max_tasks`` 为单次扫描上限（1..1000），非终态任务只计数不删除。
+        """
+        limit = max(1, min(int(max_tasks), 1000))
+        tasks = await self._task_repo.query_tasks(query, limit, 0)
+        deletable = [task.task_id for task in tasks if task.status.is_terminal()]
+        deleted = await self.delete_tasks(deletable) if deletable else 0
+        return {
+            "matched": len(tasks),
+            "deleted": deleted,
+            "skipped_non_terminal": len(tasks) - len(deletable),
+        }
+
+    async def get_idempotency_record(
+            self, idempotency_key: str
+    ) -> Optional[IdempotencyRecord]:
+        """读取幂等记录；不存在返回 None。"""
+        return await self._task_repo.get_idempotency_record(idempotency_key)
+
+    async def put_idempotency_record(self, record: IdempotencyRecord) -> None:
+        """写入/覆盖幂等记录（非原子后端的回退路径使用）。"""
+        await self._task_repo.put_idempotency_record(record)
+
+    async def purge_idempotency_records(
+            self, before: Optional[float] = None
+    ) -> int:
+        """清理幂等记录。
+
+        Args:
+            before: epoch 秒；None 时清理已过期记录，否则清理 ``created_at``
+                早于该时刻的记录
+
+        Returns:
+            删除的记录数
+        """
+        return await self._task_repo.purge_idempotency_records(before)
 
     async def _emit_event(self, event_type: str, task_id: str, data=None):
         """发送事件"""

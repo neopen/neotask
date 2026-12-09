@@ -17,9 +17,24 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Deque,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
-from neotask.common.exceptions import EventCursorExpiredError, EventStoreFullError
+from neotask.common.exceptions import (
+    EventCursorExpiredError,
+    EventStoreFullError,
+    TaskAlreadyExistsError,
+)
 from neotask.common.logger import debug, is_debug_enabled, warning
 from neotask.models.config import EventStoreConfig
 from neotask.models.event import (
@@ -30,16 +45,22 @@ from neotask.models.event import (
     EventDraft,
     EventRecord,
 )
+from neotask.models.idempotency import (
+    IdempotencyRecord,
+    IdempotencySubmitResult,
+    IdempotencySubmitStatus,
+)
+from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskStatus
 from neotask.storage.base import (
     CheckpointRecord,
     CheckpointRepository,
     EventRepository,
-    TaskRepository,
     QueueRepository,
+    TaskRepository,
     new_cost_summary,
-    record_task_cost,
     recent_task_sort_key,
+    record_task_cost,
     waiting_timeout_at,
 )
 
@@ -72,6 +93,8 @@ class MemoryTaskRepository(TaskRepository):
     def __init__(self):
         self._tasks: Dict[str, Task] = {}
         self._start_claims: Dict[str, Task] = {}
+        # v1.7 幂等记录：与任务同锁区间读写，作用域为本仓储
+        self._idempotency: Dict[str, IdempotencyRecord] = {}
         # 仓储可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁；
         # RLock 允许在同一锁区间内追加共享锁的事件仓储（v1.6 原子写入）
         self._lock = threading.RLock()
@@ -332,6 +355,28 @@ class MemoryTaskRepository(TaskRepository):
             matched = sorted(self._tasks.values(), key=recent_task_sort_key)
             return [task.clone() for task in matched[offset:offset + limit]]
 
+    async def query_tasks(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Task]:
+        """锁内过滤 + 稳定排序，只为命中页克隆副本"""
+        limit = normalize_limit(limit)
+        offset = normalize_offset(offset)
+        with self._lock:
+            matched = [
+                task for task in self._tasks.values() if query.matches(task)
+            ]
+            matched.sort(key=recent_task_sort_key)
+            return [
+                task.clone() for task in matched[offset:offset + limit]
+            ]
+
+    async def count_tasks(self, query: TaskQuery) -> int:
+        with self._lock:
+            return sum(1 for task in self._tasks.values() if query.matches(task))
+
     async def count_by_status(self, status: TaskStatus) -> int:
         """统计指定状态的任务数量（不拷贝任务对象）"""
         with self._lock:
@@ -457,6 +502,95 @@ class MemoryTaskRepository(TaskRepository):
                     self._start_claims.pop(task_id, None)
                     deleted += 1
             return deleted
+
+    async def submit_with_idempotency(
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            idempotency_key: str,
+            request_digest: str,
+            expires_at: float,
+            delay: float = 0.0,
+            events: Sequence[EventDraft] = (),
+            push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
+            remove: Optional[Callable[[str], Awaitable[bool]]] = None,
+    ) -> Optional[IdempotencySubmitResult]:
+        """单锁区间完成「记录判定 → 入队 → 写任务 → 写记录」。
+
+        入队回调由调用方传入（内存任务与队列分属两个仓储）；队列满时在
+        任何写入前返回 ``full``，不留下任务、记录或事件。
+        """
+        with self._lock:
+            now = time.time()
+            existing = self._idempotency.get(idempotency_key)
+            if existing is not None and existing.expires_at > now:
+                if existing.request_digest == request_digest:
+                    return IdempotencySubmitResult(
+                        IdempotencySubmitStatus.DUPLICATE, existing.task_id
+                    )
+                return IdempotencySubmitResult(
+                    IdempotencySubmitStatus.CONFLICT
+                )
+
+            if task.task_id in self._tasks:
+                raise TaskAlreadyExistsError(task.task_id)
+            if push is None:
+                return IdempotencySubmitResult(IdempotencySubmitStatus.FULL)
+
+            snapshot = task.clone()
+            queued = await push(task.task_id, task.priority.value, delay)
+            if not queued:
+                return IdempotencySubmitResult(IdempotencySubmitStatus.FULL)
+
+            self._tasks[task.task_id] = snapshot
+            self._start_claims.pop(task.task_id, None)
+            try:
+                await self._append_events_locked(events)
+            except Exception:
+                self._tasks.pop(task.task_id, None)
+                if remove is not None:
+                    await remove(task.task_id)
+                raise
+
+            self._idempotency[idempotency_key] = IdempotencyRecord(
+                idempotency_key=idempotency_key,
+                task_id=task.task_id,
+                request_digest=request_digest,
+                created_at=now,
+                expires_at=expires_at,
+            )
+            return IdempotencySubmitResult(
+                IdempotencySubmitStatus.CREATED, task.task_id
+            )
+
+    async def get_idempotency_record(
+            self, idempotency_key: str
+    ) -> Optional[IdempotencyRecord]:
+        with self._lock:
+            return self._idempotency.get(idempotency_key)
+
+    async def put_idempotency_record(self, record: IdempotencyRecord) -> None:
+        with self._lock:
+            self._idempotency[record.idempotency_key] = record
+
+    async def purge_idempotency_records(
+            self, before: Optional[float] = None
+    ) -> int:
+        cutoff = float(before) if before is not None else None
+        now = time.time()
+        with self._lock:
+            stale = [
+                key for key, record in self._idempotency.items()
+                if (
+                    record.created_at < cutoff
+                    if cutoff is not None
+                    else record.expires_at <= now
+                )
+            ]
+            for key in stale:
+                self._idempotency.pop(key, None)
+            return len(stale)
 
 
 class MemoryCheckpointRepository(CheckpointRepository):

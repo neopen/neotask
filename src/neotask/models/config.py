@@ -12,7 +12,7 @@ See LICENSE File For Details.
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Mapping, Optional, Literal, Union
+from typing import Any, Dict, List, Mapping, Optional, Literal, Union
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,
@@ -432,6 +432,13 @@ class TaskPoolConfig:
     max_retries: int = 3
     retry_delay: float = 1.0
 
+    # v1.7 幂等提交：记录保留期（秒），独立于任务 ttl；0 表示不保留记录
+    idempotency_ttl: int = 86400
+    # v1.7 可索引的 metadata 键白名单；只有登记的键承诺索引查询
+    metadata_index_keys: List[str] = field(default_factory=list)
+    # v1.7 失败任务保存的堆栈上限（字节）；0 关闭
+    error_traceback_max_bytes: int = 4096
+
     # 进度落库节流（时间间隔 或 增量阈值任一满足即写入）
     progress_flush_interval: float = DEFAULT_PROGRESS_FLUSH_INTERVAL
     progress_flush_delta: float = DEFAULT_PROGRESS_FLUSH_DELTA
@@ -496,6 +503,13 @@ class TaskPoolConfig:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
             raise ValueError("rate_limit_defer_interval must be > 0")
+        if self.idempotency_ttl < 0:
+            raise ValueError("idempotency_ttl must be >= 0")
+        if self.error_traceback_max_bytes < 0:
+            raise ValueError("error_traceback_max_bytes must be >= 0")
+        self.metadata_index_keys = [
+            str(key) for key in self.metadata_index_keys if str(key).strip()
+        ]
         if self.event_store.enabled and self.running_persist_delay > 0:
             raise ValueError(
                 "running_persist_delay must be 0 when event_store is enabled"
@@ -571,6 +585,13 @@ class SchedulerConfig:
     max_retries: int = 3
     retry_delay: float = 1.0
 
+    # v1.7 幂等提交：记录保留期（秒），独立于任务 ttl；0 表示不保留记录
+    idempotency_ttl: int = 86400
+    # v1.7 可索引的 metadata 键白名单；只有登记的键承诺索引查询
+    metadata_index_keys: List[str] = field(default_factory=list)
+    # v1.7 失败任务保存的堆栈上限（字节）；0 关闭
+    error_traceback_max_bytes: int = 4096
+
     # 事件总线背压：默认无界队列保持向后兼容；有界队列满时丢弃新事件并计数告警
     event_queue_max_size: Optional[int] = None  # 待处理事件队列上限；None 不设硬上限
     event_overflow_policy: str = "drop"  # 队列满时策略，目前仅支持 drop
@@ -628,6 +649,13 @@ class SchedulerConfig:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
             raise ValueError("rate_limit_defer_interval must be > 0")
+        if self.idempotency_ttl < 0:
+            raise ValueError("idempotency_ttl must be >= 0")
+        if self.error_traceback_max_bytes < 0:
+            raise ValueError("error_traceback_max_bytes must be >= 0")
+        self.metadata_index_keys = [
+            str(key) for key in self.metadata_index_keys if str(key).strip()
+        ]
         if self.event_store.enabled and self.running_persist_delay > 0:
             raise ValueError(
                 "running_persist_delay must be 0 when event_store is enabled"

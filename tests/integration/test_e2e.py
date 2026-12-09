@@ -52,12 +52,12 @@ class TestEndToEnd:
         task_ids = await memory_task_pool.submit_batch_async(tasks)
         assert len(task_ids) == 3
 
-        # 等待所有任务完成
+        # 等待所有任务完成（v1.7：结果按输入顺序返回）
         results = await memory_task_pool.wait_all_async(task_ids, timeout=10)
         assert len(results) == 3
 
-        for task_id in task_ids:
-            assert task_id in results
+        for task_id, view in zip(task_ids, results):
+            assert view["task_id"] == task_id
 
     @pytest.mark.asyncio
     async def test_submit_with_priority(self, memory_task_pool):

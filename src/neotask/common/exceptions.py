@@ -167,3 +167,93 @@ class TimeoutError(TaskSchedulerError):
         super().__init__(f"Timeout waiting for task {task_id} after {timeout}s")
         self.task_id = task_id
         self.timeout = timeout
+
+
+class WaitAllTimeoutError(TaskSchedulerError):
+    """``wait_all`` 超过共享截止时间（v1.7）。
+
+    Args:
+        results: 与输入顺序一致的结果列表；未结束的位置为 None
+        timed_out: 仍未结束的 task_id 列表
+        timeout: 本次共享截止时间
+    """
+
+    def __init__(
+            self,
+            results: list,
+            timed_out: list,
+            timeout: Optional[float],
+    ):
+        super().__init__(
+            f"wait_all timed out after {timeout}s; "
+            f"{len(timed_out)} task(s) still pending"
+        )
+        self.results = results
+        self.timed_out = timed_out
+        self.timeout = timeout
+        self.code = "WAIT_ALL_TIMEOUT"
+
+
+class InvalidTaskFieldError(ValueError):
+    """提交字段非法或超限（v1.7）。
+
+    Args:
+        field: 字段名，如 ``task_type`` / ``tags`` / ``idempotency_key``
+        message: 具体原因
+        code: 稳定错误码，缺省为 ``INVALID_TASK_FIELD``
+    """
+
+    def __init__(
+            self,
+            field: str,
+            message: str,
+            *,
+            code: str = "INVALID_TASK_FIELD",
+    ):
+        super().__init__(f"Invalid {field}: {message}")
+        self.field = field
+        self.code = code
+
+
+class IdempotencyConflictError(TaskSchedulerError):
+    """同一幂等键对应不同提交参数（v1.7）。
+
+    Args:
+        idempotency_key: 发生冲突的幂等键
+        existing_task_id: 首次提交创建的任务 ID
+        existing_digest: 首次提交的参数摘要
+        request_digest: 本次提交的参数摘要
+    """
+
+    def __init__(
+            self,
+            idempotency_key: str,
+            existing_task_id: str,
+            existing_digest: str,
+            request_digest: str,
+    ):
+        super().__init__(
+            f"Idempotency key '{idempotency_key}' was already used with "
+            f"different parameters (task: {existing_task_id})"
+        )
+        self.idempotency_key = idempotency_key
+        self.existing_task_id = existing_task_id
+        self.existing_digest = existing_digest
+        self.request_digest = request_digest
+        self.code = "IDEMPOTENCY_CONFLICT"
+
+
+class UnsupportedQueryError(TaskSchedulerError):
+    """查询使用了未登记索引的字段（v1.7）。
+
+    当前只对 ``metadata`` 键触发：任意 JSON 可存储读取，但只有
+    ``metadata_index_keys`` 中登记的键承诺索引查询，不静默全表扫描。
+    """
+
+    def __init__(self, field_key: str):
+        super().__init__(
+            f"Query on metadata key '{field_key}' is not indexed; "
+            "register it in metadata_index_keys"
+        )
+        self.field_key = field_key
+        self.code = "QUERY_FIELD_UNSUPPORTED"

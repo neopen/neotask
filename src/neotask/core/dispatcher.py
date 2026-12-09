@@ -10,12 +10,35 @@ See LICENSE File For Details.
 @Time: 2026/4/8 00:00
 """
 
-from typing import Dict, Any, Optional, Union, List
-from neotask.core.lifecycle import TaskLifecycleManager
-from neotask.queue.queue_scheduler import QueueScheduler
-from neotask.models.task import TaskPriority, TaskStatus, BatchSubmitResult
-from neotask.common.exceptions import QueueFullError, BatchSubmitError
+import time
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Union,
+)
+
+from neotask.common.exceptions import (
+    BatchSubmitError,
+    IdempotencyConflictError,
+    QueueFullError,
+)
 from neotask.common.logger import debug, is_debug_enabled, warning
+from neotask.core.lifecycle import TaskLifecycleManager
+from neotask.models.idempotency import (
+    IdempotencyRecord,
+    build_request_digest,
+    build_submit_payload,
+)
+from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
+from neotask.models.task_fields import (
+    normalize_submission_fields,
+    validate_idempotency_key,
+)
+from neotask.queue.queue_scheduler import QueueScheduler
 
 
 class TaskDispatcher:
@@ -50,6 +73,14 @@ class TaskDispatcher:
         parent_task_id: Optional[str] = None,
         resume_from_checkpoint: bool = False,
         group: Optional[str] = None,
+        task_type: Optional[str] = None,
+        batch_id: Optional[str] = None,
+        tags: Optional[Iterable[str]] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+        max_retries: Optional[int] = None,
+        retry_delay: Optional[float] = None,
+        idempotency_key: Optional[str] = None,
+        idempotency_ttl: int = 86400,
     ) -> str:
         """分发任务
 
@@ -63,6 +94,15 @@ class TaskDispatcher:
             resume_from_checkpoint: 是否把该 task_id 遗留的 checkpoint 注入
                 ``data["__checkpoint__"]`` 并落库（需显式 task_id）
             group: 业务分组（可选），用于进程内分组并发/速率限制
+            task_type: 业务类型（v1.7，≤64 字符）
+            batch_id: 业务批次 ID（v1.7，≤128 字符）
+            tags: 业务标签（v1.7，≤16 个，每个 ≤64 字符，自动去重）
+            metadata: 业务元数据（v1.7，JSON 对象，序列化 ≤16 KiB）
+            max_retries: 单任务重试次数覆盖（v1.7）
+            retry_delay: 单任务重试间隔覆盖（v1.7，秒）
+            idempotency_key: 幂等键（v1.7，1..255 字符）；命中同参数提交时
+                直接返回原任务 ID，不重复创建
+            idempotency_ttl: 幂等记录存活时间（秒，默认 86400）
 
         Returns:
             task_id
@@ -72,6 +112,31 @@ class TaskDispatcher:
             priority_enum = TaskPriority.from_value(priority)
         else:
             priority_enum = priority
+
+        fields = normalize_submission_fields(
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=tags,
+            metadata=metadata,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+        )
+        idempotency_key = validate_idempotency_key(idempotency_key)
+
+        if idempotency_key is not None:
+            return await self._dispatch_idempotent(
+                data=data,
+                task_id=task_id,
+                priority=priority_enum,
+                delay=delay,
+                ttl=ttl,
+                parent_task_id=parent_task_id,
+                resume_from_checkpoint=resume_from_checkpoint,
+                group=group,
+                fields=fields,
+                idempotency_key=idempotency_key,
+                idempotency_ttl=idempotency_ttl,
+            )
 
         if is_debug_enabled():
             debug(
@@ -91,9 +156,10 @@ class TaskDispatcher:
                 parent_task_id=parent_task_id,
                 restore_pending=False,
                 group=group,
+                **fields,
             )
             await self._lifecycle.apply_checkpoint_resume(task)
-            queued = False
+            queued: Optional[bool] = False
             if not self._queue.is_disabled:
                 queued = await self._lifecycle.enqueue_pending_task(
                     task.task_id,
@@ -117,6 +183,7 @@ class TaskDispatcher:
                 parent_task_id=parent_task_id,
                 restore_pending=False,
                 group=group,
+                **fields,
             )
             queued = False
             if not self._queue.is_disabled:
@@ -141,6 +208,7 @@ class TaskDispatcher:
                     parent_task_id=parent_task_id,
                     restore_pending=False,
                     group=group,
+                    **fields,
                 )
                 queued = False
             else:
@@ -154,6 +222,7 @@ class TaskDispatcher:
                     parent_task_id=parent_task_id,
                     push=self._queue.push,
                     group=group,
+                    **fields,
                 )
         task.restore_pending = bool(queued)
 
@@ -170,6 +239,168 @@ class TaskDispatcher:
             debug(f"Task {task.task_id} dispatched successfully")
         self._queue.notify_tasks_available()
         return task.task_id
+
+    async def _dispatch_idempotent(
+        self,
+        *,
+        data: Dict[str, Any],
+        task_id: Optional[str],
+        priority: TaskPriority,
+        delay: float,
+        ttl: int,
+        parent_task_id: Optional[str],
+        resume_from_checkpoint: bool,
+        group: Optional[str],
+        fields: Dict[str, Any],
+        idempotency_key: str,
+        idempotency_ttl: int,
+    ) -> str:
+        """幂等提交：创建 + 入队 + 记录在同一存储操作内完成。"""
+        if self._queue.is_disabled:
+            raise QueueFullError(self._queue.max_size)
+
+        digest = build_request_digest(build_submit_payload(
+            data=data,
+            priority=priority.value,
+            delay=delay,
+            ttl=ttl,
+            task_group=group,
+            parent_task_id=parent_task_id,
+            task_type=fields["task_type"],
+            batch_id=fields["batch_id"],
+            tags=fields["tags"],
+            metadata=fields["metadata"],
+            max_retries=fields["max_retries"],
+            retry_delay=fields["retry_delay"],
+            resume_from_checkpoint=resume_from_checkpoint,
+            task_id=task_id,
+        ))
+        expires_at = time.time() + max(0, int(idempotency_ttl))
+
+        task: Task = self._lifecycle.build_tasks(
+            data_list=[data],
+            priority=priority,
+            node_id=self._node_id,
+            ttl=ttl,
+            restore_pending=False,
+            group=group,
+            **fields,
+        )[0]
+        if task_id:
+            task.task_id = task_id
+            if resume_from_checkpoint:
+                # 仅注入内存数据；checkpoint 随任务记录一并原子写入
+                await self._lifecycle.resume_from_checkpoint(task)
+
+        result = await self._lifecycle.create_task_and_enqueue_idempotent(
+            task,
+            self._queue.max_size,
+            idempotency_key=idempotency_key,
+            request_digest=digest,
+            expires_at=expires_at,
+            delay=delay,
+            push=self._queue.push,
+            remove=self._queue.remove,
+        )
+        if result is None:
+            return await self._dispatch_idempotent_fallback(
+                task=task,
+                idempotency_key=idempotency_key,
+                request_digest=digest,
+                expires_at=expires_at,
+            )
+        if result.duplicate:
+            if is_debug_enabled():
+                debug(
+                    f"Idempotent submit hit duplicate key={idempotency_key}, "
+                    f"reuse task {result.task_id}"
+                )
+            return result.task_id
+        if result.conflict:
+            record = await self._lifecycle.get_idempotency_record(
+                idempotency_key
+            )
+            raise IdempotencyConflictError(
+                idempotency_key,
+                record.task_id if record else "",
+                record.request_digest if record else "",
+                digest,
+            )
+        if result.queue_full:
+            raise QueueFullError(self._queue.max_size)
+
+        self._queue.notify_tasks_available()
+        return task.task_id
+
+    async def _dispatch_idempotent_fallback(
+        self,
+        *,
+        task: Task,
+        idempotency_key: str,
+        request_digest: str,
+        expires_at: float,
+    ) -> str:
+        """非原子后端的幂等回退：查记录 → 正常创建入队 → 补写记录。
+
+        内置后端（Memory / SQLite / Redis）均实现原子路径；此分支仅服务
+        自定义后端，并发同键提交不保证严格去重。
+        """
+        now = time.time()
+        record = await self._lifecycle.get_idempotency_record(idempotency_key)
+        if record is not None and not record.is_expired(now):
+            if record.request_digest == request_digest:
+                return record.task_id
+            raise IdempotencyConflictError(
+                idempotency_key,
+                record.task_id,
+                record.request_digest,
+                request_digest,
+            )
+
+        created, queued = await self._lifecycle.create_task_and_enqueue(
+            data=task.data,
+            max_size=self._queue.max_size,
+            task_id=task.task_id,
+            priority=task.priority,
+            node_id=task.node_id,
+            ttl=task.ttl,
+            parent_task_id=task.parent_task_id,
+            push=self._queue.push,
+            group=task.group,
+            task_type=task.task_type,
+            batch_id=task.batch_id,
+            tags=list(task.tags or []),
+            metadata=dict(task.metadata or {}),
+            max_retries=task.max_retries,
+            retry_delay=task.retry_delay,
+        )
+        if not queued:
+            reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
+            await self._lifecycle.fail_task(
+                created.task_id,
+                f"Failed to enqueue task: {reason}",
+                allow_pending=True,
+            )
+            raise QueueFullError(self._queue.max_size)
+
+        try:
+            await self._lifecycle.put_idempotency_record(
+                IdempotencyRecord(
+                    idempotency_key=idempotency_key,
+                    task_id=created.task_id,
+                    request_digest=request_digest,
+                    created_at=now,
+                    expires_at=expires_at,
+                )
+            )
+        except Exception as exc:  # 记录写失败不回收已入队任务
+            warning(
+                f"Failed to persist idempotency record for "
+                f"task {created.task_id}: {exc}"
+            )
+
+        self._queue.notify_tasks_available()
+        return created.task_id
 
     async def dispatch_batch(
         self,

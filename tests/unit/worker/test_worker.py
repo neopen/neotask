@@ -89,6 +89,9 @@ def mock_lifecycle(mock_task_repo, mock_event_bus):
     mock_task.data = {"test": "data"}
     mock_task.retry_count = 0
     mock_task.ttl = 3600
+    # v1.7 逐任务重试覆盖：未设置时继承全局配置
+    mock_task.max_retries = None
+    mock_task.retry_delay = None
 
     lifecycle.get_task = AsyncMock(return_value=mock_task)
     lifecycle.create_task = AsyncMock(return_value=mock_task)

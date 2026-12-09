@@ -25,6 +25,9 @@ _NEW_COLUMNS = {
     "failure_reason", "checkpoint_version", "parent_task_id",
     "estimated_cost", "cost_tracking", "queue_wait_ms", "duration_ms",
     "signal_timeout_at", "restore_pending", "task_group",
+    # v1.7
+    "task_type", "batch_id", "tags", "metadata",
+    "max_retries", "retry_delay", "error_info",
 }
 
 

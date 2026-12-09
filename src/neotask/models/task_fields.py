@@ -1,0 +1,147 @@
+"""
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
+Licensed under the Apache License, Version 2.0.
+See LICENSE File For Details.
+
+@FileName: task_fields.py
+@Description: v1.7 提交字段校验与归一化
+@Author: neopen
+@GitHub: https://github.com/neopen/neotask
+@Time: 2026/12/9
+"""
+
+import json
+from typing import Any, Dict, Iterable, List, Mapping, Optional
+
+from neotask.common.error_codes import TaskErrorCode
+from neotask.common.exceptions import InvalidTaskFieldError
+from neotask.models.idempotency import IDEMPOTENCY_KEY_MAX_LENGTH
+
+TASK_TYPE_MAX_LENGTH = 64
+BATCH_ID_MAX_LENGTH = 128
+TAG_MAX_LENGTH = 64
+TAGS_MAX_COUNT = 16
+METADATA_MAX_BYTES = 16 * 1024
+METADATA_KEY_MAX_LENGTH = 64
+
+
+def _normalize_text(field: str, value: Optional[str], max_length: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise InvalidTaskFieldError(field, "must be a string")
+    if len(value) > max_length:
+        raise InvalidTaskFieldError(field, f"must be at most {max_length} characters")
+    return value
+
+
+def normalize_tags(tags: Optional[Iterable[str]]) -> List[str]:
+    """去重并保留首次出现顺序；空标签被丢弃。"""
+    if tags is None:
+        return []
+    if isinstance(tags, (str, bytes)):
+        raise InvalidTaskFieldError("tags", "must be a sequence of strings")
+    normalized: List[str] = []
+    seen = set()
+    for tag in tags:
+        if not isinstance(tag, str):
+            raise InvalidTaskFieldError("tags", "each tag must be a string")
+        text = tag.strip()
+        if not text:
+            continue
+        if len(text) > TAG_MAX_LENGTH:
+            raise InvalidTaskFieldError(
+                "tags", f"each tag must be at most {TAG_MAX_LENGTH} characters"
+            )
+        if text in seen:
+            continue
+        seen.add(text)
+        normalized.append(text)
+    if len(normalized) > TAGS_MAX_COUNT:
+        raise InvalidTaskFieldError("tags", f"at most {TAGS_MAX_COUNT} tags are allowed")
+    return normalized
+
+
+def normalize_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """校验元数据可 JSON 序列化且不超过 16 KiB。"""
+    if metadata is None:
+        return {}
+    if not isinstance(metadata, Mapping):
+        raise InvalidTaskFieldError("metadata", "must be a JSON object")
+    normalized: Dict[str, Any] = {}
+    for key, value in metadata.items():
+        if not isinstance(key, str) or not key:
+            raise InvalidTaskFieldError("metadata", "keys must be non-empty strings")
+        if len(key) > METADATA_KEY_MAX_LENGTH:
+            raise InvalidTaskFieldError(
+                "metadata",
+                f"keys must be at most {METADATA_KEY_MAX_LENGTH} characters",
+            )
+        normalized[key] = value
+    try:
+        encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise InvalidTaskFieldError("metadata", f"must be JSON serializable ({exc})") from exc
+    if len(encoded) > METADATA_MAX_BYTES:
+        raise InvalidTaskFieldError(
+            "metadata", f"serialized size exceeds {METADATA_MAX_BYTES} bytes"
+        )
+    return normalized
+
+
+def normalize_retry_policy(
+    max_retries: Optional[int],
+    retry_delay: Optional[float],
+) -> tuple:
+    if max_retries is not None:
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int):
+            raise InvalidTaskFieldError("max_retries", "must be an integer")
+        if max_retries < 0:
+            raise InvalidTaskFieldError("max_retries", "must be >= 0")
+    if retry_delay is not None:
+        if isinstance(retry_delay, bool) or not isinstance(retry_delay, (int, float)):
+            raise InvalidTaskFieldError("retry_delay", "must be a number")
+        if retry_delay < 0:
+            raise InvalidTaskFieldError("retry_delay", "must be >= 0")
+        retry_delay = float(retry_delay)
+    return max_retries, retry_delay
+
+
+def normalize_submission_fields(
+    *,
+    task_type: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    tags: Optional[Iterable[str]] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+    max_retries: Optional[int] = None,
+    retry_delay: Optional[float] = None,
+) -> Dict[str, Any]:
+    """一次性归一化 v1.7 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
+    normalized_retries, normalized_delay = normalize_retry_policy(max_retries, retry_delay)
+    return {
+        "task_type": _normalize_text("task_type", task_type, TASK_TYPE_MAX_LENGTH),
+        "batch_id": _normalize_text("batch_id", batch_id, BATCH_ID_MAX_LENGTH),
+        "tags": normalize_tags(tags),
+        "metadata": normalize_metadata(metadata),
+        "max_retries": normalized_retries,
+        "retry_delay": normalized_delay,
+    }
+
+
+def validate_idempotency_key(key: Optional[str]) -> Optional[str]:
+    """校验幂等键；None 表示未启用幂等。"""
+    if key is None:
+        return None
+    if not isinstance(key, str):
+        raise InvalidTaskFieldError(
+            "idempotency_key",
+            "must be a string",
+            code=TaskErrorCode.IDEMPOTENCY_KEY_INVALID,
+        )
+    if not key or len(key) > IDEMPOTENCY_KEY_MAX_LENGTH:
+        raise InvalidTaskFieldError(
+            "idempotency_key",
+            f"must contain 1..{IDEMPOTENCY_KEY_MAX_LENGTH} characters",
+            code=TaskErrorCode.IDEMPOTENCY_KEY_INVALID,
+        )
+    return key

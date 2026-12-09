@@ -14,36 +14,51 @@ import asyncio
 import inspect
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime
-from typing import Optional, Dict, Any, List, Callable, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Union,
+)
 
 from neotask.common.constants import EventType
-from neotask.common.exceptions import UnsupportedFeatureError, UnknownGroupError
-from neotask.common.logger import error, debug, info, warning, critical
+from neotask.common.exceptions import (
+    UnknownGroupError,
+    UnsupportedFeatureError,
+    WaitAllTimeoutError,
+)
+from neotask.common.logger import critical, debug, error, info, warning
 from neotask.core.dispatcher import TaskDispatcher
+from neotask.core.heartbeat import HeartbeatConfig, HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
-from neotask.core.heartbeat import HeartbeatManager, HeartbeatConfig
+from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
+from neotask.distributed.node import NodeManager
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.lock.factory import LockFactory
-from neotask.models.config import StorageConfig, LockConfig, TaskPoolConfig, StorageType
-from neotask.models.task import TaskPriority, TaskStatus, BatchSubmitResult
+from neotask.models.config import LockConfig, StorageConfig, StorageType, TaskPoolConfig
+from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
+from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
+from neotask.models.task_fields import normalize_submission_fields
 from neotask.monitor.health import SystemHealthChecker
 from neotask.monitor.metrics import MetricsCollector
-from neotask.monitor.reporter import ReporterManager, ConsoleReporter
+from neotask.monitor.reporter import ConsoleReporter, ReporterManager
 from neotask.queue.dead_letter import DeadLetterQueue
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.factory import StorageFactory
 from neotask.storage.memory import MemoryContextStore
 from neotask.worker.pool import WorkerPool
+from neotask.worker.reclaimer import ReclaimerConfig, TaskReclaimer
 from neotask.worker.supervisor import WorkerSupervisor
-from neotask.worker.reclaimer import TaskReclaimer, ReclaimerConfig
-from neotask.distributed.node import NodeManager
-from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
-
 
 # 健康检查结果的复用窗口（秒）。健康接口通常被探针高频轮询，每次调用都跑一遍
 # 检查（storage ping + psutil 采样，后者还会同步阻塞事件循环约 0.1s）代价过高；
@@ -206,6 +221,7 @@ class TaskPool:
             group_limits=self._config.group_limits,
             group_limit_default=self._config.group_limit_default,
             rate_limit_defer_interval=self._config.rate_limit_defer_interval,
+            error_traceback_max_bytes=self._config.error_traceback_max_bytes,
         )
 
         # 设置重试配置
@@ -995,18 +1011,48 @@ class TaskPool:
             parent_task_id: Optional[str] = None,
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
     ) -> str:
         """提交任务（同步）
 
         ``resume_from_checkpoint=True`` 时（需显式 ``task_id``），会把该 ID
         遗留的最近 checkpoint 注入 ``data["__checkpoint__"]`` 后入队。
+
+        v1.7 新增 ``task_type`` / ``batch_id`` / ``tags`` / ``metadata``
+        （结构化字段）、``max_retries`` / ``retry_delay``（单任务重试覆盖）
+        与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）。
         """
         self._check_group(group)
         self._ensure_running()
         result = self._run_coroutine(
             self._dispatcher.dispatch(
-                data, task_id, priority, delay, ttl, parent_task_id,
-                resume_from_checkpoint, group,
+                data,
+                task_id=task_id,
+                priority=priority,
+                delay=delay,
+                ttl=ttl,
+                parent_task_id=parent_task_id,
+                resume_from_checkpoint=resume_from_checkpoint,
+                group=group,
+                task_type=task_type,
+                batch_id=batch_id,
+                tags=tags,
+                metadata=metadata,
+                max_retries=max_retries,
+                retry_delay=retry_delay,
+                idempotency_key=idempotency_key,
+                idempotency_ttl=(
+                    self._config.idempotency_ttl
+                    if idempotency_ttl is None
+                    else idempotency_ttl
+                ),
             )
         )
         return result.task_id if hasattr(result, 'task_id') else result
@@ -1021,13 +1067,39 @@ class TaskPool:
             parent_task_id: Optional[str] = None,
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
     ) -> str:
-        """提交任务（异步）"""
+        """提交任务（异步）；参数语义同 :meth:`submit`。"""
         self._check_group(group)
         self._ensure_running()
         result = await self._dispatcher.dispatch(
-            data, task_id, priority, delay, ttl, parent_task_id,
-            resume_from_checkpoint, group,
+            data,
+            task_id=task_id,
+            priority=priority,
+            delay=delay,
+            ttl=ttl,
+            parent_task_id=parent_task_id,
+            resume_from_checkpoint=resume_from_checkpoint,
+            group=group,
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=tags,
+            metadata=metadata,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            idempotency_key=idempotency_key,
+            idempotency_ttl=(
+                self._config.idempotency_ttl
+                if idempotency_ttl is None
+                else idempotency_ttl
+            ),
         )
         return result.task_id if hasattr(result, 'task_id') else result
 
@@ -1077,6 +1149,12 @@ class TaskPool:
             ttl: int = 3600,
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
@@ -1087,7 +1165,10 @@ class TaskPool:
         self._ensure_running()
         return self._run_coroutine(
             self.create_pending_task_async(
-                data, task_id, priority, ttl, resume_from_checkpoint, group
+                data, task_id, priority, ttl, resume_from_checkpoint, group,
+                task_type=task_type, batch_id=batch_id, tags=tags,
+                metadata=metadata, max_retries=max_retries,
+                retry_delay=retry_delay,
             )
         )
 
@@ -1099,10 +1180,24 @@ class TaskPool:
             ttl: int = 3600,
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
+            task_type: Optional[str] = None,
+            batch_id: Optional[str] = None,
+            tags: Optional[Iterable[str]] = None,
+            metadata: Optional[Mapping[str, Any]] = None,
+            max_retries: Optional[int] = None,
+            retry_delay: Optional[float] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
         self._check_group(group)
         self._ensure_running()
+        fields = normalize_submission_fields(
+            task_type=task_type,
+            batch_id=batch_id,
+            tags=tags,
+            metadata=metadata,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+        )
         task = await self._lifecycle.create_task(
             data=data,
             task_id=task_id,
@@ -1111,6 +1206,7 @@ class TaskPool:
             ttl=ttl,
             restore_pending=False,
             group=group,
+            **fields,
         )
         if resume_from_checkpoint:
             await self._lifecycle.apply_checkpoint_resume(task)
@@ -1198,34 +1294,92 @@ class TaskPool:
     def wait_all(
             self,
             task_ids: List[str],
-            timeout: float = 300
-    ) -> Dict[str, Any]:
-        """等待所有任务完成（同步）"""
-        results = {}
-        for task_id in task_ids:
-            try:
-                result = self.wait_for_result(task_id, timeout)
-                results[task_id] = result
-            except Exception as e:
-                results[task_id] = {"error": str(e)}
-        return results
+            timeout: Optional[float] = None,
+    ) -> List[Optional[Dict[str, Any]]]:
+        """等待全部任务结束（同步），返回与输入顺序一致的结果视图列表。
+
+        - 不存在的任务对应位置为 ``None``；重复 ID 在各自位置重复输出
+        - 失败/取消的任务不抛异常，按结果视图返回
+        - 超过共享截止 ``timeout`` 时抛 :class:`WaitAllTimeoutError`
+          （``results`` 为部分结果，未结束位置为 ``None``）
+        """
+        return self._run_coroutine(self.wait_all_async(task_ids, timeout))
 
     async def wait_all_async(
             self,
             task_ids: List[str],
-            timeout: float = 300
-    ) -> Dict[str, Any]:
-        """等待所有任务完成（异步）"""
-        results = {}
-        for task_id in task_ids:
-            try:
-                result = await self.wait_for_result_async(task_id, timeout)
-                results[task_id] = result
-            except Exception as e:
-                results[task_id] = {"error": str(e)}
-        return results
+            timeout: Optional[float] = None,
+    ) -> List[Optional[Dict[str, Any]]]:
+        """等待全部任务结束（异步）；语义同 :meth:`wait_all`。"""
+        if not task_ids:
+            return []
+
+        views: List[Optional[Dict[str, Any]]] = [None] * len(task_ids)
+        pending: Dict[str, List[int]] = {}
+        for index, task_id in enumerate(task_ids):
+            pending.setdefault(task_id, []).append(index)
+
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+
+        while pending:
+            pending_ids = list(pending)
+            fetched = await asyncio.gather(*(
+                self._lifecycle.get_task(task_id, refresh=True)
+                for task_id in pending_ids
+            ))
+            for task_id, task in zip(pending_ids, fetched):
+                indexes = pending.get(task_id)
+                if indexes is None:
+                    continue
+                if task is None:
+                    pending.pop(task_id)
+                    continue
+                if task.status.is_terminal():
+                    view = self._result_view(task)
+                    for index in indexes:
+                        views[index] = view
+                    pending.pop(task_id)
+
+            if not pending:
+                break
+
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise WaitAllTimeoutError(
+                    results=list(views),
+                    timed_out=list(pending),
+                    timeout=timeout,
+                )
+            await asyncio.sleep(
+                0.05 if remaining is None else min(0.05, remaining)
+            )
+        return views
 
     # ========== 任务查询 API ==========
+
+    @staticmethod
+    def _result_view(task: Task) -> Dict[str, Any]:
+        """契约第 7 节结果视图（不含 data / priority / 重试策略等内部字段）"""
+        return {
+            "task_id": task.task_id,
+            "status": task.status.value,
+            "result": task.result,
+            "error": task.error,
+            "error_info": dict(task.error_info) if task.error_info else None,
+            "failure_reason": task.failure_reason,
+            "task_type": task.task_type,
+            "batch_id": task.batch_id,
+            "tags": list(task.tags or []),
+            "metadata": dict(task.metadata or {}),
+            "parent_task_id": task.parent_task_id,
+            "estimated_cost": task.estimated_cost,
+            "cost_tracking": task.cost_tracking,
+            "queue_wait_ms": task.queue_wait_ms,
+            "duration_ms": task.duration_ms,
+            "created_at": task.created_at.isoformat() if task.created_at else None,
+            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+        }
 
     def get_status(self, task_id: str) -> Optional[str]:
         """获取任务状态（同步）"""
@@ -1238,44 +1392,18 @@ class TaskPool:
         return task.status.value if task else None
 
     def get_result(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """获取任务结果（同步）"""
+        """获取任务结果视图（同步），结构见契约第 7 节。"""
         task = self._run_coroutine(self._lifecycle.get_task(task_id))
         if not task:
             return None
-        return {
-            "task_id": task.task_id,
-            "status": task.status.value,
-            "result": task.result,
-            "error": task.error,
-            "failure_reason": task.failure_reason,
-            "parent_task_id": task.parent_task_id,
-            "estimated_cost": task.estimated_cost,
-            "cost_tracking": task.cost_tracking,
-            "queue_wait_ms": task.queue_wait_ms,
-            "duration_ms": task.duration_ms,
-            "created_at": task.created_at.isoformat() if task.created_at else None,
-            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
-        }
+        return self._result_view(task)
 
     async def get_result_async(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """获取任务结果（异步）"""
+        """获取任务结果视图（异步）"""
         task = await self._lifecycle.get_task(task_id)
         if not task:
             return None
-        return {
-            "task_id": task.task_id,
-            "status": task.status.value,
-            "result": task.result,
-            "error": task.error,
-            "failure_reason": task.failure_reason,
-            "parent_task_id": task.parent_task_id,
-            "estimated_cost": task.estimated_cost,
-            "cost_tracking": task.cost_tracking,
-            "queue_wait_ms": task.queue_wait_ms,
-            "duration_ms": task.duration_ms,
-            "created_at": task.created_at.isoformat() if task.created_at else None,
-            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
-        }
+        return self._result_view(task)
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         """获取完整任务信息（同步）"""
@@ -1509,6 +1637,100 @@ class TaskPool:
             status = TaskStatus(status)
         tasks = await self._lifecycle.list_tasks(status, limit, offset)
         return [task.to_dict() for task in tasks]
+
+    # ========== 结构化查询 / 清理（v1.7） ==========
+
+    def _validate_query(self, query: TaskQuery) -> TaskQuery:
+        query.validate_metadata_keys(self._config.metadata_index_keys)
+        return query
+
+    def query_tasks(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """按结构化条件查询任务（同步），结构见契约第 7.2 节。"""
+        return self._run_coroutine(self.query_tasks_async(query, limit, offset))
+
+    async def query_tasks_async(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """按结构化条件查询任务（异步）。
+
+        Raises:
+            UnsupportedQueryError: ``metadata`` 使用了未登记索引的键
+        """
+        query = self._validate_query(query)
+        tasks = await self._lifecycle.query_tasks(
+            query, normalize_limit(limit), normalize_offset(offset)
+        )
+        return [task.to_dict() for task in tasks]
+
+    def count_tasks(self, query: TaskQuery) -> int:
+        """统计匹配任务总数（同步，忽略分页）。"""
+        return self._run_coroutine(self.count_tasks_async(query))
+
+    async def count_tasks_async(self, query: TaskQuery) -> int:
+        """统计匹配任务总数（异步，忽略分页）。"""
+        query = self._validate_query(query)
+        return await self._lifecycle.count_tasks(query)
+
+    def purge_tasks(
+            self,
+            query: TaskQuery,
+            max_tasks: int = 1000,
+    ) -> Dict[str, int]:
+        """按查询删除终态任务（同步），返回统计字典。"""
+        return self._run_coroutine(self.purge_tasks_async(query, max_tasks))
+
+    async def purge_tasks_async(
+            self,
+            query: TaskQuery,
+            max_tasks: int = 1000,
+    ) -> Dict[str, int]:
+        """按查询删除终态任务（异步）。
+
+        只删除 ``success`` / ``failed`` / ``cancelled``；``pending`` /
+        ``running`` / ``waiting`` 只计入 ``skipped_non_terminal``。
+
+        Returns:
+            ``{matched, deleted, skipped_non_terminal}``
+        """
+        query = self._validate_query(query)
+        return await self._lifecycle.purge_tasks(query, max_tasks)
+
+    # ========== 幂等记录（v1.7） ==========
+
+    def get_idempotency_record(
+            self, idempotency_key: str
+    ) -> Optional[Dict[str, Any]]:
+        """读取幂等记录（同步）；不存在返回 None。"""
+        return self._run_coroutine(
+            self.get_idempotency_record_async(idempotency_key)
+        )
+
+    async def get_idempotency_record_async(
+            self, idempotency_key: str
+    ) -> Optional[Dict[str, Any]]:
+        record = await self._lifecycle.get_idempotency_record(idempotency_key)
+        return record.to_dict() if record else None
+
+    def purge_idempotency_records(self, before: Optional[float] = None) -> int:
+        """清理幂等记录（同步）。
+
+        ``before=None`` 时清理已过期记录；否则清理 ``created_at`` 早于
+        ``before``（epoch 秒）的记录。
+        """
+        return self._run_coroutine(self.purge_idempotency_records_async(before))
+
+    async def purge_idempotency_records_async(
+            self, before: Optional[float] = None
+    ) -> int:
+        return await self._lifecycle.purge_idempotency_records(before)
 
     # ========== 父子任务查询 API ==========
 

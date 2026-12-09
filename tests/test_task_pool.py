@@ -439,9 +439,9 @@ class TestTaskPoolWait:
         results = await pool.wait_all_async(task_ids, timeout=5)
 
         assert len(results) == 3
-        for task_id in task_ids:
-            assert task_id in results
-            assert results[task_id]["status"] == "success"
+        for task_id, view in zip(task_ids, results):
+            assert view["task_id"] == task_id
+            assert view["status"] == "success"
 
         pool.shutdown()
 
@@ -456,8 +456,8 @@ class TestTaskPoolWait:
             results = pool.wait_all(task_ids, timeout=5)
 
             assert len(results) == 3
-            for task_id in task_ids:
-                assert task_id in results
+            for task_id, view in zip(task_ids, results):
+                assert view["task_id"] == task_id
 
 
 class TestTaskPoolQuery:

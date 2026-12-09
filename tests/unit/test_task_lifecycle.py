@@ -522,6 +522,8 @@ class TestTaskLifecycleWithEvents:
         assert events_received[0].event_type == "task.failed"
         assert events_received[0].data == {
             "error": "Something went wrong",
+            # 技术性失败未附带结构化错误时字段恒在，值为 None（v1.7）
+            "error_info": None,
             "old_status": "running",
             # 技术性失败不带业务原因，字段恒在以便消费方稳定读取
             "reason": None,

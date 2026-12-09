@@ -17,6 +17,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from neotask.common.exceptions import (
+    EventCursorExpiredError,
+    EventStoreFullError,
+    TaskAlreadyExistsError,
+)
+from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.config import EventStoreConfig
 from neotask.models.event import (
     EventDeadLetter,
@@ -24,19 +30,20 @@ from neotask.models.event import (
     EventDraft,
     EventRecord,
 )
-from neotask.models.task import Task, TaskPriority, TaskStatus
-from neotask.common.exceptions import (
-    EventCursorExpiredError,
-    EventStoreFullError,
-    TaskAlreadyExistsError,
+from neotask.models.idempotency import (
+    IdempotencyRecord,
+    IdempotencySubmitResult,
+    IdempotencySubmitStatus,
+    canonical_json,
 )
-from neotask.core.signal import SIGNAL_DATA_KEY
+from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
+from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.base import (
     CheckpointRecord,
     CheckpointRepository,
     EventRepository,
-    TaskRepository,
     QueueRepository,
+    TaskRepository,
     merge_cost_detail,
     new_cost_summary,
     waiting_timeout_at,
@@ -54,7 +61,8 @@ _TASK_COLUMNS = {
     "progress", "progress_message", "failure_reason",
     "checkpoint_version", "parent_task_id", "estimated_cost",
     "cost_tracking", "queue_wait_ms", "duration_ms", "restore_pending",
-    "task_group",
+    "task_group", "task_type", "batch_id", "tags", "metadata",
+    "max_retries", "retry_delay", "error_info",
 }
 
 #: v1.1.0 起新增的任务列：老库文件在启动期按此表自动补列。
@@ -72,6 +80,14 @@ _NEW_TASK_COLUMNS = (
     ("restore_pending", "INTEGER NOT NULL DEFAULT 1"),
     # v1.5.0：业务分组，仅用于进程内分组限流
     ("task_group", "TEXT"),
+    # v1.7.0：结构化元数据（可索引字段 + JSON 容器）、逐任务重试覆盖、结构化错误
+    ("task_type", "TEXT"),
+    ("batch_id", "TEXT"),
+    ("tags", "TEXT"),
+    ("metadata", "TEXT"),
+    ("max_retries", "INTEGER"),
+    ("retry_delay", "REAL"),
+    ("error_info", "TEXT"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -310,6 +326,12 @@ def _serialize_field(name: str, value: Any) -> Any:
         return json.dumps(value) if value is not None else None
     if name == "cost_tracking":
         return json.dumps(value) if value else None
+    if name == "tags":
+        return json.dumps(list(value or []), ensure_ascii=False)
+    if name == "metadata":
+        return json.dumps(dict(value or {}), ensure_ascii=False, default=str)
+    if name == "error_info":
+        return json.dumps(value, ensure_ascii=False, default=str) if value else None
     return value
 
 
@@ -343,7 +365,40 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "queue_wait_ms": row.get("queue_wait_ms"),
         "duration_ms": row.get("duration_ms"),
         "restore_pending": row.get("restore_pending", 1),
+        "task_type": row.get("task_type"),
+        "batch_id": row.get("batch_id"),
+        "tags": row.get("tags"),
+        "metadata": row.get("metadata"),
+        "max_retries": row.get("max_retries"),
+        "retry_delay": row.get("retry_delay"),
+        "error_info": row.get("error_info"),
     })
+
+
+def _task_tag_rows(task: Task) -> List[Tuple[str, str]]:
+    """任务的标签索引行（``task_tags``）；标签集合语义，顺序不参与查询"""
+    return [(task.task_id, str(tag)) for tag in (task.tags or []) if str(tag)]
+
+
+def _task_metadata_rows(task: Task) -> List[Tuple[str, str, str]]:
+    """任务的 metadata 索引行（``task_metadata``），值统一规范化 JSON"""
+    return [
+        (task.task_id, str(key), canonical_json(value))
+        for key, value in (task.metadata or {}).items()
+    ]
+
+
+def _parse_json_container(raw: Any, expected: type) -> Any:
+    """解析库内 JSON 文本；兼容已是目标类型的旧数据"""
+    if raw is None or raw == "":
+        return expected()
+    if isinstance(raw, expected):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return expected()
+    return parsed if isinstance(parsed, expected) else expected()
 
 
 class SQLiteTaskRepository(TaskRepository):
@@ -439,6 +494,7 @@ class SQLiteTaskRepository(TaskRepository):
             CREATE INDEX IF NOT EXISTS idx_tasks_parent
             ON tasks(parent_task_id)
         """)
+        await self._ensure_v17_schema(conn)
         # 「创建 + 入队」单事务快路径会写 queue 表，这里顺带保证其结构存在
         await _ensure_queue_schema(conn)
         await conn.commit()
@@ -467,6 +523,115 @@ class SQLiteTaskRepository(TaskRepository):
                 # 此时本次 ALTER 必然报重复列，忽略即可；其它错误照常抛出。
                 if "duplicate column name" not in str(exc).lower():
                     raise
+
+    async def _ensure_v17_schema(self, conn) -> None:
+        """v1.7 表结构：标签/metadata 索引表、幂等记录表与任务列索引。
+
+        标签与 metadata 用独立映射表维护（不依赖 JSON1 扩展）；``neotask_meta``
+        只记录一次性回填标记，供升级库在启动期重建索引行。
+        """
+        statements = (
+            "CREATE TABLE IF NOT EXISTS task_tags ("
+            "task_id TEXT NOT NULL, tag TEXT NOT NULL, "
+            "PRIMARY KEY (task_id, tag))",
+            "CREATE INDEX IF NOT EXISTS idx_task_tags_tag ON task_tags(tag)",
+            "CREATE TABLE IF NOT EXISTS task_metadata ("
+            "task_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, "
+            "PRIMARY KEY (task_id, key))",
+            "CREATE INDEX IF NOT EXISTS idx_task_metadata_key_value "
+            "ON task_metadata(key, value)",
+            "CREATE TABLE IF NOT EXISTS task_idempotency ("
+            "idempotency_key TEXT PRIMARY KEY, task_id TEXT NOT NULL, "
+            "request_digest TEXT NOT NULL, created_at REAL NOT NULL, "
+            "expires_at REAL NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_task_idempotency_expires "
+            "ON task_idempotency(expires_at)",
+            "CREATE TABLE IF NOT EXISTS neotask_meta ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(task_type)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(task_group)",
+        )
+        for statement in statements:
+            cursor = await conn.execute(statement)
+            await cursor.close()
+        await self._backfill_v17_indexes(conn)
+
+    async def _backfill_v17_indexes(self, conn) -> None:
+        """升级库一次性回填 ``task_tags`` / ``task_metadata``（按标记去重）"""
+        cursor = await conn.execute(
+            "SELECT value FROM neotask_meta WHERE key = ?",
+            ("v17_task_index_backfill",),
+        )
+        try:
+            done = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        if done is not None:
+            return
+
+        cursor = await conn.execute(
+            "SELECT task_id, tags, metadata FROM tasks"
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+
+        tag_rows: List[Tuple[str, str]] = []
+        metadata_rows: List[Tuple[str, str, str]] = []
+        for task_id, tags_raw, metadata_raw in rows:
+            tags = _parse_json_container(tags_raw, list)
+            metadata = _parse_json_container(metadata_raw, dict)
+            tag_rows.extend((task_id, str(tag)) for tag in tags if str(tag))
+            metadata_rows.extend(
+                (task_id, str(key), canonical_json(value))
+                for key, value in metadata.items()
+            )
+
+        if tag_rows:
+            await conn.executemany(
+                "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?, ?)",
+                tag_rows,
+            )
+        if metadata_rows:
+            await conn.executemany(
+                "INSERT OR IGNORE INTO task_metadata (task_id, key, value) "
+                "VALUES (?, ?, ?)",
+                metadata_rows,
+            )
+        await conn.execute(
+            "INSERT OR REPLACE INTO neotask_meta (key, value) VALUES (?, ?)",
+            ("v17_task_index_backfill", "1"),
+        )
+
+    async def _insert_task_index_rows(self, db: Any, task: Task) -> None:
+        """为任务写标签与 metadata 映射行（幂等插入，不删除旧行）"""
+        tag_rows = _task_tag_rows(task)
+        if tag_rows:
+            await db.executemany(
+                "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?, ?)",
+                tag_rows,
+            )
+        metadata_rows = _task_metadata_rows(task)
+        if metadata_rows:
+            await db.executemany(
+                "INSERT OR IGNORE INTO task_metadata (task_id, key, value) "
+                "VALUES (?, ?, ?)",
+                metadata_rows,
+            )
+
+    async def _delete_task_index_rows(self, db: Any, task_ids: List[str]) -> None:
+        """删除任务的标签/metadata 映射行（按任务 ID 分块，避开参数上限）"""
+        for start in range(0, len(task_ids), 900):
+            chunk = task_ids[start:start + 900]
+            placeholders = ",".join("?" * len(chunk))
+            for table in ("task_tags", "task_metadata"):
+                cursor = await db.execute(
+                    f"DELETE FROM {table} WHERE task_id IN ({placeholders})",
+                    chunk,
+                )
+                await cursor.close()
 
     async def _backfill_signal_timeouts(self, conn) -> None:
         """为升级前已处于 WAITING 的任务补 ``signal_timeout_at``
@@ -538,6 +703,18 @@ class SQLiteTaskRepository(TaskRepository):
             waiting_timeout_at(task),
             int(task.restore_pending),
             getattr(task, 'group', None),
+            getattr(task, 'task_type', '') or "",
+            getattr(task, 'batch_id', '') or "",
+            json.dumps(list(task.tags or []), ensure_ascii=False),
+            json.dumps(
+                dict(task.metadata or {}), ensure_ascii=False, default=str
+            ),
+            getattr(task, 'max_retries', None),
+            getattr(task, 'retry_delay', None),
+            (
+                json.dumps(task.error_info, ensure_ascii=False, default=str)
+                if task.error_info else None
+            ),
         )
 
     @staticmethod
@@ -584,9 +761,12 @@ class SQLiteTaskRepository(TaskRepository):
                  created_at, started_at, completed_at, result, error, progress, progress_message,
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                 restore_pending, task_group)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 restore_pending, task_group, task_type, batch_id, tags, metadata,
+                 max_retries, retry_delay, error_info)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
+            await self._insert_task_index_rows(self._conn, task)
             await self._conn.commit()
             return
 
@@ -597,11 +777,14 @@ class SQLiteTaskRepository(TaskRepository):
                  created_at, started_at, completed_at, result, error, progress, progress_message,
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                 restore_pending, task_group)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 restore_pending, task_group, task_type, batch_id, tags, metadata,
+                 max_retries, retry_delay, error_info)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             await cursor.close()
             await self._append_events_in_transaction(db, events)
+            await self._insert_task_index_rows(db, task)
 
         await self._conn.run_transaction(_transaction)
 
@@ -620,11 +803,15 @@ class SQLiteTaskRepository(TaskRepository):
                  created_at, started_at, completed_at, result, error, progress, progress_message,
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                 restore_pending, task_group)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 restore_pending, task_group, task_type, batch_id, tags, metadata,
+                 max_retries, retry_delay, error_info)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             inserted = cursor.rowcount > 0
             await cursor.close()
+            if inserted:
+                await self._insert_task_index_rows(self._conn, task)
             await self._conn.commit()
             return inserted
 
@@ -635,13 +822,16 @@ class SQLiteTaskRepository(TaskRepository):
                  created_at, started_at, completed_at, result, error, progress, progress_message,
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                 restore_pending, task_group)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 restore_pending, task_group, task_type, batch_id, tags, metadata,
+                 max_retries, retry_delay, error_info)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             inserted = cursor.rowcount > 0
             await cursor.close()
             if inserted:
                 await self._append_events_in_transaction(db, events)
+                await self._insert_task_index_rows(db, task)
             return inserted
 
         return bool(await self._conn.run_transaction(_transaction))
@@ -680,8 +870,10 @@ class SQLiteTaskRepository(TaskRepository):
                  created_at, started_at, completed_at, result, error, progress, progress_message,
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                 restore_pending, task_group)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 restore_pending, task_group, task_type, batch_id, tags, metadata,
+                 max_retries, retry_delay, error_info)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?)
                 """,
                 self._task_values(task),
             )
@@ -690,6 +882,7 @@ class SQLiteTaskRepository(TaskRepository):
             if not inserted:
                 return None
             await self._append_events_in_transaction(db, events)
+            await self._insert_task_index_rows(db, task)
 
             cursor = await db.execute("SELECT COUNT(*) FROM queue")
             try:
@@ -746,9 +939,11 @@ class SQLiteTaskRepository(TaskRepository):
                      created_at, started_at, completed_at, result, error,
                      progress, progress_message, failure_reason, checkpoint_version,
                      parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
-                     duration_ms, signal_timeout_at, restore_pending, task_group)
+                     duration_ms, signal_timeout_at, restore_pending, task_group,
+                     task_type, batch_id, tags, metadata, max_retries,
+                     retry_delay, error_info)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?, ?)
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     self._task_values(task),
                 )
@@ -756,6 +951,7 @@ class SQLiteTaskRepository(TaskRepository):
                 await cursor.close()
                 if inserted:
                     saved.append(task)
+                    await self._insert_task_index_rows(db, task)
 
             saved_ids = [task.task_id for task in saved]
             results = [False] * len(saved)
@@ -881,19 +1077,22 @@ class SQLiteTaskRepository(TaskRepository):
 
         async def _transaction(db) -> List[str]:
             saved = []
-            for values in params:
+            for task, values in zip(tasks, params):
                 cursor = await db.execute("""
                     INSERT OR IGNORE INTO tasks
                     (task_id, data, status, priority, node_id, retry_count, ttl,
                      created_at, started_at, completed_at, result, error, progress, progress_message,
                      failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                      cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
-                     restore_pending, task_group)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     restore_pending, task_group, task_type, batch_id, tags, metadata,
+                     max_retries, retry_delay, error_info)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?, ?, ?)
                 """, values)
                 inserted = cursor.rowcount > 0
                 await cursor.close()
                 if inserted:
+                    await self._insert_task_index_rows(db, task)
                     saved.append(values[0])
             if events and saved:
                 saved_set = set(saved)
@@ -1070,6 +1269,7 @@ class SQLiteTaskRepository(TaskRepository):
             await self._conn.execute(
                 "DELETE FROM tasks WHERE task_id = ?", (task_id,)
             )
+            await self._delete_task_index_rows(self._conn, [task_id])
             await self._conn.commit()
             return
 
@@ -1081,6 +1281,7 @@ class SQLiteTaskRepository(TaskRepository):
             await cursor.close()
             if changed > 0:
                 await self._append_events_in_transaction(db, events)
+                await self._delete_task_index_rows(db, [task_id])
 
         await self._conn.run_transaction(_transaction)
 
@@ -1095,8 +1296,11 @@ class SQLiteTaskRepository(TaskRepository):
             f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
             task_ids
         )
+        deleted = cursor.rowcount
+        await cursor.close()
+        await self._delete_task_index_rows(self._conn, task_ids)
         await self._conn.commit()
-        return cursor.rowcount
+        return deleted
 
     async def list_by_status(self, status: TaskStatus, limit: int = 100, offset: int = 0) -> List[Task]:
         if limit <= 0:
@@ -1146,6 +1350,241 @@ class SQLiteTaskRepository(TaskRepository):
         finally:
             await cursor.close()
         return int(row[0]) if row else 0
+
+    @staticmethod
+    def _query_where(query: TaskQuery) -> Tuple[str, list]:
+        """把 ``TaskQuery`` 编译成 WHERE 子句与参数（全部 AND 组合）"""
+        clauses: List[str] = []
+        params: list = []
+        if query.task_type is not None:
+            clauses.append("task_type = ?")
+            params.append(query.task_type)
+        if query.batch_id is not None:
+            clauses.append("batch_id = ?")
+            params.append(query.batch_id)
+        if query.task_group is not None:
+            clauses.append("task_group = ?")
+            params.append(query.task_group)
+
+        statuses = query.normalized_statuses()
+        if statuses is not None:
+            if not statuses:
+                clauses.append("0 = 1")
+            else:
+                placeholders = ",".join("?" * len(statuses))
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(statuses)
+
+        for tag in query.normalized_tags():
+            clauses.append(
+                "task_id IN (SELECT task_id FROM task_tags WHERE tag = ?)"
+            )
+            params.append(tag)
+        for key, value in query.normalized_metadata().items():
+            clauses.append(
+                "task_id IN (SELECT task_id FROM task_metadata "
+                "WHERE key = ? AND value = ?)"
+            )
+            params.extend([key, canonical_json(value)])
+
+        where = " AND ".join(clauses) if clauses else "1 = 1"
+        return where, params
+
+    async def query_tasks(
+            self,
+            query: TaskQuery,
+            limit: int = 100,
+            offset: int = 0,
+    ) -> List[Task]:
+        """按查询条件下推为 SQL（标签/metadata 走映射表索引）"""
+        await self._ensure_init()
+        limit = normalize_limit(limit)
+        offset = normalize_offset(offset)
+        where, params = self._query_where(query)
+        cursor = await self._conn.execute(
+            f"SELECT * FROM tasks WHERE {where} "
+            "ORDER BY created_at DESC, task_id ASC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        )
+        try:
+            rows = await cursor.fetchall()
+            columns = [desc[0] for desc in cursor.description]
+        finally:
+            await cursor.close()
+        return [_row_to_task(dict(zip(columns, row))) for row in rows]
+
+    async def count_tasks(self, query: TaskQuery) -> int:
+        await self._ensure_init()
+        where, params = self._query_where(query)
+        cursor = await self._conn.execute(
+            f"SELECT COUNT(*) FROM tasks WHERE {where}", params
+        )
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        return int(row[0]) if row else 0
+
+    async def submit_with_idempotency(
+            self,
+            task: Task,
+            max_size: int,
+            *,
+            idempotency_key: str,
+            request_digest: str,
+            expires_at: float,
+            delay: float = 0.0,
+            events: Sequence[EventDraft] = (),
+            push: Any = None,
+            remove: Any = None,
+    ) -> Optional[IdempotencySubmitResult]:
+        """单事务完成幂等判定、容量校验、任务/索引/队列/记录写入。
+
+        容量不足在任何写入之前返回 ``full``，事务提交后不会残留任务或
+        事件；同键同摘要返回原 ``task_id``，同键不同摘要返回 ``conflict``。
+        """
+        await self._ensure_init()
+        conn: Any = self._conn
+        now = time.time()
+        queued_at = datetime.now().isoformat()
+        execute_at = time.time() + delay if delay > 0 else None
+
+        async def _transaction(db: Any) -> IdempotencySubmitResult:
+            cursor = await db.execute(
+                "SELECT task_id, request_digest, expires_at "
+                "FROM task_idempotency WHERE idempotency_key = ?",
+                (idempotency_key,),
+            )
+            try:
+                existing = await cursor.fetchone()
+            finally:
+                await cursor.close()
+            if existing is not None and float(existing[2]) > now:
+                if existing[1] == request_digest:
+                    return IdempotencySubmitResult(
+                        IdempotencySubmitStatus.DUPLICATE, existing[0]
+                    )
+                return IdempotencySubmitResult(
+                    IdempotencySubmitStatus.CONFLICT
+                )
+
+            cursor = await db.execute("SELECT COUNT(*) FROM queue")
+            try:
+                row = await cursor.fetchone()
+            finally:
+                await cursor.close()
+            if row is not None and int(row[0]) >= max_size:
+                return IdempotencySubmitResult(IdempotencySubmitStatus.FULL)
+
+            cursor = await db.execute(
+                """
+                INSERT OR IGNORE INTO tasks
+                (task_id, data, status, priority, node_id, retry_count, ttl,
+                 created_at, started_at, completed_at, result, error, progress, progress_message,
+                 failure_reason, checkpoint_version, parent_task_id, estimated_cost,
+                 cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
+                 restore_pending, task_group, task_type, batch_id, tags, metadata,
+                 max_retries, retry_delay, error_info)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?)
+                """,
+                self._task_values(task),
+            )
+            inserted = cursor.rowcount > 0
+            await cursor.close()
+            if not inserted:
+                raise TaskAlreadyExistsError(task.task_id)
+
+            await self._append_events_in_transaction(db, events)
+            await self._insert_task_index_rows(db, task)
+
+            cursor = await db.execute(
+                "UPDATE tasks SET restore_pending = 1 WHERE task_id = ?",
+                (task.task_id,),
+            )
+            await cursor.close()
+            cursor = await db.execute(
+                "INSERT OR REPLACE INTO queue "
+                "(task_id, priority, created_at, execute_at) VALUES (?, ?, ?, ?)",
+                (task.task_id, task.priority.value, queued_at, execute_at),
+            )
+            await cursor.close()
+            cursor = await db.execute(
+                "INSERT OR REPLACE INTO task_idempotency "
+                "(idempotency_key, task_id, request_digest, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    idempotency_key,
+                    task.task_id,
+                    request_digest,
+                    now,
+                    expires_at,
+                ),
+            )
+            await cursor.close()
+            return IdempotencySubmitResult(
+                IdempotencySubmitStatus.CREATED, task.task_id
+            )
+
+        return await conn.run_transaction(_transaction)
+
+    async def get_idempotency_record(
+            self, idempotency_key: str
+    ) -> Optional[IdempotencyRecord]:
+        await self._ensure_init()
+        cursor = await self._conn.execute(
+            "SELECT task_id, request_digest, created_at, expires_at "
+            "FROM task_idempotency WHERE idempotency_key = ?",
+            (idempotency_key,),
+        )
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        if row is None:
+            return None
+        return IdempotencyRecord(
+            idempotency_key=idempotency_key,
+            task_id=str(row[0]),
+            request_digest=str(row[1]),
+            created_at=float(row[2]),
+            expires_at=float(row[3]),
+        )
+
+    async def put_idempotency_record(self, record: IdempotencyRecord) -> None:
+        await self._ensure_init()
+        await self._conn.execute(
+            "INSERT OR REPLACE INTO task_idempotency "
+            "(idempotency_key, task_id, request_digest, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                record.idempotency_key,
+                record.task_id,
+                record.request_digest,
+                record.created_at,
+                record.expires_at,
+            ),
+        )
+        await self._conn.commit()
+
+    async def purge_idempotency_records(
+            self, before: Optional[float] = None
+    ) -> int:
+        await self._ensure_init()
+        if before is not None:
+            cursor = await self._conn.execute(
+                "DELETE FROM task_idempotency WHERE created_at < ?",
+                (float(before),),
+            )
+        else:
+            cursor = await self._conn.execute(
+                "DELETE FROM task_idempotency WHERE expires_at <= ?",
+                (time.time(),),
+            )
+        deleted = cursor.rowcount
+        await cursor.close()
+        await self._conn.commit()
+        return max(0, deleted)
 
     async def list_expired_waiting(
             self,

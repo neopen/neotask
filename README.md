@@ -495,6 +495,12 @@ How the numbers are measured:
 | `await neotask.wait_for_signal(signal, timeout=None)`        | Suspend the handler in `waiting` until a signal arrives; returns the signal payload |
 | `pool.signal(task_id, payload=None)`                         | Wake a `waiting` task and re-enqueue it (first come, first served) |
 | `pool.list_tasks(status=None, limit=100, offset=0)`          | List tasks, optionally filtered by status (e.g. `"waiting"`); unknown names raise `ValueError` |
+| `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
+| `pool.submit(..., max_retries=1, retry_delay=0)`             | Per-task retry overrides (fall back to global config when omitted) |
+| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
+| `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
+| `pool.wait_all(task_ids, timeout=None)`                      | Await many tasks with one shared deadline; results follow input order (`None` for missing), timeout raises `WaitAllTimeoutError` |
+| `pool.get_idempotency_record(key)` / `pool.purge_idempotency_records(before=None)` | Inspect or clean idempotency records |
 | `pool.on_progress(handler)`                                  | Subscribe to progress events                                 |
 | `scheduler.submit_delayed(data, delay_seconds)`              | Delayed task                                                 |
 | `scheduler.submit_interval(data, interval_seconds)`          | Periodic task                                                |
@@ -526,9 +532,15 @@ A few behaviors are easy to trip over, so they are documented explicitly:
 
 - **`get_result` vs `wait_for_result`**: `wait_for_result(task_id)` returns the
   executor's raw value, while `get_result(task_id)` returns a metadata wrapper
-  dict `{task_id, status, result, error, failure_reason, parent_task_id,
-  estimated_cost, cost_tracking, queue_wait_ms, duration_ms, created_at,
-  completed_at}` — the real payload is under `result`.
+  dict `{task_id, status, result, error, error_info, failure_reason, task_type,
+  batch_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
+  queue_wait_ms, duration_ms, created_at, completed_at}` — the real payload is
+  under `result`. `error_info` carries the v1.7 structured error
+  (`{code, exception_type, retryable, traceback}`) for failed tasks.
+- **`wait_all` return type (v1.7)**: returns a list of result views in input
+  order (`None` for missing ids, duplicates repeat), replacing the old
+  `task_id → result` dict. A shared-deadline timeout raises
+  `WaitAllTimeoutError` carrying partial `results` and `timed_out`.
 - **Cost reporting**: call `neotask.report_cost(tokens_in=..., tokens_out=...,
   api_calls=..., estimated_cost=..., currency="USD")` inside the executor; use
   `pool.report_cost(task_id, ...)` for process executors or usage that arrives
@@ -623,6 +635,9 @@ config = TaskPoolConfig(
     worker_concurrency=10,      # Number of concurrent workers
     max_retries=3,              # Number of retries
     storage_type="sqlite",      # Storage type
+    idempotency_ttl=86400,      # Idempotency record retention (v1.7)
+    metadata_index_keys=["region"],  # Whitelisted metadata keys for queries (v1.7)
+    error_traceback_max_bytes=4096,  # Failed-task traceback cap (v1.7)
 )
 
 pool = TaskPool(executor=process, config=config)

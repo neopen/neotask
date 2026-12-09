@@ -32,6 +32,9 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 人工等待与唤醒语义（第 9 节）
 - Checkpoint / 信号保留键与版本语义（第 10 节）
 - 成本字段与聚合结构（第 11 节）
+- 幂等提交记录与参数摘要语义（第 4.1 节，v1.7）
+- 任务查询、批量清理与并行等待（第 7.1 / 7.2 节，v1.7）
+- 逐任务执行策略覆盖与结构化错误（第 9 节，v1.7）
 
 **不属于契约（可自由调整）**
 
@@ -52,6 +55,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 序列化形态差异是本契约最易出错的一点：
   - 任务 JSON（`get_task()` 与 `task.created` 负载）中，`data` / `result` / `cost_tracking` 是 **JSON 字符串**；
   - `get_result()` 视图与 `task.completed` / `task.failed` 负载中的 `result` / `cost_tracking`（`cost`）是 **已解析对象**。
+- v1.7 新增字段（`task_type` / `batch_id` / `tags` / `metadata` / `error_info` 与逐任务执行策略覆盖）全部可选，缺省时旧任务行为不变；消费方忽略未知字段即可，`schema_version` 保持 `1`。其中 `tags` 为字符串数组、`metadata` 与 `error_info` 为**已解析对象**，与上一组字符串字段的差异同时存在。
 
 ---
 
@@ -64,6 +68,38 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 控制面下发建议：用 DAG 节点的执行 ID 作为 `task_id`，先 `task_exists()` 再决定提交；捕获 `TaskAlreadyExistsError` 同样视为幂等成功。
 - `pool.report_failure(task_id, reason)` 只接受 `RUNNING` 状态的任务。
 - `pool.signal(task_id, payload=None)` 只接受 `WAITING` 状态的任务，先到先得；重复 signal 或任务已取消/已结束返回 `False`，不产生二次副作用。
+
+### 4.1 幂等提交（v1.7）
+
+接受可选 `idempotency_key`（1–255 个字符，作用域为当前 NeoTask 存储，多进程共享）的
+入口：`TaskPool.submit[_async]`、`TaskScheduler.submit_delayed[_async]` /
+`submit_at[_async]` 与 `TaskEngine.submit`。周期任务定义、批量提交与
+`create_pending_task` 不支持幂等键。
+
+- 运维查询：`get_idempotency_record[_async](key)` 返回
+  `{idempotency_key, task_id, request_digest, created_at, expires_at}`，无记录返回
+  `null`；时间为带时区的 ISO 8601 字符串。
+- 参数摘要 `request_digest` 形如 `v1:sha256:<hex>`，对提交参数做规范化 JSON 后计算：
+  `data`（对象键排序）、`priority`（整数）、`delay`、`ttl`、`task_group`、`parent_task_id`、
+  `task_type`、`batch_id`、`tags`（去重并排序）、`metadata`（键排序）、`max_retries`、
+  `retry_delay`、`resume_from_checkpoint`，以及显式 `task_id`（未指定为 `null`）。
+  摘要带版本前缀，未来调整算法时以 `v2:` 区分，不与旧摘要静默互通。
+- 同键同摘要：不创建任务、不产生事件、不重新执行，直接返回原 `task_id`。原任务可能
+  已结束或已被清理，调用方用 `get_task()` 判断当前状态；原任务执行失败不影响该语义。
+- 同键不同摘要：抛 `IdempotencyConflictError`，携带 `idempotency_key`、
+  `existing_task_id`、`existing_digest` 与 `request_digest`；不覆盖原记录。
+- 幂等记录、任务记录与首次入队在**同一存储事务**内提交：并发同键提交只产生一个原生
+  任务；队列已满（`QueueFullError`）或存储失败时记录与任务都不保留，同一键可安全重试。
+  提交成功后的执行失败属于任务状态，不属于提交失败。
+- 记录保留期由 `TaskPoolConfig.idempotency_ttl`（默认 `86400` 秒）控制，独立于任务
+  `ttl`；过期后同键提交按新请求处理。过期记录在提交路径惰性覆盖，
+  `purge_idempotency_records[_async](before=None)` 提供手动清理并返回删除条数。
+  v1.7 不提供后台定期清理。
+- 记录过期不检查任务状态：需要覆盖长等待（`waiting`）任务时，应把 `idempotency_ttl`
+  调到大于最长等待时长。
+- 不支持幂等键的入口（`submit_many` / `submit_batch`、周期任务定义、
+  `create_pending_task`）与不带幂等键的重复 `task_id` 沿用原语义
+  （`TaskAlreadyExistsError`）；v1.7 不扩展批量幂等。
 
 ---
 
@@ -129,6 +165,13 @@ failed  → pending   （手动重试）
 | `error` | string | 错误文本，无错误为 `""` |
 | `failure_reason` | string | 业务失败原因，无则为 `""` |
 | `task_group` | string | 业务分组（v1.5），未分组为 `""`；仅本进程调度使用 |
+| `task_type` | string | 业务类型（v1.7），未设置或旧任务为 `""`；可索引 |
+| `batch_id` | string | 批次 ID（v1.7），未设置为 `""`；可索引 |
+| `tags` | array[string] | 业务标签（v1.7），未设置为 `[]`；语义为集合，顺序不作为语义 |
+| `metadata` | object | 任意 JSON 元数据（v1.7），默认 `{}`；已解析对象，非 JSON 字符串 |
+| `max_retries` | int \| null | 单任务重试次数覆盖（v1.7）；`null` 表示继承全局配置 |
+| `retry_delay` | float \| null | 单任务重试间隔覆盖（v1.7，秒）；`null` 表示继承全局配置 |
+| `error_info` | object \| null | 结构化错误（v1.7），无错误为 `null`；结构见第 9 节 |
 | `checkpoint_version` | int | 最近 checkpoint 版本，`0` 表示没有 |
 | `parent_task_id` | string | 父任务 ID，无则为 `""` |
 | `estimated_cost` | float | 成本金额，未上报为 `0.0` |
@@ -137,6 +180,11 @@ failed  → pending   （手动重试）
 | `duration_ms` | float \| null | 执行耗时（`completed_at - started_at`） |
 
 `cost_tracking` 解析后字段：`{tokens_in, tokens_out, api_calls, currency}`（`currency` 可缺省）。
+
+v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务不入库）：
+`task_type` ≤ 64 字符，`batch_id` ≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
+重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串。字段可缺省，
+缺省取上表默认值；旧 SQLite 库启动时自动补列，旧任务按默认值读取。
 
 ---
 
@@ -150,7 +198,12 @@ failed  → pending   （手动重试）
 | `status` | string | 见第 5 节 |
 | `result` | object \| null | 已解析的执行结果 |
 | `error` | string \| null | 错误文本 |
+| `error_info` | object \| null | 结构化错误（v1.7） |
 | `failure_reason` | string \| null | 业务失败原因 |
+| `task_type` | string | 业务类型（v1.7），未设置为 `""` |
+| `batch_id` | string | 批次 ID（v1.7），未设置为 `""` |
+| `tags` | array[string] | 业务标签（v1.7），无标签为 `[]` |
+| `metadata` | object | 任意 JSON 元数据（v1.7），无元数据为 `{}` |
 | `parent_task_id` | string \| null | 父任务 ID |
 | `estimated_cost` | float | 成本金额 |
 | `cost_tracking` | object | 成本明细（已解析；未上报为 `{}`） |
@@ -159,7 +212,49 @@ failed  → pending   （手动重试）
 | `created_at` | string \| null | ISO 8601 |
 | `completed_at` | string \| null | ISO 8601 |
 
-该视图不含 `data`、`priority`、`progress`、`retry_count`、`ttl`；需要完整信息用 `get_task()`。
+该视图不含 `data`、`priority`、`progress`、`retry_count`、`ttl` 与逐任务执行策略覆盖
+（`max_retries` / `retry_delay`）；需要完整信息用 `get_task()`。
+
+### 7.1 并行等待 `wait_all`（v1.7）
+
+`wait_all[_async](task_ids, timeout=None)` 一次等待多个任务：
+
+- 返回结果列表，元素为第 7 节结果视图，**顺序与输入一致**；不存在的 `task_id` 对应
+  元素为 `null`；重复 ID 重复出现在对应位置。
+- 共享一个截止时间：`timeout` 作用于整体等待，总耗时约等于最慢任务，不随任务数量
+  线性累加，不逐任务串行等待。`timeout=None` 表示不设截止时间。
+- 单项失败（`failed` / `cancelled`）不取消、不影响其他任务，按结果视图正常返回。
+- 到截止时间仍有任务未结束：抛 `WaitAllTimeoutError`（`TaskSchedulerError` 子类），
+  携带 `results`（输入顺序，未结束为 `null`）与 `timed_out`（未结束的 ID 列表）；
+  不取消任何任务。同步与异步入口语义一致；空列表立即返回 `[]`。
+
+### 7.2 任务查询与批量清理（v1.7）
+
+`query_tasks[_async](query, limit=100, offset=0)`、`count_tasks[_async](query)` 与
+`purge_tasks[_async](query, max_tasks=1000)` 接受同一 `TaskQuery`：
+
+| 字段 | 类型 | 语义 |
+| :--- | :--- | :--- |
+| `task_type` | string \| null | 等值 |
+| `batch_id` | string \| null | 等值 |
+| `tags` | array[string] \| null | 同时包含全部标签（AND；单标签即包含） |
+| `status` | array[string] \| null | 状态 IN |
+| `task_group` | string \| null | 等值 |
+| `metadata` | object \| null | 仅限白名单键的等值匹配 |
+
+- 所有非空条件按 AND 组合；无条件的查询等价于按稳定顺序列出任务。
+- 排序固定为 `created_at DESC, task_id ASC`（v1.4 稳定顺序契约），分页可复现。
+- `limit` 取值 1–1000（默认 100），`offset` ≥ 0；`query_tasks` 返回任务 JSON 列表
+  （第 6 节），`count_tasks` 忽略分页返回匹配总数。
+- `metadata` 条件只接受 `TaskPoolConfig.metadata_index_keys` 中登记的键；其他键抛
+  `UnsupportedQueryError`，不静默退化为全表扫描。任意 `metadata` 仍可存储与读取，
+  但只有白名单键承诺避免全表扫描。
+- `purge_tasks` 先按查询取 ID，再按 ID 删除；只删除终态（`success` / `failed` /
+  `cancelled`）任务，`pending` / `running` / `waiting` 跳过。`max_tasks` 为单次上限
+  （默认 1000），返回 `{matched, deleted, skipped_non_terminal}`；
+  不提供无界条件删除。
+- 三后端语义一致；旧 SQLite 库启动时自动补列并为新增索引回填，Redis 为新增索引
+  提供一次性回填标记。
 
 ---
 
@@ -188,7 +283,7 @@ failed  → pending   （手动重试）
 | `task.created` | 任务 JSON（第 6 节） |
 | `task.started` | `{node_id}` |
 | `task.completed` | 执行结果对象；上报过成本时为 `{result, cost}` |
-| `task.failed` | `{error, old_status, reason, cost}`；`reason` 为业务失败原因或 `null`，`cost` 为成本或 `null` |
+| `task.failed` | `{error, error_info, old_status, reason, cost}`；`reason` 为业务失败原因或 `null`，`cost` 为成本或 `null`，`error_info` 为结构化错误（v1.7）或 `null` |
 | `task.cancelled` | `{old_status}` |
 | `task.waiting` | `{old_status, signal, timeout_at}`；`timeout_at` 为等待到期时刻（epoch 秒）或 `null`（v1.3） |
 | `task.signal_received` | `{signal, payload}`；`payload` 为 `signal` 调用传入的任意 JSON 值（v1.3） |
@@ -294,6 +389,25 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 自动重试、手动重试与信号唤醒都会把最近 checkpoint 注入 `task.data["__checkpoint__"]`。
 - 等待唤醒是**可重入重放**：Handler 从最近 checkpoint 恢复后从头执行，`wait_for_signal` 命中已到达的信号时直接返回 payload 而不再次挂起。与自动重试同一约定——Handler 必须在挂起前保存 checkpoint，并保证重复执行不产生重复副作用。
 - `resume_from_checkpoint=True` 只作用于新的提交（`submit` / `create_pending_task`），与 `max_retries` 相互独立：前者决定首次执行前是否注入历史状态，后者只决定异常后的重试次数。
+- 单任务执行策略覆盖（v1.7）：`ttl` 原本就是逐任务字段，承担单任务超时；v1.7 增加
+  `max_retries` 与 `retry_delay` 的逐任务覆盖，未填写时继承全局配置。覆盖不改变等待、
+  限流、checkpoint 与取消语义，也不消耗额外重试预算。自动重试延迟公式不变：
+  `生效 retry_delay * retry_count`；`task.retry` 负载中的 `max_retries` 为生效值（覆盖或全局）。
+  `TaskPool` / `TaskScheduler` / `TaskEngine` 使用同一套校验：`max_retries` ≥ 0，
+  `retry_delay` ≥ 0，`ttl` > 0。
+- 结构化错误（v1.7）：终态失败任务在保留 `error`（人类可读文本）与 `failure_reason` 的
+  同时增加 `error_info`；重试中的中间异常不写入 `error_info`，仍以日志与 `task.retry`
+  事件呈现。重试入队时清空 `error_info`，下次失败重新生成。
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `code` | string | 稳定错误码，见第 13 节 |
+| `exception_type` | string | 异常类名；业务失败为 `""` |
+| `retryable` | bool | 该错误类别是否属于自动重试范围（即使本次已耗尽次数） |
+| `traceback` | string \| null | 截断堆栈；上限 `TaskPoolConfig.error_traceback_max_bytes`（默认 `4096`，`0` 关闭），超限追加 `...[truncated]` |
+
+- 旧消费者继续只读 `error` / `failure_reason`，`error_info` 为增量扩展；本地日志仍保留
+  完整堆栈。
 - 沙箱任务进入 `waiting` 时 Execution 置 `SUSPENDED` 并释放租约；signal 唤醒后恢复同一
   `execution_id`。自动/手动重试仍新建 Execution。
 
@@ -417,7 +531,28 @@ v1.8 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts �
 
 ---
 
-## 13. 实现检查清单
+## 13. v1.7 错误码
+
+任务级错误码写入 `Task.error_info.code`（仅终态失败任务）；API 级错误码以异常类型抛出。
+
+| 错误码 | 触发场景 | 位置 |
+| :--- | :--- | :--- |
+| `TASK_TIMEOUT` | 执行超过 `ttl` | `error_info` |
+| `WAITING_TIMEOUT` | 等待信号超时 | `error_info`；`failure_reason` 仍为 `waiting_timeout` |
+| `HANDLER_ERROR` | Handler 抛异常，重试耗尽 | `error_info` |
+| `BUSINESS_FAILURE` | `report_failure` 判定的业务失败 | `error_info` |
+| `EXECUTOR_ERROR` | 执行器异常终止（线程/进程崩溃） | `error_info` |
+| `IDEMPOTENCY_CONFLICT` | 同幂等键、不同提交参数 | `IdempotencyConflictError` |
+| `IDEMPOTENCY_KEY_INVALID` | 幂等键为空或超过 255 字符 | `InvalidTaskFieldError` |
+| `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `tags` / `metadata` 非法或超限 | `InvalidTaskFieldError` |
+| `QUERY_FIELD_UNSUPPORTED` | 查询未登记索引的 metadata 键 | `UnsupportedQueryError` |
+| `WAIT_ALL_TIMEOUT` | `wait_all` 超过共享截止时间 | `WaitAllTimeoutError` |
+
+- `retryable` 与错误码解耦：`HANDLER_ERROR` / `EXECUTOR_ERROR` 为 `true`，
+  `TASK_TIMEOUT` / `WAITING_TIMEOUT` / `BUSINESS_FAILURE` 为 `false`。
+- 错误码是稳定枚举，新增只追加；`error` / `failure_reason` 文本可本地化，错误码不可。
+
+## 14. 实现检查清单
 
 接入方（NeoFlow 或第三方）实现时逐项确认：
 
@@ -432,3 +567,8 @@ v1.8 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts �
 - [ ] 不依赖 Blackboard 传递跨服务数据（它只在单进程内有效）。
 - [ ] 恢复任务时尊重 `task.data["__checkpoint__"]` 与 `task.data["__signal__"]` 两个保留键。
 - [ ] 时间解析同时兼容带时区的 ISO 8601 与 epoch 秒两种形态。
+- [ ] 幂等提交：同键同参数返回原 `task_id`，同键不同参数按冲突处理；`request_digest` 按版本前缀兼容。
+- [ ] 查询只用承诺的索引字段；未登记索引的 metadata 键返回明确错误，不静默全表扫描。
+- [ ] 批量清理先查询 ID 再按 ID 删除，只删终态任务，单次有上限。
+- [ ] `wait_all` 使用共享截止时间，结果顺序与输入一致，不逐任务串行等待。
+- [ ] 失败分支优先读 `error_info.code`，`error` / `failure_reason` 文本仅作展示。

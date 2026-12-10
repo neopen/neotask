@@ -172,7 +172,8 @@ lease = await watchdog.start(key, ttl)
 ## 7. Fencing token（P1）
 
 - 已实现：Redis 锁值改为 `{owner}:{fence}`，`fence` 由全局
-  `INCR neotask:lock-fence` 生成，单调递增且不受单锁清理影响。
+  `INCR neotask:lock-fence` 生成，单调递增且不受单锁清理影响；
+  `INCR` 与 `SET NX` 合并为单个 Lua 脚本，获取锁只需一次往返。
 - `start_task` 时把 `fence` 写入任务记录；`complete_task` / `fail_task` /
   `prepare_retry` 的 CAS 同时校验 `status` 与 `lock_fence`。
 - 旧 fence 的终态写入被丢弃，worker 记录 `stale_fence`（不新增公开事件类型）；

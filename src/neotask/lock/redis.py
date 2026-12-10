@@ -44,16 +44,20 @@ class RedisLock(TaskLock):
     """Redis分布式锁 - 支持扫描和清理"""
 
     # Lua 脚本
+    #: 获取锁：fence 递增与 SET NX 合并为一次往返；SET 失败返回 0。
+    #: KEYS[1]=锁键，KEYS[2]=全局 fence 计数器；ARGV[1]=owner，ARGV[2]=ttl
     LUA_ACQUIRE = """
     local key = KEYS[1]
-    local token = ARGV[1]
+    local fence_key = KEYS[2]
+    local owner = ARGV[1]
     local ttl = tonumber(ARGV[2])
-    
+
+    local fence = redis.call('INCR', fence_key)
+    local token = owner .. ':' .. fence
     if redis.call('SET', key, token, 'NX', 'EX', ttl) then
-        return 1
-    else
-        return 0
+        return fence
     end
+    return 0
     """
 
     LUA_RELEASE = """
@@ -158,21 +162,18 @@ class RedisLock(TaskLock):
         client = await self._get_client()
         owner = str(uuid.uuid4())
         full_key = self._get_key(key)
-        # 每次获取都取新的单调 fence：即使锁键过期后被重建，后拿到的 token
-        # 一定大于先前持有者，供任务终态 CAS 拒绝过期写入
-        fence = await client.incr(FENCE_COUNTER_KEY)
-        token = f"{owner}:{fence}"
-
-        result = await client.set(
-            full_key,
-            token,
-            nx=True,
-            ex=ttl
+        # fence 递增与 SET NX 合并成一次 Lua 往返。每次获取都取新的单调
+        # fence：锁键过期重建后，后拿到的 token 一定大于先前持有者，
+        # 供任务终态 CAS 拒绝过期写入；SET 失败返回 0，本次 fence 作废。
+        script = client.register_script(self.LUA_ACQUIRE)
+        fence = await script(
+            keys=[full_key, FENCE_COUNTER_KEY],
+            args=[owner, ttl],
         )
 
-        if result:
+        if fence:
             # 存储 token 用于后续操作
-            self._owners[key] = token
+            self._owners[key] = f"{owner}:{fence}"
             return True
         return False
 

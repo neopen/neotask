@@ -178,6 +178,7 @@ failed  → pending   （手动重试）
 | `cost_tracking` | string | 成本明细 JSON 字符串，无则 `""` |
 | `queue_wait_ms` | float \| null | 排队耗时（`started_at - created_at`） |
 | `duration_ms` | float \| null | 执行耗时（`completed_at - started_at`） |
+| `lock_fence` | int \| null | 内部字段（v1.8）：本次执行的锁 fencing token；旧任务或未启用 fencing 为 `null`，调用方不应依赖其值 |
 
 `cost_tracking` 解析后字段：`{tokens_in, tokens_out, api_calls, currency}`（`currency` 可缺省）。
 
@@ -185,6 +186,23 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 `task_type` ≤ 64 字符，`batch_id` ≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
 重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串。字段可缺省，
 缺省取上表默认值；旧 SQLite 库启动时自动补列，旧任务按默认值读取。
+
+内部字段 `lock_fence`（v1.8）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
+锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验
+该值，不匹配时丢弃写入并记录 `stale_fence`。锁丢失（`lock_lost` /
+`lock_lost_uncertain`）不承诺 exactly-once，业务重试需自行幂等。
+
+锁相关失败原因（`failure_reason`）取值（v1.8）：
+
+- `lock_lost`：确认锁已被他人持有，本执行者中止，执行结果被丢弃；
+- `lock_lost_uncertain`：无法确认锁状态（续期预算耗尽/重取异常），同样丢弃结果；
+- `stale_fence`：终态写入因 fencing token 过期被拒。该原因只出现在日志、指标与
+  执行者自己的失败统计中，不写入任务记录——任务终态由当前 fence 持有者决定。
+
+锁可靠性计数器通过 `pool.get_metrics()["lock_metrics"]` 暴露：
+`renew_fail`（按 `transient|missing|mismatch`）、`regrab_total`、`lost_total`、
+`lost_uncertain_total`、`stale_fence_total`；Prometheus 导出为
+`neotask_lock_renew_fail_total{reason=...}` 等同名 counter。
 
 ---
 

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Optional, cast
 
+from neotask.common.constants import FailureReason
 from neotask.common.error_codes import (
     DEFAULT_TRACEBACK_MAX_BYTES,
     TaskErrorCode,
@@ -512,6 +513,7 @@ class WorkerPool:
             lock_key = f"task:{task_id}"
             lock_acquired = False
             lock_lost = False
+            lock_fence: Optional[int] = None
             watchdog = None
             lease: Optional[LockLease] = None
             group: Optional[str] = None
@@ -597,7 +599,11 @@ class WorkerPool:
                             watchdog = WatchDog(
                                 self._lock_manager, interval_ratio=0.3
                             )
-                            lease = await watchdog.start(lock_key, ttl=30)
+                            lease = await watchdog.start(
+                                lock_key, ttl=30, task_id=task_id
+                            )
+                        if self._lock_fencing():
+                            lock_fence = self._lock_manager.get_fence(lock_key)
                     except Exception as e:
                         error(
                             f"Failed to acquire lock for task {task_id}: {e}; re-queueing"
@@ -628,7 +634,9 @@ class WorkerPool:
                     return
 
                 try:
-                    success = await self._lifecycle.start_task(task_id, self._node_id)
+                    success = await self._lifecycle.start_task(
+                        task_id, self._node_id, lock_fence=lock_fence
+                    )
                 except Exception as exc:
                     # 存储暂时不可写（如 SQLite 跨进程写锁竞争）：任务已出队但尚未开始，
                     # 必须放回队列，否则该任务会永久停留在 PENDING 状态而无人执行。
@@ -652,14 +660,17 @@ class WorkerPool:
                     if recorder.triggered:
                         # 业务级失败：按登记原因收尾，不进入自动重试链路
                         await self._fail_business(
-                            task_id, recorder, worker_id, cost_recorder.payload() or None
+                            task_id, recorder, worker_id,
+                            cost_recorder.payload() or None,
+                            lock_fence=lock_fence,
                         )
                         return
 
                     # 标记完成（强制关闭时存储连接可能已断开，降级为告警而非未捕获异常）
                     try:
-                        await self._lifecycle.complete_task(
-                            task_id, result, cost=cost_recorder.payload() or None
+                        completed = await self._lifecycle.complete_task(
+                            task_id, result, cost=cost_recorder.payload() or None,
+                            lock_fence=lock_fence,
                         )
                     except Exception as save_err:
                         warning(
@@ -670,18 +681,25 @@ class WorkerPool:
                         # 永远停在 RUNNING：尽力改为 FAILED 并带上原因，唤醒等待方。
                         try:
                             await self._lifecycle.fail_task(
-                                task_id, f"Failed to persist task result: {save_err}"
+                                task_id,
+                                f"Failed to persist task result: {save_err}",
+                                lock_fence=lock_fence,
                             )
                         except Exception as fail_err:
                             debug(
                                 f"Failed to mark task {task_id} as FAILED after "
                                 f"completion persistence error: {fail_err}"
                             )
+                        completed = False
 
-                    # 更新统计
-                    self._worker_stats[worker_id].completed_tasks += 1
-                    if is_debug_enabled():
-                        debug(f"Worker {worker_id} completed task {task_id}")
+                    if completed:
+                        # 更新统计
+                        self._worker_stats[worker_id].completed_tasks += 1
+                        if is_debug_enabled():
+                            debug(f"Worker {worker_id} completed task {task_id}")
+                    else:
+                        # 写入被拒：任务已由更新的执行者接管，本执行者的结果丢弃
+                        await self._note_rejected_write(task_id, lock_fence)
 
                 except LockLostError as lock_exc:
                     # 锁已丢失：执行结果不可信，不写终态/不投递 completed 事件，
@@ -692,6 +710,7 @@ class WorkerPool:
                         task_id, str(lock_exc), current_retry, worker_id,
                         cost_recorder.payload() or None,
                         failure_reason=lock_exc.reason,
+                        lock_fence=lock_fence,
                     )
 
                 except asyncio.CancelledError:
@@ -730,6 +749,7 @@ class WorkerPool:
                             retryable=False,
                             max_traceback_bytes=self._error_traceback_max_bytes,
                         ),
+                        lock_fence=lock_fence,
                     )
 
                 except Exception as e:
@@ -744,6 +764,7 @@ class WorkerPool:
                             retryable=True,
                             max_traceback_bytes=self._error_traceback_max_bytes,
                         ),
+                        lock_fence=lock_fence,
                     )
 
                 except BaseException as e:
@@ -762,6 +783,7 @@ class WorkerPool:
                             retryable=True,
                             max_traceback_bytes=self._error_traceback_max_bytes,
                         ),
+                        lock_fence=lock_fence,
                     )
 
             finally:
@@ -801,6 +823,7 @@ class WorkerPool:
             recorder: BusinessFailure,
             worker_id: int,
             cost: Optional[Dict[str, Any]] = None,
+            lock_fence: Optional[int] = None,
     ) -> None:
         """按业务登记的原因终结任务：状态为 FAILED，不消耗重试预算
 
@@ -813,6 +836,7 @@ class WorkerPool:
             recorder: 本次执行的失败登记器
             worker_id: 处理该任务的 worker 编号
             cost: 本次执行已上报的成本明细
+            lock_fence: 本执行者持有的 fencing token
         """
         error_msg = recorder.message
         warning(f"Task {task_id} reported business failure: {error_msg}")
@@ -826,6 +850,7 @@ class WorkerPool:
                     TaskErrorCode.BUSINESS_FAILURE,
                     retryable=False,
                 ),
+                lock_fence=lock_fence,
             )
         except Exception as save_err:
             warning(
@@ -841,6 +866,28 @@ class WorkerPool:
             return False
         capabilities = getattr(lock, "capabilities", None)
         return bool(getattr(capabilities, "renewable", False))
+
+    async def _note_rejected_write(
+            self, task_id: str, lock_fence: Optional[int]
+    ) -> None:
+        """终态写入被拒时记录原因，并统计过期 fence 丢弃次数。"""
+        reason = self._lifecycle.pop_conflict_reason(task_id)
+        if reason == FailureReason.STALE_FENCE:
+            metrics = getattr(self._lock_manager, "metrics", None)
+            if metrics is not None:
+                metrics.record_stale_fence()
+            warning(
+                f"Task {task_id} result discarded: stale_fence "
+                f"(fence={lock_fence})"
+            )
+
+    def _lock_fencing(self) -> bool:
+        """锁是否提供 fencing token；不支持时终态写入不带 fence 校验。"""
+        lock = self._lock_manager
+        if lock is None:
+            return False
+        capabilities = getattr(lock, "capabilities", None)
+        return bool(getattr(capabilities, "fencing", False))
 
     async def _execute_with_lease(
             self,
@@ -987,8 +1034,13 @@ class WorkerPool:
             cost: Optional[Dict[str, Any]] = None,
             error_info: Optional[Dict[str, Any]] = None,
             failure_reason: Optional[str] = None,
+            lock_fence: Optional[int] = None,
     ) -> None:
-        """处理任务失败和重试（重试策略优先采用任务级覆盖）"""
+        """处理任务失败和重试（重试策略优先采用任务级覆盖）
+
+        ``lock_fence`` 为本执行者持有的 fencing token：锁已被新执行者接管时，
+        重试重置与终态写入都会被 CAS 拒绝，旧执行者不会复活或覆盖任务。
+        """
         # 重新获取最新任务状态
         task = await self._lifecycle.get_task(task_id)
         if not task:
@@ -1021,7 +1073,10 @@ class WorkerPool:
             if not await self._lifecycle.prepare_retry(
                     task_id, new_retry_count, error_msg,
                     max_retries=max_retries,
+                    lock_fence=lock_fence,
+                    failure_reason=failure_reason,
             ):
+                await self._note_rejected_write(task_id, lock_fence)
                 warning(
                     f"Task {task_id} cannot be retried: "
                     "status changed by another executor"
@@ -1039,10 +1094,12 @@ class WorkerPool:
                 failed = await self._lifecycle.fail_task(
                     task_id, err, allow_pending=True, cost=cost,
                     error_info=error_info, failure_reason=failure_reason,
+                    lock_fence=lock_fence,
                 )
                 if not failed:
                     # CAS 失败说明任务已被其它执行者终结（成功或已投递死信），
                     # 这里再计数并投递会产生重复死信与统计漂移
+                    await self._note_rejected_write(task_id, lock_fence)
                     warning(
                         f"Task {task_id} already finalized by another executor, "
                         "skip dead letter"
@@ -1055,7 +1112,11 @@ class WorkerPool:
                     failed_task,
                     DeadLetterReason.MAX_RETRIES,
                     err,
-                    metadata={"node_id": self._node_id, "worker_id": worker_id}
+                    metadata={
+                        "node_id": self._node_id,
+                        "worker_id": worker_id,
+                        "failure_reason": failure_reason,
+                    }
                 )
                 return
 
@@ -1066,9 +1127,10 @@ class WorkerPool:
             debug(f"Task {task_id} exceeded max retries ({max_retries}), marking as FAILED")
             failed = await self._lifecycle.fail_task(
                 task_id, error_msg, cost=cost, error_info=error_info,
-                failure_reason=failure_reason,
+                failure_reason=failure_reason, lock_fence=lock_fence,
             )
             if not failed:
+                await self._note_rejected_write(task_id, lock_fence)
                 warning(
                     f"Task {task_id} already finalized by another executor, "
                     "skip dead letter"
@@ -1080,7 +1142,11 @@ class WorkerPool:
                 failed_task,
                 DeadLetterReason.MAX_RETRIES,
                 error_msg,
-                metadata={"node_id": self._node_id, "worker_id": worker_id}
+                metadata={
+                    "node_id": self._node_id,
+                    "worker_id": worker_id,
+                    "failure_reason": failure_reason,
+                }
             )
 
     # ========== 预取器管理方法 ==========

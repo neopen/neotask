@@ -15,11 +15,13 @@ from unittest.mock import Mock, AsyncMock
 
 import pytest
 
+from neotask.common.constants import FailureReason
 from neotask.core.heartbeat import HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
 from neotask.lock.base import LockCapabilities
+from neotask.lock.metrics import LockMetrics
 from neotask.lock.watchdog import LeaseState, LockLease
 from neotask.models.task import Task, TaskStatus, TaskPriority
 from neotask.queue.queue_scheduler import QueueScheduler
@@ -862,7 +864,7 @@ class TestExecuteTaskResourceCleanup:
                 self.stopped = []
                 created.append(self)
 
-            async def start(self, key, ttl):
+            async def start(self, key, ttl, task_id=None):
                 self.key = key
 
             async def stop(self, key):
@@ -904,7 +906,7 @@ class TestExecuteTaskResourceCleanup:
             def __init__(self, lock, interval_ratio=0.3):
                 pass
 
-            async def start(self, key, ttl):
+            async def start(self, key, ttl, task_id=None):
                 raise RuntimeError("watchdog start failed")
 
             async def stop(self, key):
@@ -1046,7 +1048,7 @@ class TestLockLeaseExecution:
             def __init__(self, lock, interval_ratio=0.3):
                 pass
 
-            async def start(self, key, ttl):
+            async def start(self, key, ttl, task_id=None):
                 lease = LockLease(key=key, ttl=ttl, lost_event=asyncio.Event())
 
                 async def lose():
@@ -1090,3 +1092,82 @@ class TestLockLeaseExecution:
         stats = pool._worker_stats[0]
         assert stats.active_tasks == 0
         assert stats.is_busy is False
+
+    @pytest.mark.asyncio
+    async def test_fencing_lock_passes_fence_to_lifecycle(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        class NoopWatchDog:
+            def __init__(self, lock, interval_ratio=0.3):
+                pass
+
+            async def start(self, key, ttl, task_id=None):
+                return LockLease(key=key, ttl=ttl, lost_event=asyncio.Event())
+
+            async def stop(self, key):
+                pass
+
+        monkeypatch.setattr("neotask.lock.watchdog.WatchDog", NoopWatchDog)
+        mock_executor.execute_with_progress = AsyncMock(return_value={"ok": True})
+
+        lock_manager = Mock()
+        lock_manager.capabilities = LockCapabilities(
+            renewable=True, fencing=True
+        )
+        lock_manager.acquire = AsyncMock(return_value=True)
+        lock_manager.release = AsyncMock(return_value=True)
+        lock_manager.get_fence = Mock(return_value=9)
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle, lock_manager,
+        )
+
+        await pool._execute_task(0, "test_task")
+
+        assert mock_lifecycle.start_task.await_args.kwargs["lock_fence"] == 9
+        assert mock_lifecycle.complete_task.await_args.kwargs["lock_fence"] == 9
+
+    @pytest.mark.asyncio
+    async def test_stale_fence_write_is_counted_and_not_completed(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        class NoopWatchDog:
+            def __init__(self, lock, interval_ratio=0.3):
+                pass
+
+            async def start(self, key, ttl, task_id=None):
+                return LockLease(key=key, ttl=ttl, lost_event=asyncio.Event())
+
+            async def stop(self, key):
+                pass
+
+        monkeypatch.setattr("neotask.lock.watchdog.WatchDog", NoopWatchDog)
+        mock_executor.execute_with_progress = AsyncMock(return_value={"ok": True})
+        mock_lifecycle.complete_task = AsyncMock(return_value=False)
+        mock_lifecycle.pop_conflict_reason = Mock(
+            return_value=FailureReason.STALE_FENCE
+        )
+
+        lock_metrics = LockMetrics()
+        lock_manager = Mock()
+        lock_manager.capabilities = LockCapabilities(
+            renewable=True, fencing=True
+        )
+        lock_manager.acquire = AsyncMock(return_value=True)
+        lock_manager.release = AsyncMock(return_value=True)
+        lock_manager.get_fence = Mock(return_value=9)
+        lock_manager.metrics = lock_metrics
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle, lock_manager,
+        )
+
+        await pool._execute_task(0, "test_task")
+
+        assert lock_metrics.snapshot()["stale_fence_total"] == 1
+        # 写入被拒时不计入完成数：结果已丢弃，任务由新执行者收尾
+        assert pool._worker_stats[0].completed_tasks == 0

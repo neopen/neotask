@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Optional
 
+from neotask.common.constants import FailureReason
 from neotask.common.logger import debug, error, warning
 from neotask.lock.base import ExtendResult, TaskLock
 
@@ -36,9 +37,9 @@ class LockLostError(Exception):
         self.key = key
         self.state = state
         self.reason = (
-            "lock_lost_uncertain"
+            FailureReason.LOCK_LOST_UNCERTAIN
             if state is LeaseState.LOST_UNCERTAIN
-            else "lock_lost"
+            else FailureReason.LOCK_LOST
         )
         super().__init__(f"lock lease lost for {key}: {self.reason}")
 
@@ -50,10 +51,13 @@ class LockLease:
     key: str
     ttl: int
     lost_event: asyncio.Event
+    task_id: Optional[str] = None
     state: LeaseState = LeaseState.HELD
     reason: Optional[str] = None
     renew_count: int = 0
     regrab_count: int = 0
+    #: 续期失败次数（含瞬时异常与键缺失/持有者变化）
+    renew_fail_count: int = 0
 
     @property
     def is_held(self) -> bool:
@@ -106,12 +110,15 @@ class WatchDog:
         self._leases: Dict[str, LockLease] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
 
-    async def start(self, key: str, ttl: int) -> LockLease:
+    async def start(
+            self, key: str, ttl: int, task_id: Optional[str] = None
+    ) -> LockLease:
         """启动看门狗并返回租约句柄
 
         Args:
             key: 锁的键名
             ttl: 锁的生存时间（秒）
+            task_id: 关联的任务 ID，仅用于日志定位
 
         Returns:
             可等待 ``lost_event``、读取 ``state`` 的租约句柄
@@ -127,7 +134,9 @@ class WatchDog:
             debug(f"Watchdog already running for key: {key}")
             return existing
 
-        lease = LockLease(key=key, ttl=ttl, lost_event=asyncio.Event())
+        lease = LockLease(
+            key=key, ttl=ttl, lost_event=asyncio.Event(), task_id=task_id
+        )
         self._leases[key] = lease
         interval = max(0.5, ttl * self._interval_ratio)
         self._tasks[key] = asyncio.create_task(
@@ -181,6 +190,8 @@ class WatchDog:
         try:
             status = await self._lock.extend_status(lease.key, lease.ttl)
         except Exception as exc:
+            lease.renew_fail_count += 1
+            self._record_renew_fail("transient")
             return await self._retry_with_grace(lease, exc)
 
         return await self._apply_status(lease, status)
@@ -198,10 +209,14 @@ class WatchDog:
             return True
 
         if status is ExtendResult.MISMATCH:
+            lease.renew_fail_count += 1
+            self._record_renew_fail("mismatch")
             self._mark_lost(lease, LeaseState.LOST, "owner-mismatch")
             return False
 
         # MISSING：键已过期且无人持有，允许用原 owner 安全重取
+        lease.renew_fail_count += 1
+        self._record_renew_fail("missing")
         try:
             regrabbed = await self._lock.regrab(lease.key, lease.ttl)
         except Exception as exc:
@@ -209,6 +224,7 @@ class WatchDog:
             return False
         if regrabbed:
             lease.regrab_count += 1
+            self._record_regrab()
             warning(
                 f"Watchdog re-acquired expired lock for key: {lease.key}"
             )
@@ -220,10 +236,7 @@ class WatchDog:
             self, lease: LockLease, exc: Exception
     ) -> bool:
         """瞬时异常在剩余 TTL 预算内退避重试。"""
-        warning(
-            f"Watchdog renewal failed for key {lease.key}: {exc}; "
-            f"retrying within ttl budget"
-        )
+        await self._log_renew_failure(lease, exc)
         safety_margin = max(1.0, lease.ttl * self._safety_margin_ratio)
         budget = max(0.0, lease.ttl - safety_margin)
         started = time.monotonic()
@@ -244,7 +257,9 @@ class WatchDog:
             try:
                 status = await self._lock.extend_status(lease.key, lease.ttl)
             except Exception as retry_exc:
-                warning(
+                lease.renew_fail_count += 1
+                self._record_renew_fail("transient")
+                debug(
                     f"Watchdog retry failed for key {lease.key}: {retry_exc}"
                 )
                 continue
@@ -255,14 +270,63 @@ class WatchDog:
         )
         return False
 
+    async def _log_renew_failure(
+            self, lease: LockLease, exc: Exception
+    ) -> None:
+        """续期失败日志：首次 warning 带定位信息，后续降为 debug 避免刷屏。"""
+        if lease.renew_fail_count > 1:
+            debug(
+                f"Watchdog renewal failed for key {lease.key}: {exc}"
+            )
+            return
+        remaining = await self._remaining_ttl(lease)
+        task_part = (
+            f" task {lease.task_id}" if lease.task_id else ""
+        )
+        ttl_part = (
+            f", remaining ttl {remaining}s" if remaining is not None else ""
+        )
+        warning(
+            f"Watchdog renewal failed for{task_part} key {lease.key}: {exc}"
+            f"{ttl_part}; retrying within ttl budget"
+        )
+
+    async def _remaining_ttl(self, lease: LockLease) -> Optional[int]:
+        """查询锁键剩余 TTL；后端不支持时返回 None。"""
+        getter = getattr(self._lock, "get_remaining_ttl", None)
+        if getter is None:
+            return None
+        try:
+            return await getter(lease.key)
+        except Exception:
+            return None
+
+    def _record_renew_fail(self, reason: str) -> None:
+        """续期失败计数；自定义锁未实现指标时静默跳过。"""
+        metrics = getattr(self._lock, "metrics", None)
+        if metrics is not None:
+            metrics.record_renew_fail(reason)
+
+    def _record_regrab(self) -> None:
+        """安全重取计数。"""
+        metrics = getattr(self._lock, "metrics", None)
+        if metrics is not None:
+            metrics.record_regrab()
+
     def _mark_lost(
             self, lease: LockLease, state: LeaseState, reason: str
     ) -> None:
         """标记租约失效并唤醒执行方的竞速等待。"""
+        if not lease.is_held:
+            return
         lease.state = state
         lease.reason = reason
         lease.lost_event.set()
-        error(f"Watchdog lost lock for key {lease.key}: {reason}")
+        metrics = getattr(self._lock, "metrics", None)
+        if metrics is not None:
+            metrics.record_lost(state is LeaseState.LOST_UNCERTAIN)
+        task_part = f" task {lease.task_id}" if lease.task_id else ""
+        error(f"Watchdog lost lock for{task_part} key {lease.key}: {reason}")
 
     def is_running(self, key: str) -> bool:
         """检查看门狗是否在运行

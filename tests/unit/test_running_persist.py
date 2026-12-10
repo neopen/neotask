@@ -31,10 +31,13 @@ class CountingTaskRepository(MemoryTaskRepository):
         self.saved_fields.append(tuple(fields))
         return await super().save_fields(task, fields, events=events)
 
-    async def save_fields_if_status(self, task, fields, expected, *, events=()):
+    async def save_fields_if_status(
+            self, task, fields, expected, *, events=(), expected_fence=None,
+    ):
         self.saved_fields.append(tuple(fields))
         return await super().save_fields_if_status(
-            task, fields, expected, events=events
+            task, fields, expected, events=events,
+            expected_fence=expected_fence,
         )
 
 
@@ -60,9 +63,14 @@ def _block_first_running_write(repo, monkeypatch):
             started.set()
             await release.wait()
 
-    async def blocked_save(task, fields, expected, *, events=()):
+    async def blocked_save(
+            task, fields, expected, *, events=(), expected_fence=None,
+    ):
         await wait_if_first(task)
-        return await original_save(task, fields, expected, events=events)
+        return await original_save(
+            task, fields, expected, events=events,
+            expected_fence=expected_fence,
+        )
 
     async def blocked_claim(task):
         await wait_if_first(task)

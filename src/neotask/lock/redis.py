@@ -36,6 +36,9 @@ from neotask.lock.base import ExtendResult, LockCapabilities, TaskLock
 #: 默认锁键前缀：统一根前缀 + lock:，即实际键形如 ``neotask:lock:task:<id>``
 DEFAULT_KEY_PREFIX = f"{REDIS_KEY_PREFIX}lock:"
 
+#: 全局单调 fence 计数器键；刻意不在 ``lock:`` 前缀下，避免被僵尸锁扫描清理
+FENCE_COUNTER_KEY = f"{REDIS_KEY_PREFIX}lock-fence"
+
 
 class RedisLock(TaskLock):
     """Redis分布式锁 - 支持扫描和清理"""
@@ -43,10 +46,10 @@ class RedisLock(TaskLock):
     # Lua 脚本
     LUA_ACQUIRE = """
     local key = KEYS[1]
-    local owner = ARGV[1]
+    local token = ARGV[1]
     local ttl = tonumber(ARGV[2])
     
-    if redis.call('SET', key, owner, 'NX', 'EX', ttl) then
+    if redis.call('SET', key, token, 'NX', 'EX', ttl) then
         return 1
     else
         return 0
@@ -55,10 +58,10 @@ class RedisLock(TaskLock):
 
     LUA_RELEASE = """
     local key = KEYS[1]
-    local owner = ARGV[1]
+    local token = ARGV[1]
     
     local current = redis.call('GET', key)
-    if current == owner then
+    if current == token then
         return redis.call('DEL', key)
     else
         return 0
@@ -67,14 +70,14 @@ class RedisLock(TaskLock):
 
     LUA_EXTEND = """
     local key = KEYS[1]
-    local owner = ARGV[1]
+    local token = ARGV[1]
     local ttl = tonumber(ARGV[2])
 
     local current = redis.call('GET', key)
     if not current then
         return -1
     end
-    if current == owner then
+    if current == token then
         return redis.call('EXPIRE', key, ttl)
     end
     return 0
@@ -106,8 +109,8 @@ class RedisLock(TaskLock):
         self._key_prefix = key_prefix or DEFAULT_KEY_PREFIX
         # loop 安全客户端：命令统一在专用事件循环执行，避免跨 loop 冲突
         self._client: Optional[Any] = None
-        # 一个锁实例可以同时持有多个锁，逐个记录各自的 owner token
-        self._owners: Dict[str, str] = {}  # key -> owner 映射
+        # 一个锁实例可以同时持有多个锁；值为 ``{owner}:{fence}`` 的锁 token
+        self._owners: Dict[str, str] = {}  # key -> token 映射
 
 
     async def _get_client(self) -> Any:
@@ -128,10 +131,17 @@ class RedisLock(TaskLock):
 
     @property
     def capabilities(self) -> LockCapabilities:
-        """Redis 锁可续期、跨进程生效；fencing 在 P1 开启。"""
+        """Redis 锁可续期、跨进程生效，并提供单调 fencing token。"""
         return LockCapabilities(
-            renewable=True, fencing=False, cross_process=True
+            renewable=True, fencing=True, cross_process=True
         )
+
+    def get_fence(self, key: str) -> Optional[int]:
+        """解析本地记录的 token 中的 fence；未持有时返回 None。"""
+        token = self._owners.get(key)
+        if not token or ":" not in token:
+            return None
+        return int(token.rsplit(":", 1)[1])
 
     async def acquire(self, key: str, ttl: Optional[int] = 30) -> bool:
         """获取锁
@@ -148,17 +158,21 @@ class RedisLock(TaskLock):
         client = await self._get_client()
         owner = str(uuid.uuid4())
         full_key = self._get_key(key)
+        # 每次获取都取新的单调 fence：即使锁键过期后被重建，后拿到的 token
+        # 一定大于先前持有者，供任务终态 CAS 拒绝过期写入
+        fence = await client.incr(FENCE_COUNTER_KEY)
+        token = f"{owner}:{fence}"
 
         result = await client.set(
             full_key,
-            owner,
+            token,
             nx=True,
             ex=ttl
         )
 
         if result:
-            # 存储 owner 用于后续操作
-            self._owners[key] = owner
+            # 存储 token 用于后续操作
+            self._owners[key] = token
             return True
         return False
 
@@ -229,6 +243,14 @@ class RedisLock(TaskLock):
             self._get_key(key), owner, nx=True, ex=ttl
         )
         return bool(result)
+
+    async def get_remaining_ttl(self, key: str) -> Optional[int]:
+        """锁键的剩余 TTL（秒）；键不存在返回 None。"""
+        client = await self._get_client()
+        ttl = await client.ttl(self._get_key(key))
+        if ttl is None or ttl < 0:
+            return None
+        return int(ttl)
 
     async def is_locked(self, key: str) -> bool:
         """检查锁是否被持有"""
@@ -371,8 +393,12 @@ class RedisLock(TaskLock):
 
         cleaned = 0
         for full_key in keys:
-            current_owner = await client.get(full_key)
-            if current_owner == owner:
+            current = await client.get(full_key)
+            # 锁值形如 ``{owner}:{fence}``；同时接受完整 token 或裸 owner
+            if current and (
+                    current == owner
+                    or current.split(":", 1)[0] == owner
+            ):
                 await client.delete(full_key)
                 cleaned += 1
 

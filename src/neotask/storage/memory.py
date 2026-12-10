@@ -216,6 +216,7 @@ class MemoryTaskRepository(TaskRepository):
             stored.node_id = task.node_id
             stored.started_at = task.started_at
             stored.queue_wait_ms = task.queue_wait_ms
+            stored.lock_fence = task.lock_fence
             self._start_claims.pop(task.task_id, None)
             self._tasks[task.task_id] = stored.clone()
             return True
@@ -248,13 +249,24 @@ class MemoryTaskRepository(TaskRepository):
             expected,
             *,
             events: Sequence[EventDraft] = (),
+            expected_fence: Optional[int] = None,
     ) -> bool:
-        """状态 CAS：在锁内比较当前状态，只合并请求字段"""
+        """状态 CAS：在锁内比较当前状态，只合并请求字段
+
+        ``expected_fence`` 给出时同时比较存储中的 fence，拒绝过期执行者的
+        终态写入；存储为 None（旧数据或尚未落库 fence）时不做比较。
+        """
         expected_value = self._status_value(expected)
         field_names = tuple(fields)
         with self._lock:
             stored = self._tasks.get(task.task_id)
             if stored is None or stored.status.value != expected_value:
+                return False
+            if (
+                    expected_fence is not None
+                    and stored.lock_fence is not None
+                    and stored.lock_fence != expected_fence
+            ):
                 return False
             await self._append_events_locked(events)
             for field in field_names:

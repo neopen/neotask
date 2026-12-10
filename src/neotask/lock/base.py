@@ -11,11 +11,17 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import threading
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, AsyncGenerator, Dict, List, Optional
+
+from neotask.lock.metrics import LockMetrics
+
+#: 锁实例的惰性指标容器创建锁；避免子类遗漏 ``super().__init__()`` 时崩溃
+_METRICS_INIT_LOCK = threading.Lock()
 
 
 class ExtendResult(Enum):
@@ -70,6 +76,26 @@ class TaskLock(ABC):
     async def regrab(self, key: str, ttl: int) -> bool:
         """键意外缺失时以原持有者身份安全重取；默认不支持。"""
         return False
+
+    def get_fence(self, key: str) -> Optional[int]:
+        """当前持有的 fencing token；不支持 fencing 的锁返回 None。"""
+        return None
+
+    @property
+    def metrics(self) -> LockMetrics:
+        """锁可靠性计数器；同一把锁的所有执行者共享。"""
+        metrics = getattr(self, "_metrics", None)
+        if metrics is None:
+            with _METRICS_INIT_LOCK:
+                metrics = getattr(self, "_metrics", None)
+                if metrics is None:
+                    metrics = LockMetrics()
+                    self._metrics = metrics
+        return metrics
+
+    async def get_remaining_ttl(self, key: str) -> Optional[int]:
+        """锁键的剩余 TTL（秒）；不支持或不可查询时返回 None。"""
+        return None
 
     @abstractmethod
     async def is_locked(self, key: str) -> bool:

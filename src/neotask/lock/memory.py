@@ -89,6 +89,14 @@ class MemoryLock(TaskLock):
             self._expire_times[key] = now + ttl
             return True
 
+    async def get_remaining_ttl(self, key: str) -> Optional[int]:
+        """锁键的剩余 TTL（秒）；持有至 release 时返回 None。"""
+        with self._lock:
+            expire_time = self._expire_times.get(key)
+            if expire_time is None or math.isinf(expire_time):
+                return None
+            return max(0, int(expire_time - time.time()))
+
     async def is_locked(self, key: str) -> bool:
         """检查锁是否被持有（已过期的锁视为未持有）"""
         now = time.time()

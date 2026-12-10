@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.7.0](https://github.com/neopen/neotask/compare/v1.6.0...v1.7.0) (2026-12-09)
+
+
+### ✨ Features (新功能)
+
+* v1.7.0 幂等提交与结构化任务能力 ([#81](https://github.com/neopen/neotask/issues/81)) ([8be0378](https://github.com/neopen/neotask/commit/8be03787aa2f4d092d25ed6576f4d544458ab30a))
+
 ## [1.6.0](https://github.com/neopen/neotask/compare/v1.5.1...v1.6.0) (2026-12-08)
 
 

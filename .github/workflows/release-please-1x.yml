@@ -1,0 +1,24 @@
+name: release-please (1.x maintenance)  # 1.x 维护线：只产出补丁版本
+
+on:
+  push:
+    branches:
+      - releases/release_1.x  # 仅维护线触发，避免与 main 的 2.x 发布互相干扰
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Run Release Please
+        uses: googleapis/release-please-action@v4
+        with:
+          # Release PR 必须回到维护线，不能落到默认分支 main
+          target-branch: releases/release_1.x
+          config-file: .github/release-please-config.json
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          manifest-file: .github/.release-please-manifest.json

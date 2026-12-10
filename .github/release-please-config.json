@@ -5,6 +5,7 @@
       "release-type": "python",
       "package-name": "neotask",
       "default-bump-level": "patch",
+      "versioning": "always-bump-patch",
       "include-component-in-tag": false,
 
       "changelog-sections": [

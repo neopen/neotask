@@ -2,10 +2,10 @@ name: CI Checks
 
 on:
   push:
-    branches: ["main", "dev"]
+    branches: ["main", "dev", "releases/release_1.x"]
 
   pull_request:
-    branches: ["main", "dev"]
+    branches: ["main", "dev", "releases/release_1.x"]
 
 permissions:
   contents: read

@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover
     HAS_REDIS = False
 
 from neotask.common.constants import REDIS_KEY_PREFIX
-from neotask.lock.base import TaskLock
+from neotask.lock.base import ExtendResult, LockCapabilities, TaskLock
 
 #: 默认锁键前缀：统一根前缀 + lock:，即实际键形如 ``neotask:lock:task:<id>``
 DEFAULT_KEY_PREFIX = f"{REDIS_KEY_PREFIX}lock:"
@@ -69,13 +69,15 @@ class RedisLock(TaskLock):
     local key = KEYS[1]
     local owner = ARGV[1]
     local ttl = tonumber(ARGV[2])
-    
+
     local current = redis.call('GET', key)
+    if not current then
+        return -1
+    end
     if current == owner then
         return redis.call('EXPIRE', key, ttl)
-    else
-        return 0
     end
+    return 0
     """
 
     LUA_GET_INFO = """
@@ -124,16 +126,25 @@ class RedisLock(TaskLock):
         """获取完整的键名"""
         return f"{self._key_prefix}{key}"
 
-    async def acquire(self, key: str, ttl: int = 30) -> bool:
+    @property
+    def capabilities(self) -> LockCapabilities:
+        """Redis 锁可续期、跨进程生效；fencing 在 P1 开启。"""
+        return LockCapabilities(
+            renewable=True, fencing=False, cross_process=True
+        )
+
+    async def acquire(self, key: str, ttl: Optional[int] = 30) -> bool:
         """获取锁
 
         Args:
             key: 锁的键名
-            ttl: 锁的生存时间（秒）
+            ttl: 锁的生存时间（秒）；Redis 锁必须显式过期
 
         Returns:
             是否成功获取锁
         """
+        if ttl is None:
+            raise ValueError("redis lock requires a finite ttl")
         client = await self._get_client()
         owner = str(uuid.uuid4())
         full_key = self._get_key(key)
@@ -187,18 +198,37 @@ class RedisLock(TaskLock):
         只有本实例仍是该锁的持有者时才续期。多把锁各自使用自己的 owner token，
         因此同时持有多个锁时不会互相干扰。
         """
+        return await self.extend_status(key, ttl) is ExtendResult.RENEWED
+
+    async def extend_status(self, key: str, ttl: int = 30) -> ExtendResult:
+        """带原因的续期：1 成功、0 持有者变化、-1 键已缺失。"""
         client = await self._get_client()
         full_key = self._get_key(key)
 
         # 取出该锁对应的 owner（不存在的 key 说明本实例并未持有）
         owner = self._owners.get(key)
         if not owner:
-            return False
+            return ExtendResult.MISMATCH
 
         # 比较并续期，避免与已接管该锁的其他实例竞争（GET+EXPIRE 非原子）
         script = client.register_script(self.LUA_EXTEND)
         result = await script(keys=[full_key], args=[owner, ttl])
-        return result == 1
+        if result == 1:
+            return ExtendResult.RENEWED
+        if result == -1:
+            return ExtendResult.MISSING
+        return ExtendResult.MISMATCH
+
+    async def regrab(self, key: str, ttl: int) -> bool:
+        """键已过期且无人持有时，用原 owner 以 SET NX 安全重取。"""
+        client = await self._get_client()
+        owner = self._owners.get(key)
+        if not owner:
+            return False
+        result = await client.set(
+            self._get_key(key), owner, nx=True, ex=ttl
+        )
+        return bool(result)
 
     async def is_locked(self, key: str) -> bool:
         """检查锁是否被持有"""

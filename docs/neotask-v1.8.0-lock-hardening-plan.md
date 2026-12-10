@@ -1,9 +1,19 @@
 # NeoTask v1.8.0 锁可靠性加固实施计划（候选并行子项）
 
-> 状态：规划中，尚未实现
+> 状态：P0 已实现（未发布），P1/P2 规划中
 > 版本归属：候选 v1.8 并行子项，是否独立成 patch / minor 由发布时确认
 > 范围来源：2026-12-06 用户反馈与代码审计
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)
+
+## 0. 实施进度（2026-12-10）
+
+- P0 已完成：`LockCapabilities` 能力声明；内存锁 worker 路径按 `ttl=None`
+  持有至 release 且不启动 WatchDog；Redis `extend_status` 区分缺失（-1）与
+  持有者变化（0）；瞬时异常在剩余 TTL 预算内退避重试；租约 `lost_event`；
+  worker 锁丢失中止执行并按 `lock_lost` / `lock_lost_uncertain` 失败。
+- 测试：新增 `tests/unit/test_lock_hardening.py` 与 worker 租约用例；
+  全量 `pytest tests/` 1533 passed / 21 skipped。
+- 未开始：P1 fencing token；P2 指标、日志与执行契约文档补充。
 
 本计划只加固现有进程内 / Redis 任务锁的续期、丢失处理与提交防护，不新增跨节点任务认领、
 消费者组或控制面能力，不改变 NeoTask 单节点执行边界。

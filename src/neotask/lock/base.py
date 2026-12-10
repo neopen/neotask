@@ -13,15 +13,39 @@ See LICENSE File For Details.
 import asyncio
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
-from typing import Optional, AsyncGenerator, List, Dict, Any
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, AsyncGenerator, Dict, List, Optional
+
+
+class ExtendResult(Enum):
+    """锁续期结果：区分键缺失与持有者变化，决定能否安全重取。"""
+
+    RENEWED = "renewed"
+    MISSING = "missing"
+    MISMATCH = "mismatch"
+
+
+@dataclass(frozen=True)
+class LockCapabilities:
+    """锁能力声明，调用方据此决定是否续期与如何收尾。"""
+
+    renewable: bool = False
+    fencing: bool = False
+    cross_process: bool = False
 
 
 class TaskLock(ABC):
     """分布式锁抽象接口。"""
 
+    @property
+    def capabilities(self) -> LockCapabilities:
+        """锁能力声明；默认按不可续期、无 fence、进程内处理。"""
+        return LockCapabilities()
+
     @abstractmethod
-    async def acquire(self, key: str, ttl: int = 30) -> bool:
-        """获取锁。"""
+    async def acquire(self, key: str, ttl: Optional[int] = 30) -> bool:
+        """获取锁；``ttl=None`` 表示持有至显式释放（仅内存锁支持）。"""
         pass
 
     @abstractmethod
@@ -33,6 +57,19 @@ class TaskLock(ABC):
     async def extend(self, key: str, ttl: int = 30) -> bool:
         """延长锁的生存时间。"""
         pass
+
+    async def extend_status(self, key: str, ttl: int = 30) -> ExtendResult:
+        """带原因的续期，供看门狗区分缺失与接管。
+
+        默认实现无法区分两种失败，一并按接管处理，绝不触发重取。
+        """
+        if await self.extend(key, ttl):
+            return ExtendResult.RENEWED
+        return ExtendResult.MISMATCH
+
+    async def regrab(self, key: str, ttl: int) -> bool:
+        """键意外缺失时以原持有者身份安全重取；默认不支持。"""
+        return False
 
     @abstractmethod
     async def is_locked(self, key: str) -> bool:
@@ -85,12 +122,17 @@ class TaskLock(ABC):
         pass
 
     @asynccontextmanager
-    async def lock(self, key: str, ttl: int = 30, auto_extend: bool = False) -> AsyncGenerator[bool, None]:
+    async def lock(self, key: str, ttl: Optional[int] = 30, auto_extend: bool = False) -> AsyncGenerator[bool, None]:
         """上下文管理器，自动获取和释放锁。"""
         acquired = await self.acquire(key, ttl)
 
         watchdog_task = None
-        if acquired and auto_extend:
+        if (
+                acquired
+                and auto_extend
+                and ttl is not None
+                and self.capabilities.renewable
+        ):
             watchdog_task = asyncio.create_task(self._watchdog(key, ttl))
 
         try:
@@ -106,7 +148,7 @@ class TaskLock(ABC):
             if acquired:
                 await self.release(key)
 
-    async def _watchdog(self, key: str, ttl: int, interval: float = None):
+    async def _watchdog(self, key: str, ttl: int, interval: Optional[float] = None):
         """看门狗，定期延长锁。"""
         interval = interval or (ttl / 3)
         while True:

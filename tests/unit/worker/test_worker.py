@@ -19,6 +19,8 @@ from neotask.core.heartbeat import HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
+from neotask.lock.base import LockCapabilities
+from neotask.lock.watchdog import LeaseState, LockLease
 from neotask.models.task import Task, TaskStatus, TaskPriority
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.memory import MemoryTaskRepository
@@ -981,3 +983,110 @@ class TestDeadLetterCasGuard:
             0: WorkerStats(worker_id=0, active_tasks=0, is_busy=False)
         }
         return pool
+
+
+class TestLockLeaseExecution:
+    """v1.8 锁可靠性 P0：worker 条件续期与锁丢失中止"""
+
+    def _build_pool(self, mock_executor, mock_task_repo, mock_queue_scheduler,
+                    mock_event_bus, mock_lifecycle, lock_manager):
+        pool = WorkerPool(
+            executor=mock_executor,
+            task_repo=mock_task_repo,
+            queue_scheduler=mock_queue_scheduler,
+            event_bus=mock_event_bus,
+            lifecycle_manager=mock_lifecycle,
+            concurrency=1,
+            lock_manager=lock_manager,
+            enable_prefetch=False,
+        )
+        pool._semaphore = asyncio.Semaphore(1)
+        pool._worker_stats = {
+            0: WorkerStats(worker_id=0, active_tasks=0, is_busy=False)
+        }
+        return pool
+
+    @pytest.mark.asyncio
+    async def test_non_renewable_lock_uses_no_ttl_and_skips_watchdog(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        class ForbiddenWatchDog:
+            def __init__(self, lock, interval_ratio=0.3):
+                raise AssertionError("watchdog must not start for memory lock")
+
+        monkeypatch.setattr("neotask.lock.watchdog.WatchDog", ForbiddenWatchDog)
+        mock_executor.execute_with_progress = AsyncMock(
+            return_value={"ok": True}
+        )
+        lock_manager = Mock()
+        lock_manager.capabilities = LockCapabilities(renewable=False)
+        lock_manager.acquire = AsyncMock(return_value=True)
+        lock_manager.release = AsyncMock(return_value=True)
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle, lock_manager,
+        )
+
+        await pool._execute_task(0, "test_task")
+
+        lock_manager.acquire.assert_awaited_once_with(
+            "task:test_task", ttl=None
+        )
+        lock_manager.release.assert_awaited_once_with("task:test_task")
+        mock_lifecycle.complete_task.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_lock_lost_aborts_execution_without_result(
+        self, mock_executor, mock_task_repo, mock_queue_scheduler,
+        mock_event_bus, mock_lifecycle, monkeypatch,
+    ):
+        class LostWatchDog:
+            def __init__(self, lock, interval_ratio=0.3):
+                pass
+
+            async def start(self, key, ttl):
+                lease = LockLease(key=key, ttl=ttl, lost_event=asyncio.Event())
+
+                async def lose():
+                    await asyncio.sleep(0.02)
+                    lease.state = LeaseState.LOST
+                    lease.reason = "owner-mismatch"
+                    lease.lost_event.set()
+
+                asyncio.create_task(lose())
+                return lease
+
+            async def stop(self, key):
+                pass
+
+        async def slow_execute(data, progress_callback):
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr("neotask.lock.watchdog.WatchDog", LostWatchDog)
+        mock_executor.execute_with_progress = AsyncMock(
+            side_effect=slow_execute
+        )
+        mock_lifecycle.get_task.return_value.max_retries = 0
+
+        lock_manager = Mock()
+        lock_manager.capabilities = LockCapabilities(renewable=True)
+        lock_manager.acquire = AsyncMock(return_value=True)
+        lock_manager.release = AsyncMock(return_value=True)
+
+        pool = self._build_pool(
+            mock_executor, mock_task_repo, mock_queue_scheduler,
+            mock_event_bus, mock_lifecycle, lock_manager,
+        )
+
+        await pool._execute_task(0, "test_task")
+
+        mock_lifecycle.complete_task.assert_not_awaited()
+        lock_manager.release.assert_not_awaited()
+        mock_lifecycle.fail_task.assert_awaited_once()
+        kwargs = mock_lifecycle.fail_task.await_args.kwargs
+        assert kwargs["failure_reason"] == "lock_lost"
+        stats = pool._worker_stats[0]
+        assert stats.active_tasks == 0
+        assert stats.is_busy is False

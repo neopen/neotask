@@ -51,6 +51,7 @@ from neotask.core.signal import (
 )
 from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
+from neotask.lock.watchdog import LeaseState, LockLease, LockLostError
 from neotask.models.config import GroupLimit
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
@@ -510,7 +511,9 @@ class WorkerPool:
         async with self._semaphore:
             lock_key = f"task:{task_id}"
             lock_acquired = False
+            lock_lost = False
             watchdog = None
+            lease: Optional[LockLease] = None
             group: Optional[str] = None
             permit = False
             try:
@@ -559,15 +562,21 @@ class WorkerPool:
 
                 # 检查是否有锁管理器（Redis 模式下存在）
                 if self._lock_manager:
+                    # 不可续期的锁（内存锁）按「持有至 release」获取，
+                    # 避免长任务在固定 TTL 到期后失去进程内互斥。
+                    renewable = self._lock_renewable()
+                    lock_ttl = 30 if renewable else None
                     try:
-                        lock_acquired = await self._lock_manager.acquire(lock_key, ttl=30)
+                        lock_acquired = await self._lock_manager.acquire(
+                            lock_key, ttl=lock_ttl
+                        )
                         if not lock_acquired:
                             # 失败重试副本可能被上一轮执行者持锁期间抢先出队：
                             # 短暂等待其释放锁，避免直接丢弃这份重试副本。
                             for _ in range(LOCK_CONTENTION_RETRIES):
                                 await asyncio.sleep(LOCK_CONTENTION_RETRY_INTERVAL)
                                 lock_acquired = await self._lock_manager.acquire(
-                                    lock_key, ttl=30
+                                    lock_key, ttl=lock_ttl
                                 )
                                 if lock_acquired:
                                     break
@@ -583,9 +592,12 @@ class WorkerPool:
                             )
                             return
 
-                        from neotask.lock.watchdog import WatchDog
-                        watchdog = WatchDog(self._lock_manager, interval_ratio=0.3)
-                        await watchdog.start(lock_key, ttl=30)
+                        if renewable:
+                            from neotask.lock.watchdog import WatchDog
+                            watchdog = WatchDog(
+                                self._lock_manager, interval_ratio=0.3
+                            )
+                            lease = await watchdog.start(lock_key, ttl=30)
                     except Exception as e:
                         error(
                             f"Failed to acquire lock for task {task_id}: {e}; re-queueing"
@@ -633,7 +645,9 @@ class WorkerPool:
                 recorder = BusinessFailure()
                 cost_recorder = CostRecorder()
                 try:
-                    result = await self._execute_with_progress(task, recorder, cost_recorder)
+                    result = await self._execute_with_lease(
+                        task, recorder, cost_recorder, lease
+                    )
 
                     if recorder.triggered:
                         # 业务级失败：按登记原因收尾，不进入自动重试链路
@@ -668,6 +682,17 @@ class WorkerPool:
                     self._worker_stats[worker_id].completed_tasks += 1
                     if is_debug_enabled():
                         debug(f"Worker {worker_id} completed task {task_id}")
+
+                except LockLostError as lock_exc:
+                    # 锁已丢失：执行结果不可信，不写终态/不投递 completed 事件，
+                    # 也不释放可能已被他人持有的锁；按现有重试策略处理。
+                    lock_lost = True
+                    warning(f"Task {task_id} aborted: {lock_exc}")
+                    await self._handle_task_failure(
+                        task_id, str(lock_exc), current_retry, worker_id,
+                        cost_recorder.payload() or None,
+                        failure_reason=lock_exc.reason,
+                    )
 
                 except asyncio.CancelledError:
                     if is_debug_enabled():
@@ -760,7 +785,7 @@ class WorkerPool:
                             await run_uninterruptibly(watchdog.stop(lock_key))
                         except asyncio.CancelledError:
                             cancelled = True
-                    if lock_acquired:
+                    if lock_acquired and not lock_lost:
                         try:
                             await run_uninterruptibly(
                                 self._lock_manager.release(lock_key)
@@ -808,6 +833,52 @@ class WorkerPool:
                 f"(storage closing?): {save_err}"
             )
         self._worker_stats[worker_id].failed_tasks += 1
+
+    def _lock_renewable(self) -> bool:
+        """锁是否支持续期；无法识别能力的自定义锁按可续期处理。"""
+        lock = self._lock_manager
+        if lock is None:
+            return False
+        capabilities = getattr(lock, "capabilities", None)
+        return bool(getattr(capabilities, "renewable", False))
+
+    async def _execute_with_lease(
+            self,
+            task,
+            recorder: BusinessFailure,
+            cost_recorder: CostRecorder,
+            lease: Optional[LockLease],
+    ) -> Any:
+        """执行任务；持有可续期锁时与租约丢失事件竞速。
+
+        租约丢失后执行结果不可信：取消执行任务并抛出 ``LockLostError``，
+        由调用方按 ``lock_lost`` 失败原因处理，避免旧结果覆盖新执行者。
+        """
+        if lease is None:
+            return await self._execute_with_progress(
+                task, recorder, cost_recorder
+            )
+
+        execution = asyncio.ensure_future(
+            self._execute_with_progress(task, recorder, cost_recorder)
+        )
+        lost = asyncio.ensure_future(lease.lost_event.wait())
+        try:
+            await asyncio.wait(
+                {execution, lost}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if execution.done():
+                result = execution.result()
+                if lease.state in (
+                        LeaseState.LOST, LeaseState.LOST_UNCERTAIN):
+                    raise LockLostError(lease.key, lease.state)
+                return result
+            raise LockLostError(lease.key, lease.state)
+        finally:
+            lost.cancel()
+            if not execution.done():
+                execution.cancel()
+            await asyncio.gather(execution, lost, return_exceptions=True)
 
     async def _execute_with_progress(
             self,
@@ -915,6 +986,7 @@ class WorkerPool:
             worker_id: int,
             cost: Optional[Dict[str, Any]] = None,
             error_info: Optional[Dict[str, Any]] = None,
+            failure_reason: Optional[str] = None,
     ) -> None:
         """处理任务失败和重试（重试策略优先采用任务级覆盖）"""
         # 重新获取最新任务状态
@@ -966,7 +1038,7 @@ class WorkerPool:
                 error(f"Task {task_id} cannot be requeued: {err}")
                 failed = await self._lifecycle.fail_task(
                     task_id, err, allow_pending=True, cost=cost,
-                    error_info=error_info,
+                    error_info=error_info, failure_reason=failure_reason,
                 )
                 if not failed:
                     # CAS 失败说明任务已被其它执行者终结（成功或已投递死信），
@@ -993,7 +1065,8 @@ class WorkerPool:
             # 超过最大重试次数，标记为失败
             debug(f"Task {task_id} exceeded max retries ({max_retries}), marking as FAILED")
             failed = await self._lifecycle.fail_task(
-                task_id, error_msg, cost=cost, error_info=error_info
+                task_id, error_msg, cost=cost, error_info=error_info,
+                failure_reason=failure_reason,
             )
             if not failed:
                 warning(

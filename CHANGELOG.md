@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.7.1](https://github.com/neopen/neotask/compare/v1.7.0...v1.7.1) (2026-12-10)
+
+
+### 🔧 Other Changes (其他变更)
+
+* **ci:** 为 1.x 维护线添加独立发布流水线 ([19abdb5](https://github.com/neopen/neotask/commit/19abdb5a3ce91df71f617c42f0374d3e5cd317f1))
+
 ## [1.7.0](https://github.com/neopen/neotask/compare/v1.6.0...v1.7.0) (2026-12-09)
 
 

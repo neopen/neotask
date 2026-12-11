@@ -1,7 +1,7 @@
-# NeoTask v1.8.0 锁可靠性加固实施计划（候选并行子项）
+# NeoTask v1.7.1 锁可靠性加固实施计划
 
-> 状态：P0/P1/P2 已实现（未发布）
-> 版本归属：候选 v1.8 并行子项，是否独立成 patch / minor 由发布时确认
+> 状态：P0/P1/P2 已实现，作为 v1.7.1 发布候选（待 CI）
+> 版本归属：v1.7.1（patch，2026-12-11 确认）
 > 范围来源：2026-12-06 用户反馈与代码审计
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)
 

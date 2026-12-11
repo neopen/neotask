@@ -1,17 +1,22 @@
-# NeoTask v1.8.0 沙箱资源域实施计划
+# NeoTask Sandbox 1.0 沙箱资源域实施计划（可选伴随组件）
 
-> 状态：规划中，尚未实现
+> 状态：规划中，尚未实现；作为可选伴随组件 `neotask-sandbox` 独立版本发布，不占用核心 minor
 > 定位：Sandbox 是 NeoTask 的一级资源，Task / Execution / Sandbox / Workspace 四个对象分别管理
-> 范围来源：[neotask-roadmap.md](./neotask-roadmap.md) 七点五节
+> 范围来源：[neotask-roadmap.md](./neotask-roadmap.md) 七点七节
 > 契约来源：HelpenX Shared Contracts `execution-sandbox-policy`、`execution-sandbox-attestation`、`sandbox-support`、`task`、`assignment`
 
-版本决策（2026-12-04）：
+版本决策（2026-12-11 调整）：
 
-- v1.8 交付沙箱资源核心：独立创建、绑定、执行、暂停、恢复、销毁，独占租约，Workspace v0，OCI 与进程 Adapter。
-- v1.9 交付池化与复用：预创建/预热、自动分配、共享租约、Workspace 快照，以及 Execution 公共 API。
-- Execution 在 v1.8 作为内部记录落库并暴露 `execution_id`，不开放创建接口。
-- Workspace 采用可插拔存储后端；v1.8 先交付受管本地目录/卷后端。
-- microVM、WASM、远程沙箱服务在后续 minor 以新 Adapter 接入。
+- 沙箱不再占用核心 minor，改为可选伴随组件 `neotask-sandbox`：同仓、同文档站，
+  独立版本、独立测试套件与安全评审；核心只提供执行扩展点与契约接缝。
+- 1.0 交付资源核心（本文 P0 / P1 与验收标准）：独立创建、绑定、执行、暂停、恢复、销毁，
+  独占租约，Workspace v0，OCI 与进程 Adapter；1.0 起承诺公开 API 兼容。
+- 1.1 交付池化与复用：预创建/预热、自动分配、共享租约、Workspace 快照，以及 Execution 公共 API。
+- 安装：`pip install "neotask[sandbox]"`（核心 extra 拉取伴随包）；依赖核心 1.8 的执行扩展点。
+- 启动条件：首个真实使用方出现即启动，不阻塞核心 1.8 / 1.9 / 2.0 的排期。
+- Execution 在 1.0 作为内部记录落库并暴露 `execution_id`，不开放创建接口。
+- Workspace 采用可插拔存储后端；1.0 先交付受管本地目录/卷后端。
+- microVM、WASM、远程沙箱服务在后续版本以新 Adapter 接入。
 
 ## 1. 定位
 
@@ -25,7 +30,7 @@ Sandbox 不再是"任务执行器的一个后端"，而是与 Task 平级的资�
 
 "内置"边界不变：策略、资源模型、生命周期、能力探测、失败关闭、执行证明与契约字段在核心包；
 具体隔离技术与存储技术通过 Adapter 接入，核心包不绑定 Docker、gVisor、Firecracker 或云端 SDK。
-v1.8 的 OCI 与进程 Adapter 只调用宿主 CLI，不新增 Python 依赖。
+1.0 的 OCI 与进程 Adapter 只调用宿主 CLI，不新增 Python 依赖。
 
 ## 2. 领域模型
 
@@ -63,7 +68,7 @@ Sandbox   : CREATING → READY → RUNNING → PAUSED → DESTROYED / FAILED
 
 ## 4. 租约、绑定与归属
 
-- v1.8 只支持独占租约；共享租约在 v1.9 与 Workspace 只读共享一起交付。
+- 1.0 只支持独占租约；共享租约在 1.1 与 Workspace 只读共享一起交付。
 - 租约字段：`lease_id`、`sandbox_id`、`execution_id`、`ttl`、`expires_at`、`generation`。
 - 执行期间按 `ttl / 3` 续租；续租失败或 generation 不匹配时当前执行必须终止。
 - 租约过期默认语义：解绑 → Sandbox 转 `PAUSED`；超过 `paused_ttl` 后销毁。
@@ -76,7 +81,7 @@ Sandbox   : CREATING → READY → RUNNING → PAUSED → DESTROYED / FAILED
 Workspace 是受管存储，不是任意宿主路径：
 
 - 模式：`EPHEMERAL`（执行结束清理）/ `PERSISTENT`（跨沙箱保留）。
-- 挂载：`READ_ONLY` / `READ_WRITE`；rw 默认独占，ro 可共享（共享在 v1.9 开放）。
+- 挂载：`READ_ONLY` / `READ_WRITE`；rw 默认独占，ro 可共享（共享在 1.1 开放）。
 - 重置策略：`KEEP` / `RESET` / `SCRATCH`，由 Sandbox Policy 与 Workspace 共同决定。
 - 信任：Workspace 带 owner 与 trust 标签；高信任 Workspace 默认禁止挂进低信任 Sandbox，跨租户拒绝。
 - 配额：字节数、文件数；超限在挂载前拒绝，而不是执行中静默截断。
@@ -90,15 +95,15 @@ class WorkspaceBackend(Protocol):
     async def prepare(self, spec: WorkspaceSpec) -> WorkspaceHandle: ...
     async def mount_plan(self, handle: WorkspaceHandle) -> MountSpec: ...
     async def cleanup(self, handle: WorkspaceHandle, policy: str) -> None: ...
-    async def snapshot(self, handle: WorkspaceHandle) -> SnapshotRef: ...  # v1.9
+    async def snapshot(self, handle: WorkspaceHandle) -> SnapshotRef: ...  # 1.1
 ```
 
-v1.8 交付 `local` 后端（受管目录或命名卷）；对象存储、宿主路径后端在 v1.9 按同一端口接入。
+1.0 交付 `local` 后端（受管目录或命名卷）；对象存储、宿主路径后端在 1.1 按同一端口接入。
 `host_path` 后端必须显式白名单并受 trust 策略约束，默认不提供。
 
 ## 6. 范围
 
-### 做（v1.8）
+### 做（1.0）
 
 - Sandbox 一级资源：创建、查询、列表、绑定、解绑、暂停、恢复、销毁。
 - 独占租约与 generation fencing。
@@ -112,10 +117,10 @@ v1.8 交付 `local` 后端（受管目录或命名卷）；对象存储、宿主
 - 沙箱与执行状态事件、`sandbox_usage`、`sandbox_attestation`。
 - 三后端沙箱、Workspace、Execution、租约仓储与启动对账。
 
-### 不做（v1.8）
+### 不做（1.0）
 
-- 池化、预热、自动分配、共享租约、Workspace 快照与复用：v1.9。
-- Execution 公共创建/取消 API：v1.9；v1.8 只读查询。
+- 池化、预热、自动分配、共享租约、Workspace 快照与复用：1.1。
+- Execution 公共创建/取消 API：1.1；1.0 只读查询。
 - microVM、WASM、远程沙箱服务：后续 minor。
 - Handler-in-sandbox。
 - 租户鉴权、租户配额、跨节点调度、Kubernetes 集成。
@@ -177,11 +182,11 @@ pool.destroy_sandbox(sandbox_id)
 # 任务绑定
 pool.submit(data=..., sandbox_id="sbx_...")          # 绑定已有 managed 沙箱
 pool.submit(data=..., sandbox=SandboxSpec(...))      # 创建 ephemeral 沙箱
-pool.get_execution(execution_id)                     # v1.8 只读
+pool.get_execution(execution_id)                     # 1.0 只读
 ```
 
 带 `sandbox_policy` 的任务如果没有 `sandbox_id` 或 `SandboxSpec`，以 `SANDBOX_POLICY_INVALID` 拒绝。
-`SandboxSpec` 只描述命令模型；v1.8 不定义"把宿主 Handler 连同依赖送入沙箱"的协议。
+`SandboxSpec` 只描述命令模型；1.0 不定义"把宿主 Handler 连同依赖送入沙箱"的协议。
 
 ## 9. Runtime Adapter 端口
 
@@ -204,14 +209,14 @@ class SandboxRuntime(Protocol):
 资源上限、输出配额与暂停能力。`probe()` 只做能力检测，不创建长期资源。
 
 选择规则：等级"大于等于"且每个维度被显式支持；不满足即 `SANDBOX_UNAVAILABLE`。
-`MICROVM` / `WASM` / `REMOTE` 在 v1.8 无 Adapter，策略命中时明确拒绝。
+`MICROVM` / `WASM` / `REMOTE` 在 1.0 无 Adapter，策略命中时明确拒绝。
 
 隔离等级：`PROCESS` < `CONTAINER` < `CONTAINER_HARDENED` < `MICROVM`；`WASM` 与 `REMOTE`
 是正交后端族，必须显式指定，不能靠等级比较命中。
 
 ## 10. 执行模型
 
-v1.8 只支持命令模型：任务或调用方声明命令/脚本、输入与输出配额，沙箱返回
+1.0 只支持命令模型：任务或调用方声明命令/脚本、输入与输出配额，沙箱返回
 `{exit_code, stdout, stderr, artifacts}`；`stdout` / `stderr` 按上限截断并标记 `truncated`。
 
 执行流程：
@@ -356,7 +361,7 @@ cgroup 路径、镜像拉取凭证、宿主机进程号。
 | Windows | 需 Docker Desktop / WSL2 | 不支持 | 无运行时则拒绝 |
 | macOS | 需容器运行时 | 不支持 | 无运行时则拒绝 |
 
-v1.8 不新增 Python 依赖：OCI 与进程 Adapter 只调用宿主机 CLI；Workspace 的 `local`
+1.0 不新增 Python 依赖：OCI 与进程 Adapter 只调用宿主机 CLI；Workspace 的 `local`
 后端只使用标准库。`neotask[sandbox]` 保留为后续 SDK 与对象存储后端的依赖入口。
 
 ## 16. 风险与待确认
@@ -364,7 +369,7 @@ v1.8 不新增 Python 依赖：OCI 与进程 Adapter 只调用宿主机 CLI；Wo
 - Docker daemon 是高权限组件，威胁模型需明确宿主进程可信、沙箱内代码不可信。
 - runsc / kata 的最低内核与运行时版本需要实测。
 - 租约过期、暂停超时与销毁的默认值需要运维确认（建议 `lease_ttl=300s`、`paused_ttl=600s`）。
-- Workspace 配额、快照与对象存储后端的语义在 v1.9 定稿。
+- Workspace 配额、快照与对象存储后端的语义在 1.1 定稿。
 - 输出产物较大时的交付方式（直接返回、本地存储、宿主上传）。
 - 镜像预热与本地缓存策略。
 - `stdout` / `stderr` 截断上限默认值（建议 1 MiB，可配置）。
@@ -380,7 +385,7 @@ v1.8 不新增 Python 依赖：OCI 与进程 Adapter 只调用宿主机 CLI；Wo
 - 每次 Execution 都有 `execution_id`；重试新建、等待恢复同一；证明与用量可复核。
 - 无沙箱任务的行为、性能和公开 API 不回退。
 
-## 18. v1.9 规划边界
+## 18. 1.1 规划边界
 
 - 沙箱池：预创建、预热、自动分配与回收。
 - 共享租约与只读 Workspace 共享。

@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.7.1](https://github.com/neopen/neotask/compare/v1.7.0...v1.7.1) (2026-12-11)
+
+
+### 🐛 Bug Fixes (问题修复)
+
+* v1.7.1 分布式锁可靠性加固与路线重排 ([#84](https://github.com/neopen/neotask/issues/84)) ([a5f13a9](https://github.com/neopen/neotask/commit/a5f13a9415f53dfb8c9a5831827d46bf6821bb11))
+
 ## [1.7.0](https://github.com/neopen/neotask/compare/v1.6.0...v1.7.0) (2026-12-09)
 
 

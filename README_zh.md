@@ -230,16 +230,14 @@ timeline
                          : 结构化错误与并行等待
 
     section v1.8
-        沙箱一级资源 : 创建 / 绑定 / 暂停 / 恢复 / 销毁
-                   : 独占租约与 Workspace
-                   : OCI 容器 / 进程隔离
-                   : 执行证明与能力上报
+        执行扩展点与吞吐治理 : 稳定执行器协议与注册入口
+                         : 完成路径剖析与回退修复
+                         : 可复现基线与波动区间
 
     section v1.9
-        沙箱池化与复用 : 预热与自动分配
-                     : 共享租约与只读 Workspace
-                     : Workspace 快照
-                     : Execution API 与可观测
+        生产运维与调度增强 : 系统内部优先级，保留且不对用户开放
+                           : 可观测性、诊断与死信运维
+                           : 单机多进程部署
 
     section v2.0
         NeoFlow执行面接入 : 任务拉取（TaskConsumer）
@@ -692,7 +690,7 @@ python examples/05_cron_tasks.py
 
 ## 许可证
 
-Apache License 2.0 © 2025-2026 neopen
+Apache License 2.0 © 2026 neopen（余一叶知秋尽）
 
 ------
 

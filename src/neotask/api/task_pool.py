@@ -2351,8 +2351,16 @@ class TaskPool:
             "group_running": self._worker_pool.get_group_running(),
             "group_deferrals": self._worker_pool.get_group_deferrals(),
             "group_deferrals_total": self._worker_pool.group_deferrals_total(),
+            "lock_metrics": self._lock_metrics_snapshot(),
             "event_store": await self._event_metrics_snapshot(),
         }
+
+    def _lock_metrics_snapshot(self) -> Dict[str, Any]:
+        """锁可靠性计数快照（续期失败、重取、丢失、过期 fence 丢弃）。"""
+        metrics = getattr(self._lock_manager, "metrics", None)
+        if metrics is None:
+            return {}
+        return metrics.snapshot()
 
     def on_metrics(
             self,

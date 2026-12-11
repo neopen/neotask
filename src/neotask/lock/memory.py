@@ -10,12 +10,13 @@ See LICENSE File For Details.
 @Time: 2026/4/15
 """
 
+import math
 import threading
 import time
 import uuid
-from typing import Dict, Optional, List, Any
+from typing import Any, Dict, List, Optional
 
-from neotask.lock.base import TaskLock
+from neotask.lock.base import LockCapabilities, TaskLock
 
 
 class MemoryLock(TaskLock):
@@ -35,11 +36,21 @@ class MemoryLock(TaskLock):
         self._expire_times: Dict[str, float] = {}
         self._created_times: Dict[str, float] = {}
 
-    async def acquire(self, key: str, ttl: int = 30) -> bool:
+    @property
+    def capabilities(self) -> LockCapabilities:
+        """内存锁只在进程内生效，无法跨进程保护，也无需续期。"""
+        return LockCapabilities(
+            renewable=False, fencing=False, cross_process=False
+        )
+
+    async def acquire(self, key: str, ttl: Optional[int] = 30) -> bool:
         """获取锁（非阻塞）
 
         同一 key 已被持有且未过期时立即返回 False，而不是排队等待，
         避免调用方在另一个事件循环上被长期挂起。
+
+        ``ttl=None`` 表示持有至显式 release：worker 路径使用该语义，
+        长任务不会因固定 TTL 过期而失去进程内互斥。
         """
         now = time.time()
         with self._lock:
@@ -48,7 +59,7 @@ class MemoryLock(TaskLock):
                     return False
                 # 已过期：回收后重新持有
             self._owners[key] = str(uuid.uuid4())
-            self._expire_times[key] = now + ttl
+            self._expire_times[key] = math.inf if ttl is None else now + ttl
             self._created_times[key] = now
             return True
 
@@ -70,11 +81,21 @@ class MemoryLock(TaskLock):
                 return False
 
             expire_time = self._expire_times.get(key, 0)
+            if math.isinf(expire_time):
+                return True
             if now > expire_time:
                 return False
 
             self._expire_times[key] = now + ttl
             return True
+
+    async def get_remaining_ttl(self, key: str) -> Optional[int]:
+        """锁键的剩余 TTL（秒）；持有至 release 时返回 None。"""
+        with self._lock:
+            expire_time = self._expire_times.get(key)
+            if expire_time is None or math.isinf(expire_time):
+                return None
+            return max(0, int(expire_time - time.time()))
 
     async def is_locked(self, key: str) -> bool:
         """检查锁是否被持有（已过期的锁视为未持有）"""
@@ -82,7 +103,8 @@ class MemoryLock(TaskLock):
         with self._lock:
             if key not in self._owners:
                 return False
-            return now < self._expire_times.get(key, 0)
+            expire_time = self._expire_times.get(key, 0)
+            return math.isinf(expire_time) or now < expire_time
 
     async def get_owner(self, key: str) -> Optional[str]:
         """获取锁的持有者"""
@@ -121,15 +143,18 @@ class MemoryLock(TaskLock):
             now = time.time()
             expire_time = self._expire_times.get(key, 0)
             created_time = self._created_times.get(key, now)
+            no_expiry = math.isinf(expire_time)
 
             return {
                 "key": key,
                 "owner": self._owners.get(key),
-                "is_locked": expire_time > 0 and now < expire_time,
+                "is_locked": no_expiry or (expire_time > 0 and now < expire_time),
                 "created_at": created_time,
-                "expire_at": expire_time,
-                "ttl_remaining": max(0.0, expire_time - now) if expire_time > 0 else 0,
-                "is_stale": expire_time > 0 and now > expire_time
+                "expire_at": None if no_expiry else expire_time,
+                "ttl_remaining": (
+                    None if no_expiry else max(0.0, expire_time - now)
+                ),
+                "is_stale": not no_expiry and expire_time > 0 and now > expire_time,
             }
 
     async def cleanup_stale_locks(self, ttl_threshold: Optional[int] = None) -> int:
@@ -152,8 +177,12 @@ class MemoryLock(TaskLock):
                     created_time = self._created_times.get(key, now)
                     if now - created_time > ttl_threshold:
                         stale_keys.append(key)
-                elif expire_time > 0 and now > expire_time:
-                    # 基于过期时间判断
+                elif (
+                        not math.isinf(expire_time)
+                        and expire_time > 0
+                        and now > expire_time
+                ):
+                    # 基于过期时间判断；持有至 release 的锁不在此列
                     stale_keys.append(key)
 
             for key in stale_keys:

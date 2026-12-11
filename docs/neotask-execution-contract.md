@@ -178,6 +178,7 @@ failed  → pending   （手动重试）
 | `cost_tracking` | string | 成本明细 JSON 字符串，无则 `""` |
 | `queue_wait_ms` | float \| null | 排队耗时（`started_at - created_at`） |
 | `duration_ms` | float \| null | 执行耗时（`completed_at - started_at`） |
+| `lock_fence` | int \| null | 内部字段（v1.7.1）：本次执行的锁 fencing token；旧任务或未启用 fencing 为 `null`，调用方不应依赖其值 |
 
 `cost_tracking` 解析后字段：`{tokens_in, tokens_out, api_calls, currency}`（`currency` 可缺省）。
 
@@ -185,6 +186,23 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 `task_type` ≤ 64 字符，`batch_id` ≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
 重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串。字段可缺省，
 缺省取上表默认值；旧 SQLite 库启动时自动补列，旧任务按默认值读取。
+
+内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
+锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验
+该值，不匹配时丢弃写入并记录 `stale_fence`。锁丢失（`lock_lost` /
+`lock_lost_uncertain`）不承诺 exactly-once，业务重试需自行幂等。
+
+锁相关失败原因（`failure_reason`）取值（v1.7.1）：
+
+- `lock_lost`：确认锁已被他人持有，本执行者中止，执行结果被丢弃；
+- `lock_lost_uncertain`：无法确认锁状态（续期预算耗尽/重取异常），同样丢弃结果；
+- `stale_fence`：终态写入因 fencing token 过期被拒。该原因只出现在日志、指标与
+  执行者自己的失败统计中，不写入任务记录——任务终态由当前 fence 持有者决定。
+
+锁可靠性计数器通过 `pool.get_metrics()["lock_metrics"]` 暴露：
+`renew_fail`（按 `transient|missing|mismatch`）、`regrab_total`、`lost_total`、
+`lost_uncertain_total`、`stale_fence_total`；Prometheus 导出为
+`neotask_lock_renew_fail_total{reason=...}` 等同名 counter。
 
 ---
 
@@ -268,9 +286,9 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 | :--- | :--- | :--- |
 | `event_type` | string | 事件名，见 8.2 |
 | `task_id` | string | 关联任务 ID；仅沙箱级事件允许为空字符串 |
-| `execution_id` | string \| null | 关联执行记录 ID（v1.8） |
-| `sandbox_id` | string \| null | 关联沙箱 ID（v1.8） |
-| `workspace_id` | string \| null | 关联 Workspace ID（v1.8） |
+| `execution_id` | string \| null | 关联执行记录 ID（沙箱组件 1.0） |
+| `sandbox_id` | string \| null | 关联沙箱 ID（沙箱组件 1.0） |
+| `workspace_id` | string \| null | 关联 Workspace ID（沙箱组件 1.0） |
 | `data` | any | 事件负载，见 8.2 |
 | `timestamp` | float | 事件产生时刻（epoch 秒） |
 | `node_id` | string | 产生事件的实例标识；EventBus 未配置节点时保留事件自带值 |
@@ -307,7 +325,7 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 - 2.0 上报到控制面时由上报端与控制面共同保证可靠性，建议至少一次投递 + 控制面按
   `task_id` / `sandbox_id` / `execution_id` 与状态机幂等推进（见第 12 节）。
 
-### 8.4 沙箱与执行事件（v1.8 规划）
+### 8.4 沙箱与执行事件（沙箱组件 1.0 规划）
 
 信封沿用 8.1，并携带可选 `sandbox_id` / `execution_id` / `workspace_id`。沙箱级事件允许
 `task_id` 为空；1.x 只在本地 EventBus 发布，2.0 再上报控制面。
@@ -470,9 +488,9 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 
 安装方式上，2.0 的能力作为可选依赖提供，未安装 2.0 的 1.x 用户使用 Memory / SQLite / Redis 本地能力不受任何影响。
 
-### 12.1 沙箱资源与信任字段（v1.8 规划）
+### 12.1 沙箱资源与信任字段（沙箱组件 1.0 规划）
 
-v1.8 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts 的 Task / Sandbox 结构一致：
+沙箱组件以可选伴随包 `neotask-sandbox` 提供。1.0 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts 的 Task / Sandbox 结构一致：
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -492,7 +510,7 @@ v1.8 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts �
 
 | 字段 | 位置 | 说明 |
 | :--- | :--- | :--- |
-| `execution_id` | 结果与 `execution.*` 事件 | 每个 Execution 唯一；等待恢复沿用同一 ID；v1.8 只读 |
+| `execution_id` | 结果与 `execution.*` 事件 | 每个 Execution 唯一；等待恢复沿用同一 ID；1.0 只读 |
 | `sandbox_id` | 结果与事件 | 实际使用的沙箱；不暴露容器 ID |
 | `sandbox_status` | `sandbox.*` 事件 | `CREATING` / `READY` / `RUNNING` / `PAUSED` / `DESTROYED` / `FAILED` |
 | `lease_generation` | 结果与事件 | 本次执行持有的租约代次；旧代次写入拒绝 |
@@ -509,7 +527,7 @@ v1.8 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts �
   保持、暂停或销毁由策略决定。
 - 租约独占并带 generation；旧 generation 的 Execution 写入与事件必须拒绝。
 - Workspace 只以受管存储挂载，禁止宿主路径透传；跨信任与跨租户默认拒绝。
-- `sandbox_spec` 只描述命令模型；v1.8 不定义"把宿主 Handler 连同依赖送入沙箱"的线协议。
+- `sandbox_spec` 只描述命令模型；1.0 不定义"把宿主 Handler 连同依赖送入沙箱"的线协议。
 - 容器 ID、runtime 参数、Adapter 句柄、Socket 与挂载路径等实现细节不进入结果、事件或证明。
 - 未启用沙箱的 1.x 实例收到带策略任务时必须拒绝，不得忽略字段后执行。
 - 2.0 实例在 `runtime-registration` 上报 `sandbox_support`（backend、runtime class、

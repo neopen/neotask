@@ -28,6 +28,7 @@ from neotask.common.constants import (
     DEFAULT_PROGRESS_FLUSH_INTERVAL,
     DEFAULT_RUNNING_PERSIST_DELAY,
     EventType,
+    FailureReason,
 )
 from neotask.common.error_codes import TaskErrorCode, build_error_info
 from neotask.common.exceptions import TaskAlreadyExistsError, TaskNotFoundError
@@ -51,6 +52,9 @@ PROGRESS_MIN_WRITE_INTERVAL = 0.5
 #: 持久化进度事件的最小写入间隔（秒）。进度事件不参与状态事务，按间隔节流后
 #: 独立追加；到达 100% 时强制写入，保证终态前最后一次进度可回放。
 PROGRESS_EVENT_MIN_INTERVAL = 1.0
+
+#: CAS 冲突原因记录上限；worker 读取后即清除，仅防御直接调用 lifecycle 的路径
+_MAX_CONFLICT_REASONS = 256
 
 
 class _DeferredRunningWrite:
@@ -139,6 +143,8 @@ class TaskLifecycleManager:
         # v1.6 持久化事件：与状态写入同事务提交事件草稿
         self._durable_events = durable_events
         self._event_node_id = node_id
+        # v1.8 fencing：终态写入被拒时记录原因，供 worker 区分过期 fence 与状态竞争
+        self._conflict_reasons: Dict[str, str] = {}
         # P1 进度事件：不进状态事务，按最小间隔独立追加，仅在事件存储启用时生效
         self._persist_progress = bool(persist_progress) and durable_events
         self._progress_event_state: Dict[str, float] = {}
@@ -927,9 +933,12 @@ class TaskLifecycleManager:
         if handle.claimed:
             written = await self._task_repo.persist_claimed_start(task)
         else:
+            fields = ["status", "node_id", "started_at", "queue_wait_ms"]
+            if task.lock_fence is not None:
+                fields.append("lock_fence")
             written = await self._task_repo.save_fields_if_status(
                 task,
-                ("status", "node_id", "started_at", "queue_wait_ms"),
+                tuple(fields),
                 TaskStatus.PENDING,
             )
         handle.persisted = written
@@ -1002,6 +1011,58 @@ class TaskLifecycleManager:
         if observed == TaskStatus.RUNNING and persisted is False:
             return TaskStatus.PENDING
         return observed
+
+    async def _warn_cas_conflict(
+            self,
+            task_id: str,
+            expected_fence: Optional[int],
+            action: str,
+    ) -> None:
+        """CAS 失败时区分原因是过期 fence 还是状态被改写"""
+        reason = await self.classify_conflict(task_id, expected_fence)
+        with self._lock:
+            self._conflict_reasons[task_id] = reason
+            # 直接调用 lifecycle 的路径不会 pop，容量到顶时按插入序淘汰
+            while len(self._conflict_reasons) > _MAX_CONFLICT_REASONS:
+                self._conflict_reasons.pop(
+                    next(iter(self._conflict_reasons))
+                )
+        if reason == FailureReason.STALE_FENCE:
+            warning(
+                f"Cannot {action} task {task_id}: stale_fence "
+                f"(expected={expected_fence})"
+            )
+            return
+        warning(
+            f"Cannot {action} task {task_id}: "
+            "status changed by another executor"
+        )
+
+    async def classify_conflict(
+            self,
+            task_id: str,
+            expected_fence: Optional[int],
+    ) -> str:
+        """判定终态写入被拒的原因。
+
+        Returns:
+            ``stale_fence`` 表示存储中的 fence 已被更新的执行者接管；
+            ``status_changed`` 表示状态被其它执行者改写（含存储不可读）。
+        """
+        if expected_fence is not None:
+            try:
+                current = await self.get_task(task_id, refresh=True)
+            except Exception:
+                current = None
+            stored = current.lock_fence if current is not None else None
+            if stored is not None and stored != expected_fence:
+                return FailureReason.STALE_FENCE
+        return "status_changed"
+
+    def pop_conflict_reason(self, task_id: str) -> Optional[str]:
+        """取出并清除该任务最近一次 CAS 冲突的原因。"""
+        with self._lock:
+            return self._conflict_reasons.pop(task_id, None)
 
     async def flush_deferred_running(self) -> int:
         """把所有仍在等待窗口的 RUNNING 状态立即落库（关闭前调用）
@@ -1259,11 +1320,22 @@ class TaskLifecycleManager:
             info(f"Restored {restored} abandoned running task(s) into queue")
         return restored
 
-    async def start_task(self, task_id: str, node_id: str) -> bool:
+    async def start_task(
+            self,
+            task_id: str,
+            node_id: str,
+            lock_fence: Optional[int] = None,
+    ) -> bool:
         """开始执行任务
 
         状态检查与写入由仓储 CAS 合并：同一任务被多个 Worker 同时领取时，
         只有第一个 PENDING → RUNNING 生效，其余返回 False 且不改动存储。
+
+        Args:
+            task_id: 任务 ID
+            node_id: 执行节点
+            lock_fence: 本次执行持有的锁 fencing token；给出时随 RUNNING
+                一起落库，供终态写入校验执行代际
         """
         task = await self.get_task(task_id)
         if not task or task.status != TaskStatus.PENDING:
@@ -1272,6 +1344,8 @@ class TaskLifecycleManager:
 
         shadow = self._shadow_task(task)
         shadow.start(node_id)
+        if lock_fence is not None:
+            shadow.lock_fence = lock_fence
         claimed: Optional[bool] = None
         if self._running_persist_delay > 0:
             claimed = await self._task_repo.claim_start(task_id, node_id)
@@ -1286,10 +1360,13 @@ class TaskLifecycleManager:
             self._defer_running_persist(shadow, claimed=True)
         else:
             # 无独立认领能力的后端必须立即 CAS，不能只凭本地缓存放行。
+            started_fields = ["status", "node_id", "started_at", "queue_wait_ms"]
+            if lock_fence is not None:
+                started_fields.append("lock_fence")
             try:
                 started = await self._task_repo.save_fields_if_status(
                     shadow,
-                    ("status", "node_id", "started_at", "queue_wait_ms"),
+                    tuple(started_fields),
                     TaskStatus.PENDING,
                     events=self._event_drafts(
                         EventType.STARTED, task_id, {"node_id": node_id}
@@ -1712,6 +1789,7 @@ class TaskLifecycleManager:
             task_id: str,
             result: Any,
             cost: Optional[Dict[str, Any]] = None,
+            lock_fence: Optional[int] = None,
     ) -> bool:
         """完成任务
 
@@ -1719,6 +1797,8 @@ class TaskLifecycleManager:
             task_id: 任务ID
             result: 执行器返回值
             cost: 本次执行上报的成本明细；非空时随 ``task.completed`` 事件携带
+            lock_fence: 本执行者的 fencing token；给出时终态 CAS 同时校验
+                存储中的 ``lock_fence``，过期执行者的写入被拒绝
         """
         task = await self.get_task(task_id)
 
@@ -1747,6 +1827,10 @@ class TaskLifecycleManager:
         if cost:
             self._merge_cost(shadow, cost)
             fields.extend(("estimated_cost", "cost_tracking"))
+        if task.failure_reason:
+            # 重试成功：清掉上一轮的失败原因，避免成功任务残留旧原因
+            shadow.failure_reason = None
+            fields.append("failure_reason")
 
         shadow.complete(result)
         # 成功完成即视为 100%，避免 UI 停留在最后一次业务上报的进度上。
@@ -1764,13 +1848,11 @@ class TaskLifecycleManager:
                 events=self._event_drafts(
                     EventType.COMPLETED, task_id, event_data
                 ),
+                expected_fence=lock_fence,
         ):
             # 状态已被其它实例改写（取消/超时）：不再覆盖终态，也不通知等待者
             self._cache_discard(task_id)
-            warning(
-                f"Cannot complete task {task_id}: "
-                "status changed by another executor"
-            )
+            await self._warn_cas_conflict(task_id, lock_fence, "complete")
             return False
         self._clear_progress_flush(task_id)
 
@@ -1797,6 +1879,7 @@ class TaskLifecycleManager:
             allow_waiting: bool = False,
             snapshot: Optional[Task] = None,
             error_info: Optional[Dict[str, Any]] = None,
+            lock_fence: Optional[int] = None,
     ) -> bool:
         """任务失败
 
@@ -1816,6 +1899,8 @@ class TaskLifecycleManager:
                 给出时直接用它判定，避免本实例缓存落后于其它节点的写入。
             error_info: 结构化错误（v1.7）；终态失败时随任务与
                 ``task.failed`` 事件落库
+            lock_fence: 本执行者的 fencing token；给出时终态 CAS 同时校验
+                存储中的 ``lock_fence``，过期执行者的写入被拒绝
         """
         task = snapshot if snapshot is not None else await self.get_task(task_id)
 
@@ -1873,13 +1958,11 @@ class TaskLifecycleManager:
                 events=self._event_drafts(
                     EventType.FAILED, task_id, event_data
                 ),
+                expected_fence=lock_fence,
         ):
             # 超时扫描与 signal/完成并发时，先落库的一方生效，这里放弃终结
             self._cache_discard(task_id)
-            warning(
-                f"Cannot fail task {task_id}: "
-                "status changed by another executor"
-            )
+            await self._warn_cas_conflict(task_id, lock_fence, "fail")
             return False
         self._clear_progress_flush(task_id)
 
@@ -2018,12 +2101,18 @@ class TaskLifecycleManager:
             retry_count: int,
             error: str,
             max_retries: int = 0,
+            lock_fence: Optional[int] = None,
+            failure_reason: Optional[str] = None,
     ) -> bool:
         """自动重试前把 RUNNING 任务重置为 PENDING
 
         与 :meth:`reset_for_retry` 的区别是这里面对的是仍在 RUNNING 的任务：
         只写重试计数、错误信息与状态，保留 started_at 等执行痕迹，由下一次
         执行覆盖。以 RUNNING 为 CAS 条件，任务已被取消/超时时不再复活。
+
+        Args:
+            failure_reason: 本轮失败原因（如 ``lock_lost``）；写入后由下一次
+                成功完成清除，供重试期间的失败统计与死信快照使用。
 
         Returns:
             是否成功（状态已被其它执行者改写时返回 False）
@@ -2043,6 +2132,9 @@ class TaskLifecycleManager:
         shadow.node_id = ""
 
         fields = ["retry_count", "error", "error_info", "status", "node_id"]
+        if failure_reason is not None:
+            shadow.failure_reason = failure_reason
+            fields.append("failure_reason")
         # 自动重试同样续跑：把最近 checkpoint 注入 task.data 并落库
         if await self.resume_from_checkpoint(shadow):
             fields.extend(("data", "checkpoint_version"))
@@ -2061,8 +2153,10 @@ class TaskLifecycleManager:
                 events=self._event_drafts(
                     EventType.RETRY, task_id, event_data
                 ),
+                expected_fence=lock_fence,
         ):
             self._cache_discard(task_id)
+            await self._warn_cas_conflict(task_id, lock_fence, "retry")
             return False
         if self._cache_enabled:
             self._cache_put(task_id, shadow)

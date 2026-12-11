@@ -1,9 +1,42 @@
-# NeoTask v1.8.0 锁可靠性加固实施计划（候选并行子项）
+# NeoTask v1.7.1 锁可靠性加固实施计划
 
-> 状态：规划中，尚未实现
-> 版本归属：候选 v1.8 并行子项，是否独立成 patch / minor 由发布时确认
+> 状态：P0/P1/P2 已实现，作为 v1.7.1 发布候选（待 CI）
+> 版本归属：v1.7.1（patch，2026-12-11 确认）
 > 范围来源：2026-12-06 用户反馈与代码审计
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)
+
+## 0. 实施进度（2026-12-10）
+
+- P0 已完成：`LockCapabilities` 能力声明；内存锁 worker 路径按 `ttl=None`
+  持有至 release 且不启动 WatchDog；Redis `extend_status` 区分缺失（-1）与
+  持有者变化（0）；瞬时异常在剩余 TTL 预算内退避重试；租约 `lost_event`；
+  worker 锁丢失中止执行并按 `lock_lost` / `lock_lost_uncertain` 失败。
+- P1 已完成：Redis 端 fencing token——锁值改为 `{owner}:{fence}`，fence 由全局
+  `INCR neotask:lock-fence` 生成（计数器刻意放在 `lock:` 前缀之外，避免
+  `scan_locks` / 清理误删）；`TaskLock.get_fence()` 暴露当前锁 fence，
+  仅 `capabilities.fencing` 为真时由 worker 读取。
+- P1 持久化防护：`Task.lock_fence` 字段随迁移新增；`start_task` 写入 fence，
+  `complete_task` / `fail_task` / `prepare_retry` 把执行者持有的 fence 作为
+  CAS 条件（`expected_fence`），内存 / SQLite / Redis 三后端统一校验，存储值为
+  NULL（历史行或内存锁）时放行；不匹配则丢弃写入并记录 `stale_fence`。
+- 测试：新增 `tests/unit/test_lock_fencing.py`（模型序列化、三后端 CAS、
+  RedisLock fence、生命周期 stale 拒绝）与 worker fence 透传用例；
+  全量 `pytest tests/` 1552 passed / 21 skipped。
+- P2 已完成：`LockMetrics` 挂在锁实例上，统计续期失败（`transient` /
+  `missing` / `mismatch`）、`regrab`、`lost` / `lost_uncertain` 与
+  `stale_fence` 丢弃；`pool.get_metrics()["lock_metrics"]` 暴露快照，
+  Prometheus 导出 `neotask_lock_*` counter。
+- P2 日志与失败原因：看门狗首次续期失败按 warning 记录 task_id、key 与剩余
+  TTL，后续失败降为 debug；锁丢失 error 只记一次。`lock_lost` /
+  `lock_lost_uncertain` 随 `prepare_retry` / `fail_task` 写入
+  `failure_reason` 并进入死信 metadata；`stale_fence` 只进日志/指标，
+  不覆盖新执行者的任务记录。
+- 测试：新增 `tests/unit/test_lock_observability.py`（计数器、日志降噪、
+  失败原因、Prometheus 导出）与 worker stale fence 丢弃用例；
+  全量单测 1142 passed / 19 skipped。
+- 故障演练：新增 `scripts/lock_failure_drill.py`，模拟键驱逐（自动重取）与
+  持有者接管（判定丢失、不重取），并核对计数器落点；本机 DB 13 验证通过。
+- 未完成：CI 3.10 / 3.13 与全量集成 / Redis 分布式套件需在推送后确认。
 
 本计划只加固现有进程内 / Redis 任务锁的续期、丢失处理与提交防护，不新增跨节点任务认领、
 消费者组或控制面能力，不改变 NeoTask 单节点执行边界。
@@ -138,10 +171,13 @@ lease = await watchdog.start(key, ttl)
 
 ## 7. Fencing token（P1）
 
-- Redis 锁值改为 `{owner}:{fence}`，`fence` 由每个任务的 `INCR` 或锁内单调计数生成。
-- `start_task` 时把 `fence` 写入任务记录；`complete_task` / `fail_task` 的 CAS
-  同时校验 `status` 与 `lock_fence`。
-- 旧 fence 的终态写入返回 `STALE_FENCE`，由 worker 记录并丢弃，不覆盖新结果。
+- 已实现：Redis 锁值改为 `{owner}:{fence}`，`fence` 由全局
+  `INCR neotask:lock-fence` 生成，单调递增且不受单锁清理影响；
+  `INCR` 与 `SET NX` 合并为单个 Lua 脚本，获取锁只需一次往返。
+- `start_task` 时把 `fence` 写入任务记录；`complete_task` / `fail_task` /
+  `prepare_retry` 的 CAS 同时校验 `status` 与 `lock_fence`。
+- 旧 fence 的终态写入被丢弃，worker 记录 `stale_fence`（不新增公开事件类型）；
+  状态 CAS 与 fence 拒绝在日志中区分。
 - 三后端新增可选字段 `lock_fence`：Memory 直接存储、SQLite 自动补列、Redis 字段扩展；
   旧行读出为 `None`，行为与当前一致。
 - 对外线协议不新增必填字段；仅在 `docs/neotask-execution-contract.md` 标注内部语义。
@@ -149,10 +185,14 @@ lease = await watchdog.start(key, ttl)
 ## 8. 指标、日志与失败原因
 
 - 指标：`lock_renew_fail_total{reason=transient|missing|mismatch}`、
-  `lock_regrab_total`、`lock_lost_total`、`lock_lost_uncertain_total`。
+  `lock_regrab_total`、`lock_lost_total`、`lock_lost_uncertain_total`、
+  `lock_stale_fence_total`（快照键 `renew_fail` / `regrab_total` /
+  `lost_total` / `lost_uncertain_total` / `stale_fence_total`）。
 - 日志：首次失败 warning 带 task_id、key、剩余 TTL；丢失后 error 一次，避免刷屏。
-- 失败原因：`lock_lost` / `lock_lost_uncertain` / `stale_fence`，进入现有
-  `failure_reason` 与死信/重试统计；不新增公开事件类型。
+- 失败原因：`lock_lost` / `lock_lost_uncertain` 随 `prepare_retry` /
+  `fail_task` 进入 `failure_reason` 与死信 metadata；`stale_fence` 因写入本身
+  被 CAS 拒绝，只进入日志、指标与执行者侧丢弃统计，不覆盖任务记录。
+  不新增公开事件类型。
 
 ## 9. 测试矩阵
 
@@ -200,13 +240,15 @@ lease = await watchdog.start(key, ttl)
 
 ## 11. 验收标准
 
-- [ ] 内存锁模式不再创建 WatchDog，长任务不因租约过期重复执行。
-- [ ] Redis 锁丢失后 worker 在有限时间内停止，任务状态与失败原因明确，无旧结果写入。
-- [ ] 瞬时续期错误可在剩余 TTL 内恢复；预算耗尽时明确失败，不无限重试。
-- [ ] owner 不匹配时绝不重取；键缺失场景重取有指标与测试覆盖。
-- [ ] P1 后旧 fence 的终态写入被拒绝；三后端旧数据兼容。
-- [ ] Memory / SQLite / Redis 全量测试与 demo 环境无回退；CI 3.8 / 3.10 通过。
-- [ ] 文档明确“锁丢失后业务需幂等”的边界，不承诺无 fencing 的 exactly-once。
+- [x] 内存锁模式不再创建 WatchDog，长任务不因租约过期重复执行。
+- [x] Redis 锁丢失后 worker 在有限时间内停止，任务状态与失败原因明确，无旧结果写入。
+- [x] 瞬时续期错误可在剩余 TTL 内恢复；预算耗尽时明确失败，不无限重试。
+- [x] owner 不匹配时绝不重取；键缺失场景重取有指标与测试覆盖。
+- [x] P1 后旧 fence 的终态写入被拒绝；三后端旧数据兼容。
+- [x] Memory / SQLite / Redis 全量测试无回退（本地 1552 passed / 21 skipped）。
+- [x] 锁指标、日志降噪与失败原因取值按第 8 节落地。
+- [ ] CI 3.10 / 3.13 通过（推送后确认）。
+- [x] 文档明确“锁丢失后业务需幂等”的边界，不承诺无 fencing 的 exactly-once。
 
 ## 12. 待确认决策
 

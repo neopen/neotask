@@ -15,7 +15,7 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README.md" target="_blank">English</a> •
     <a href="https://task.helpenx.com" target="_blank">官网</a> •
-    <a href="https://task.helpenx.com/docs/latest/" target="_blank">文档</a> •
+<a href="https://task.helpenx.com/docs/latest/" target="_blank">文档</a> •
     <a href="https://github.com/neopen/neotask/discussions" target="_blank">社区</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">反馈</a>
   </p>
@@ -244,6 +244,7 @@ timeline
                                  : 事件与状态上报（EventSink / EventReporter）
                                  : 实例注册与能力/资源上报（InstanceRegistry）
                                  : 控制消息处理
+
 
     section sandbox 1.0
         可选伴随组件 : Sandbox / Execution / Workspace / Lease

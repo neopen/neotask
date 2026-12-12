@@ -15,7 +15,7 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README_zh.md" target="_blank">中文文档</a> •
     <a href="https://task.helpenx.com" target="_blank">Website</a> •
-    <a href="https://task.helpenx.com/en/docs/latest/" target="_blank">Documentation</a> •
+<a href="https://task.helpenx.com/en/docs/latest/" target="_blank">Documentation</a> •
     <a href="https://github.com/neopen/neotask/discussions" target="_blank">Community</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">Issues</a>
   </p>
@@ -260,6 +260,7 @@ timeline
                                           : Event & State Reporting (EventSink)
                                           : Instance Registry: Capability & Resource
                                           : Control Message Handling
+
 
     section sandbox 1.0
         Optional Companion : Sandbox / Execution / Workspace / Lease

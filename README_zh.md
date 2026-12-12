@@ -15,7 +15,7 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README.md" target="_blank">English</a> •
     <a href="https://task.helpenx.com" target="_blank">官网</a> •
-    <a href="https://task.helpenx.com/docs/v1.0/quickstart/" target="_blank">文档</a> •
+    <a href="https://task.helpenx.com/docs/latest/" target="_blank">文档</a> •
     <a href="https://github.com/neopen/neotask/discussions" target="_blank">社区</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">反馈</a>
   </p>
@@ -262,7 +262,7 @@ timeline
 
 ## 快速上手
 
-详细使用方式 请参阅 [文档](https://task.helpenx.com/docs/v1.0/quickstart/)
+详细使用方式 请参阅 [文档](https://task.helpenx.com/docs/latest/quickstart/)
 
 ### 安装
 
@@ -496,7 +496,7 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `scheduler.submit_interval(data, interval_seconds)`          | 提交周期任务                                                 |
 | `scheduler.submit_cron(data, cron_expr)`                     | 提交 Cron 任务                                               |
 
-详细 API 文档见[这里](https://task.helpenx.com/docs/v1.0/api-reference/)
+详细 API 文档见[这里](https://task.helpenx.com/docs/latest/api-reference/)
 
 ### 批量提交语义
 
@@ -604,7 +604,7 @@ config = TaskPoolConfig(
 pool = TaskPool(executor=process, config=config)
 ```
 
-详细使用示例请参阅 [文档](https://task.helpenx.com/docs/v1.0/configuration/)
+详细使用示例请参阅 [文档](https://task.helpenx.com/docs/latest/configuration/)
 
 
 
@@ -717,6 +717,6 @@ Apache License 2.0 © 2026 neopen（余一叶知秋尽）
 - 项目主页：https://github.com/neopen/neotask
 - 作者：neopen
 - 邮箱：helpenx@gmail.com
-- 文档：https://task.helpenx.com/docs/v1.0/quickstart/
+- 文档：https://task.helpenx.com/docs/latest/
 - 博客: https://pengline.cn/
 - 星阵万象: https://helpenx.com/

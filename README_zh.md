@@ -15,8 +15,8 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README.md" target="_blank">English</a> •
     <a href="https://task.helpenx.com" target="_blank">官网</a> •
-    <a href="https://task.helpenx.com/docs/" target="_blank">文档</a> •
-    <a href="https://task.helpenx.com/community.html" target="_blank">社区</a> •
+    <a href="https://task.helpenx.com/docs/v1.0/quickstart/" target="_blank">文档</a> •
+    <a href="https://github.com/neopen/neotask/discussions" target="_blank">社区</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">反馈</a>
   </p>
 </p>
@@ -244,13 +244,25 @@ timeline
                                  : 远程事件上报
                                  : 控制消息处理
                                  : 复用节点与心跳注册
+
+    section sandbox 1.0
+        可选伴随组件 : Sandbox / Execution / Workspace / Lease
+                     : 进程与 OCI Adapter
+                     : 执行证明与能力上报
+
+    section sandbox 1.1
+        池化与复用 : 预热与共享租约
+                   : Workspace 快照
+                   : Execution 公共 API
 ```
+
+可选伴随组件 `neotask-sandbox` 使用独立版本线，按需启动，不占用核心 minor。
 
 ------
 
 ## 快速上手
 
-详细使用方式 请参阅 [文档](https://task.helpenx.com/docs/quickstart.html)
+详细使用方式 请参阅 [文档](https://task.helpenx.com/docs/v1.0/quickstart/)
 
 ### 安装
 
@@ -484,7 +496,7 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `scheduler.submit_interval(data, interval_seconds)`          | 提交周期任务                                                 |
 | `scheduler.submit_cron(data, cron_expr)`                     | 提交 Cron 任务                                               |
 
-详细 API 文档见[这里](https://task.helpenx.com/docs/api-reference.html)
+详细 API 文档见[这里](https://task.helpenx.com/docs/v1.0/api-reference/)
 
 ### 批量提交语义
 
@@ -592,7 +604,7 @@ config = TaskPoolConfig(
 pool = TaskPool(executor=process, config=config)
 ```
 
-详细使用示例请参阅 [文档](https://task.helpenx.com/docs/configuration.html)
+详细使用示例请参阅 [文档](https://task.helpenx.com/docs/v1.0/configuration/)
 
 
 
@@ -705,6 +717,6 @@ Apache License 2.0 © 2026 neopen（余一叶知秋尽）
 - 项目主页：https://github.com/neopen/neotask
 - 作者：neopen
 - 邮箱：helpenx@gmail.com
-- 文档：https://task.helpenx.com/docs/
+- 文档：https://task.helpenx.com/docs/v1.0/quickstart/
 - 博客: https://pengline.cn/
 - 星阵万象: https://helpenx.com/

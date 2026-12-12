@@ -707,7 +707,7 @@ timeline
 | 断点续跑 / 成本上报 / 本地上下文 | ✅ 已交付（v1.1） | `core/checkpoint.py`、`core/cost.py`、`storage/` |
 | 监控快照 `get_metrics` / 周期推送 `on_metrics` | ✅ 已交付（v1.2） | `api/task_pool.py`、`monitor/` |
 | Web UI 监控面板（可选 extra） | ✅ 已交付 | `web/` |
-| 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已实现（v1.3，待发布） | `core/signal.py`、`core/lifecycle.py` |
+| 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已交付（v1.3） | `core/signal.py`、`core/lifecycle.py` |
 | 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 

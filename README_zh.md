@@ -244,7 +244,19 @@ timeline
                                  : 远程事件上报
                                  : 控制消息处理
                                  : 复用节点与心跳注册
+
+    section sandbox 1.0
+        可选伴随组件 : Sandbox / Execution / Workspace / Lease
+                     : 进程与 OCI Adapter
+                     : 执行证明与能力上报
+
+    section sandbox 1.1
+        池化与复用 : 预热与共享租约
+                   : Workspace 快照
+                   : Execution 公共 API
 ```
+
+可选伴随组件 `neotask-sandbox` 使用独立版本线，按需启动，不占用核心 minor。
 
 ------
 

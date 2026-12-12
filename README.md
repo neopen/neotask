@@ -260,7 +260,19 @@ timeline
                                           : Remote Event Reporting
                                           : Control Message Handling
                                           : Reuse Node & Heartbeat Registry
+
+    section sandbox 1.0
+        Optional Companion : Sandbox / Execution / Workspace / Lease
+                           : Process & OCI Adapters
+                           : Attestation & Capability
+
+    section sandbox 1.1
+        Pool & Reuse : Prewarm & Shared Lease
+                     : Workspace Snapshots
+                     : Public Execution API
 ```
+
+The optional companion `neotask-sandbox` has an independent version line, starts on demand, and does not consume a core minor.
 
 ------
 

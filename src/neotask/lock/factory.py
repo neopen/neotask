@@ -12,6 +12,7 @@ See LICENSE File For Details.
 from contextlib import asynccontextmanager
 from typing import Optional
 
+from neotask.common.logger import debug
 from neotask.lock.base import TaskLock
 from neotask.lock.memory import MemoryLock
 from neotask.lock.redis import RedisLock
@@ -127,13 +128,18 @@ class LockManager:
         self._lock = lock
         self._watchdog = WatchDog(lock)
 
+    @property
+    def capabilities(self):
+        """锁能力声明，透传底层实现。"""
+        return self._lock.capabilities
+
     async def acquire(self, key: str, ttl: int = 30, auto_extend: bool = False) -> bool:
         """获取锁。
 
         Args:
             key: 锁的键名
             ttl: 锁的生存时间（秒）
-            auto_extend: 是否自动续期
+            auto_extend: 是否自动续期；不可续期的锁（内存锁）忽略该选项
 
         Returns:
             是否成功获取锁
@@ -141,7 +147,12 @@ class LockManager:
         success = await self._lock.acquire(key, ttl)
 
         if success and auto_extend:
-            await self._watchdog.start(key, ttl)
+            if self._lock.capabilities.renewable:
+                await self._watchdog.start(key, ttl)
+            else:
+                debug(
+                    f"Lock does not support renewal; skip watchdog for key: {key}"
+                )
 
         return success
 

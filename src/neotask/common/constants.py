@@ -66,6 +66,20 @@ class EventType:
     SIGNAL_REVERTED = "task.signal_reverted"
 
 
+class FailureReason:
+    """任务失败原因标识（写入 ``Task.failure_reason``）。
+
+    ``failure_reason`` 是可本地化的自由文本，本类只固定锁可靠性相关的取值，
+    便于调用方按稳定字符串过滤。``stale_fence`` 不会写入任务记录：
+    过期执行者的写入按 fencing 语义被丢弃，任务终态由当前 fence 持有者决定，
+    该原因只体现在日志与指标里。
+    """
+
+    LOCK_LOST = "lock_lost"
+    LOCK_LOST_UNCERTAIN = "lock_lost_uncertain"
+    STALE_FENCE = "stale_fence"
+
+
 def redis_key(name: str) -> str:
     """为 Redis 键拼接统一根前缀。
 

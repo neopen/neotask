@@ -136,6 +136,63 @@ def _success_rate(snapshot: Mapping) -> Any:
     return completed / finished
 
 
+def _lock_metric_lines(snapshot: Mapping, labels: str) -> list:
+    """渲染锁可靠性计数器。
+
+    ``lock_renew_fail_total`` 带 ``reason`` 标签（transient / missing /
+    mismatch）；其余为无标签计数器。快照缺少锁指标时返回空列表。
+    """
+    lock = snapshot.get("lock_metrics")
+    if not isinstance(lock, Mapping):
+        return []
+
+    lines = []
+    renew_fail = lock.get("renew_fail")
+    if isinstance(renew_fail, Mapping):
+        lines.append(
+            "# HELP neotask_lock_renew_fail_total "
+            "Total number of lock renewal failures by reason"
+        )
+        lines.append("# TYPE neotask_lock_renew_fail_total counter")
+        for reason, count in renew_fail.items():
+            lines.append(
+                f'neotask_lock_renew_fail_total{{{labels},'
+                f'reason="{_escape_label(reason)}"}} {_format_number(count)}'
+            )
+
+    counter_specs = (
+        (
+            "neotask_lock_regrab_total",
+            "regrab_total",
+            "Total number of expired locks safely re-acquired",
+        ),
+        (
+            "neotask_lock_lost_total",
+            "lost_total",
+            "Total number of confirmed lock losses",
+        ),
+        (
+            "neotask_lock_lost_uncertain_total",
+            "lost_uncertain_total",
+            "Total number of uncertain lock losses",
+        ),
+        (
+            "neotask_lock_stale_fence_total",
+            "stale_fence_total",
+            "Total number of writes rejected by a stale fencing token",
+        ),
+    )
+    for name, key, help_text in counter_specs:
+        if key not in lock:
+            continue
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} counter")
+        lines.append(
+            f"{name}{{{labels}}} {_format_number(lock.get(key))}"
+        )
+    return lines
+
+
 class MetricsExporter:
     """将 TaskPool 或 TaskScheduler 的轻量指标快照导出为 Prometheus 文本。
 
@@ -201,6 +258,8 @@ class MetricsExporter:
                     f'{name}{{{labels},group="{_escape_label(group)}"}} '
                     f"{_format_number(count)}"
                 )
+
+        lines.extend(_lock_metric_lines(snapshot, labels))
         return "\n".join(lines) + "\n"
 
     def render(self) -> str:

@@ -246,16 +246,14 @@ timeline
                                        : Structured Errors & Parallel Wait
 
     section v1.8
-        Sandbox as First-Class Resource : Create / Bind / Pause / Resume / Destroy
-                                        : Exclusive Lease & Workspace
-                                        : OCI Container / Process Isolation
-                                        : Attestation & Capability Report
+        Execution Extensibility & Throughput : Stable Executor Protocol & Entry Points
+                                              : Completion-Path Profiling & Fixes
+                                              : Reproducible Baselines & Variance Bounds
 
     section v1.9
-        Sandbox Pool & Reuse : Prewarm & Auto Allocation
-                             : Shared Lease & Read-Only Workspace
-                             : Workspace Snapshots
-                             : Execution API & Observability
+        Production Operations & Scheduling : Reserved System-Internal Priority, No User Opt-In
+                                           : Observability, Diagnostics & Dead-Letter Ops
+                                           : Single-Host Multi-Process Deployment
 
     section v2.0
         NeoFlow Execution Plane: Task Consumer (pull)
@@ -706,7 +704,7 @@ Welcome to submit Issues and Pull Requests
 
 ## License
 
-Apache License 2.0 © 2025-2026 neopen
+Apache License 2.0 © 2026 neopen（余一叶知秋尽）
 
 ------
 

@@ -83,8 +83,9 @@ NeoTask 只交付当前节点内的可靠事件，不负责 callback URL 的 SSR
 HTTPS 证书校验或出口网络控制；这些安全能力必须由 PenShot 保留。NeoTask 不提供远程
 Webhook、集群消费者组或 NeoFlow 事件上报通道。
 
-v1.8 的 Sandbox 与 Workspace 只提供隔离执行环境与数据持久化，不承担剧本业务投影；
-具体隔离与存储技术经 Adapter 接入。沙箱不等于出口安全网关，也不替代上述回调安全职责。
+可选沙箱组件（neotask-sandbox 1.0）的 Sandbox 与 Workspace 只提供隔离执行环境与数据持久化，
+不承担剧本业务投影；具体隔离与存储技术经 Adapter 接入。沙箱不等于出口安全网关，
+也不替代上述回调安全职责。
 
 ## 4. v1.7.0：幂等提交与结构化任务能力
 

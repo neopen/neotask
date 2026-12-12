@@ -638,7 +638,7 @@ _DELETE_LUA = _plain_script(_DELETE_LUA_BODY)
 #: KEYS: 1=任务键 2=新状态集合 3=旧状态集合 4=父子索引 5=终态过期索引
 #:       6=等待超时索引
 #: ARGV: 1=字段补丁 JSON 2=task_id 3=expected 4=新状态 5=parent_task_id(可空)
-#:       6=字段名 JSON 数组 7=是否更新父索引
+#:       6=字段名 JSON 数组 7=是否更新父索引 8=expected_fence（空串表示不校验）
 _DERIVED_INDEX_LUA = """
 local function parse_timestamp(value)
     if not value then
@@ -749,6 +749,13 @@ end
 local ok, current = pcall(cjson.decode, raw)
 if not ok or type(current) ~= 'table' or current['status'] ~= ARGV[3] then
     return 0
+end
+if ARGV[8] ~= '' then
+    local stored_fence = current['lock_fence']
+    if stored_fence ~= nil and stored_fence ~= cjson.null
+        and tonumber(stored_fence) ~= tonumber(ARGV[8]) then
+        return 0
+    end
 end
 local patch_ok, patch = pcall(cjson.decode, ARGV[1])
 local fields_ok, fields = pcall(cjson.decode, ARGV[6])
@@ -1344,8 +1351,13 @@ class RedisTaskRepository(TaskRepository):
             expected,
             *,
             events: Sequence[EventDraft] = (),
+            expected_fence: Optional[int] = None,
     ) -> bool:
-        """状态 CAS：单条 Lua 合并请求字段并同步索引，保留并发写入的其它字段"""
+        """状态 CAS：单条 Lua 合并请求字段并同步索引，保留并发写入的其它字段
+
+        ``expected_fence`` 给出时脚本同时比较 ``lock_fence``，拒绝过期执行者
+        的写入；存储中该字段缺失或为 null（旧数据）时不做比较。
+        """
         client = await self._get_client()
         task_dict = task.to_dict()
         field_names = tuple(fields)
@@ -1366,6 +1378,7 @@ class RedisTaskRepository(TaskRepository):
             task.parent_task_id or "",
             json.dumps(field_names),
             "1" if "parent_task_id" in field_names else "0",
+            "" if expected_fence is None else str(expected_fence),
         ]
         if events:
             event_keys, event_args, event_repo = self._event_section(events)

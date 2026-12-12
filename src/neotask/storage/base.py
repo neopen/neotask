@@ -323,7 +323,7 @@ class TaskRepository(ABC):
         """仅由当前认领者落库 RUNNING，防止任务删除后串写复用 ID。"""
         return await self.save_fields_if_status(
             task,
-            ("status", "node_id", "started_at", "queue_wait_ms"),
+            ("status", "node_id", "started_at", "queue_wait_ms", "lock_fence"),
             TaskStatus.PENDING,
         )
 
@@ -334,6 +334,7 @@ class TaskRepository(ABC):
             expected,
             *,
             events: Sequence[EventDraft] = (),
+            expected_fence: Optional[int] = None,
     ) -> bool:
         """乐观锁写入：仅当存储中的状态仍是 ``expected`` 时更新指定字段。
 
@@ -346,6 +347,9 @@ class TaskRepository(ABC):
             fields: 需要落库的字段名
             expected: 转换前存储中的状态；不一致说明已被其他执行者抢先改写
             events: CAS 成功时与状态写入同事务提交的事件草稿
+            expected_fence: 本执行者持有的 fencing token；给出时要求存储中的
+                ``lock_fence`` 与之一致（存储为 NULL 视为尚无 fence 信息），
+                用于拒绝过期执行者的终态写入
 
         Returns:
             是否实际写入（False = CAS 失败，调用方必须放弃本次转换）
@@ -355,6 +359,12 @@ class TaskRepository(ABC):
         """
         current = await self.get(task.task_id)
         if current is None or current.status.value != self._status_value(expected):
+            return False
+        if (
+                expected_fence is not None
+                and current.lock_fence is not None
+                and current.lock_fence != expected_fence
+        ):
             return False
         return await self.save_fields(task, fields, events=events)
 

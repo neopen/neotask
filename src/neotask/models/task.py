@@ -147,6 +147,8 @@ class Task:
     duration_ms: Optional[float] = None
     #: 是否允许重启恢复；仅显式创建但未入队的任务为 False
     restore_pending: bool = True
+    #: v1.8 执行锁的 fencing token；None 表示该次执行未使用 fencing（旧数据同）
+    lock_fence: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for storage - 修复 None 值问题"""
@@ -181,6 +183,7 @@ class Task:
             "queue_wait_ms": self.queue_wait_ms,
             "duration_ms": self.duration_ms,
             "restore_pending": self.restore_pending,
+            "lock_fence": self.lock_fence,
         }
 
     def update_progress(self, progress: float, message: str = "") -> None:
@@ -270,6 +273,10 @@ class Task:
                 if data.get("duration_ms") is not None else None
             ),
             restore_pending=bool(data.get("restore_pending", True)),
+            lock_fence=(
+                int(data["lock_fence"])
+                if data.get("lock_fence") is not None else None
+            ),
         )
 
     def start(self, node_id: str) -> None:

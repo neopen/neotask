@@ -240,10 +240,10 @@ timeline
                            : 单机多进程部署
 
     section v2.0
-        NeoFlow执行面接入 : 任务拉取（TaskConsumer）
-                                 : 远程事件上报
+        NeoFlow执行面接入 : 任务入站（TaskSource / TaskConsumer）
+                                 : 事件与状态上报（EventSink / EventReporter）
+                                 : 实例注册与能力/资源上报（InstanceRegistry）
                                  : 控制消息处理
-                                 : 复用节点与心跳注册
 
     section sandbox 1.0
         可选伴随组件 : Sandbox / Execution / Workspace / Lease

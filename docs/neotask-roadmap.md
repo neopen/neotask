@@ -1031,14 +1031,22 @@ gVisor、Firecracker 或云端沙箱 SDK。
 
 **目标**：让 NeoTask 作为执行面被 NeoFlow 驱动，同时不改变 1.x 公开结构与使用方式。
 
-| 能力 | 说明 |
-| :--- | :--- |
-| 任务拉取 | 新增 TaskConsumer：从控制面通道拉取任务，消息体沿用契约文档第 6 节任务 JSON；候选 Redis Stream 消费者组，确认/重投语义在 2.0 定义 |
-| 事件上报 | 新增 EventReporter：按契约第 8 节序列化 `task.*` 事件上报控制面，建议至少一次 + 控制面幂等 |
-| 实例注册与心跳 | 复用既有 `NodeManager` / `HeartbeatManager` |
-| 控制消息 | 取消、暂停等跨服务指令通道；本地 `cancel` / `pause` 已在 1.x |
-| 本地重试存储 | 复用 1.x 重试与 checkpoint，执行面内失败不依赖控制面 |
-| 协议文档 | 以 [neotask-execution-contract.md](./neotask-execution-contract.md) 为唯一依据，跨语言实现同步维护 |
+2.0 的跨边界通信按契约第 12 节（草案）拆成三个单向端口，允许不同端口使用不同传输：
+
+| 方向 | 端口 | 说明 |
+| :--- | :--- | :--- |
+| NeoFlow → NeoTask | `TaskSource` / `TaskConsumer` | 拉取任务与控制消息；消息体沿用契约第 6 节任务 JSON；claim/lease + ack，终态提交后确认 |
+| NeoTask → NeoFlow | `EventSink` / `EventReporter` | 按契约第 8 节上报 `task.*` 与可选沙箱事件；独立 Publisher / Delivery State，至少一次 + 控制面幂等 |
+| NeoTask → NeoFlow | `InstanceRegistry` | 周期注册、心跳、静态能力与动态资源快照；`sandbox_support` 在此上报 |
+| 执行面内部 | Executor / WorkerPool / 本地重试 | 复用 1.x；执行、重试与 Checkpoint 不依赖控制面 |
+| 协议文档 | [neotask-execution-contract.md](./neotask-execution-contract.md) | 第 12 节为 2.0 草案；跨语言实现同步维护 |
+
+三个端口不要求同一中间件：任务入站可用 MQ / Redis Stream / gRPC pull，事件上报可用
+HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端状态以
+`task_id` + 状态机为准，不以消息到达顺序为准。
+
+投递状态机、ACK 时机与故障矩阵见
+[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)。
 
 **2.0 不做**（归 NeoFlow 控制面）：
 
@@ -1046,6 +1054,7 @@ gVisor、Firecracker 或云端沙箱 SDK。
 - 任务下发策略、动态路由
 - 状态推进、跨服务事件监听
 - 业务编排插件系统、独立 Web UI、多租户隔离
+- 内置特定 MQ 厂商 SDK、跨系统事务或 exactly-once 副作用承诺
 
 2.0 能力以可选依赖提供；不需要 DAG 编排的用户继续使用 1.x 即可。沙箱能力由可选伴随
 组件 `neotask-sandbox` 提供，2.0 只上报 `sandbox_support` 与 attestation 字段，不内置运行时。

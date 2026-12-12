@@ -256,10 +256,10 @@ timeline
                                            : Single-Host Multi-Process Deployment
 
     section v2.0
-        NeoFlow Execution Plane: Task Consumer (pull)
-                                          : Remote Event Reporting
+        NeoFlow Execution Plane: Task Source / Consumer (pull)
+                                          : Event & State Reporting (EventSink)
+                                          : Instance Registry: Capability & Resource
                                           : Control Message Handling
-                                          : Reuse Node & Heartbeat Registry
 
     section sandbox 1.0
         Optional Companion : Sandbox / Execution / Workspace / Lease

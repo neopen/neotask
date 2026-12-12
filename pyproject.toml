@@ -127,6 +127,9 @@ Author = "https://github.com/neopen"
 [project.scripts]
 neotask = "neotask.cli:main"
 
+[project.entry-points.neotask.executors]
+reference-process = "neotask.executor.reference:create_reference_executor"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["neotask*"]

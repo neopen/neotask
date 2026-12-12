@@ -57,6 +57,7 @@ def build_submit_payload(
     retry_delay: Optional[float],
     resume_from_checkpoint: bool = False,
     task_id: Optional[str] = None,
+    executor_options: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """幂等摘要的规范载荷（契约第 4.1 节）。
 
@@ -78,6 +79,7 @@ def build_submit_payload(
         "retry_delay": retry_delay,
         "resume_from_checkpoint": bool(resume_from_checkpoint),
         "task_id": task_id,
+        "executor_options": dict(executor_options or {}),
     }
 
 

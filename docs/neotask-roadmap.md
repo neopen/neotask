@@ -811,16 +811,19 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 **目标**：补齐"能跑什么"与"跑得多快、多稳"两块能力：对外提供稳定的执行器扩展点，
 对内收口 1.3 以来的完成吞吐回退，并为可选沙箱组件提供接入面。
 
-**状态**：规划中。
+**状态**：执行扩展点已落地（代码 + 测试 + 示例）；吞吐治理待开展。
 
-### P0 执行扩展点
+### P0 执行扩展点（已完成）
 
-- 稳定 `Executor` 协议：在现有异步 / 线程 / 进程执行器之外，第三方执行器可按协议注册，
-  不修改核心包。
-- 注册机制：`neotask.executors` entry-point 组 + 配置引用；未注册时行为与 1.7 完全一致。
-- 任务规格透传：执行选项以不透明字段交给执行器，核心不解释沙箱或宿主协议。
-- 参考实现：一个最小可用的进程执行器示例与集成测试，文档说明扩展边界与错误处理。
-- 验收：默认三后端无行为变化；扩展执行器可被发现、加载、执行与取消；文档与示例齐全。
+- 稳定 `Executor` 协议：`TaskExecutor.execute_with_progress(task_data, progress_callback, executor_options)`
+  在现有异步 / 线程 / 进程执行器之外，第三方执行器可按协议注册，不修改核心包。
+- 注册机制：`neotask.executors` entry-point 组 + `ExecutorRegistry`（register / discover / get）；
+  `ExecutorConfig.registered(name, options)` 与 `TaskPoolConfig.executor_type` 支持注册名引用；
+  未注册名在工厂期抛 `ExecutorNotFoundError`，未配置时行为与 1.7 完全一致。
+- 任务规格透传：`executor_options`（不透明 JSON，≤ 64 KiB）由 submit → Task → 三后端存储 →
+  worker → `execute_with_progress` 原样交给执行器，核心不解释沙箱或宿主协议。
+- 参考实现：`reference-process` 进程执行器（entry-point 注册）与 `examples/28_custom_executor.py`，
+  集成测试覆盖发现、加载、执行与透传，文档说明扩展边界与错误处理。
 
 ### P0 吞吐治理
 

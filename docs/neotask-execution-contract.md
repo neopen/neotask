@@ -179,13 +179,15 @@ failed  → pending   （手动重试）
 | `queue_wait_ms` | float \| null | 排队耗时（`started_at - created_at`） |
 | `duration_ms` | float \| null | 执行耗时（`completed_at - started_at`） |
 | `lock_fence` | int \| null | 内部字段（v1.7.1）：本次执行的锁 fencing token；旧任务或未启用 fencing 为 `null`，调用方不应依赖其值 |
+| `executor_options` | object \| null | 执行器透传选项（v1.8）：不透明 JSON，核心不解释，执行时原样交给执行器；未设置为 `null` |
 
 `cost_tracking` 解析后字段：`{tokens_in, tokens_out, api_calls, currency}`（`currency` 可缺省）。
 
 v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务不入库）：
 `task_type` ≤ 64 字符，`batch_id` ≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
-重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串。字段可缺省，
-缺省取上表默认值；旧 SQLite 库启动时自动补列，旧任务按默认值读取。
+重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串；`executor_options`
+序列化后 ≤ 64 KiB。字段可缺省，缺省取上表默认值；旧 SQLite 库启动时自动补列，
+旧任务按默认值读取。
 
 内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
 锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验

@@ -204,10 +204,16 @@ class WebUIConfig:
 
 @dataclass
 class ExecutorConfig:
-    """执行器配置"""
+    """执行器配置
 
-    type: str = "async"  # async, thread, process, class, auto
+    ``type`` 既可为内置执行器（async/thread/process/class/auto），也可为
+    ``neotask.executors`` 注册表中的自定义执行器名；``options`` 是执行器构造期
+    的不透明参数，原样交给自定义工厂，核心不解释。
+    """
+
+    type: str = "async"  # async, thread, process, class, auto 或注册名
     max_workers: Optional[int] = None
+    options: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def async_executor(cls) -> "ExecutorConfig":
@@ -223,6 +229,11 @@ class ExecutorConfig:
     def process_executor(cls, max_workers: int = None) -> "ExecutorConfig":
         """创建进程执行器配置"""
         return cls(type="process", max_workers=max_workers)
+
+    @classmethod
+    def registered(cls, name: str, options: Optional[Dict[str, Any]] = None) -> "ExecutorConfig":
+        """引用 ``neotask.executors`` 注册表中的自定义执行器。"""
+        return cls(type=name, options=dict(options or {}))
 
 
 @dataclass
@@ -390,8 +401,10 @@ class TaskPoolConfig:
     persist_queue: bool = True  # SQLite 下是否持久化队列；关闭后重启由任务表重建
 
     # 执行器配置
-    executor_type: ExecutorType = ExecutorType.ASYNC
+    executor_type: Union[str, ExecutorType] = ExecutorType.ASYNC
     max_workers: int = 10
+    #: 执行器构造期不透明参数（交给自定义工厂）；内置执行器忽略
+    executor_options: Dict[str, Any] = field(default_factory=dict)
 
     # Worker配置
     worker_concurrency: int = 10
@@ -489,10 +502,14 @@ class TaskPoolConfig:
     node_id: str = ""
 
     def __setattr__(self, name: str, value) -> None:
-        # executor_type 同时接受枚举与字符串；构造时与构造后都归一化并尽早
-        # 拒绝非法值，否则下游按枚举身份比较时会把它当成未配置而静默降级。
+        # executor_type 同时接受内置枚举与自定义注册名：内置名归一化为枚举，
+        # 其余字符串作为 ``neotask.executors`` 注册名原样保留（存在性在执行器
+        # 创建时由工厂校验）。归一化让下游按枚举身份比较不失效。
         if name == "executor_type" and isinstance(value, str):
-            value = ExecutorType(value.lower())
+            try:
+                value = ExecutorType(value.lower())
+            except ValueError:
+                pass
         super().__setattr__(name, value)
 
     def __post_init__(self):

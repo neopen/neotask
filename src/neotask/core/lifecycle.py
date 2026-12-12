@@ -183,6 +183,7 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            executor_options: Optional[Dict[str, Any]] = None,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -210,6 +211,7 @@ class TaskLifecycleManager:
             metadata=dict(metadata or {}),
             max_retries=max_retries,
             retry_delay=retry_delay,
+            executor_options=dict(executor_options) if executor_options else None,
         )
 
         if not await self._task_repo.save_if_absent(
@@ -244,6 +246,7 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            executor_options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -272,6 +275,7 @@ class TaskLifecycleManager:
             metadata=dict(metadata or {}),
             max_retries=max_retries,
             retry_delay=retry_delay,
+            executor_options=dict(executor_options) if executor_options else None,
         )
 
         created_data = task.to_dict()
@@ -380,6 +384,7 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            executor_options: Optional[Dict[str, Any]] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -413,6 +418,7 @@ class TaskLifecycleManager:
                 metadata=dict(metadata or {}),
                 max_retries=max_retries,
                 retry_delay=retry_delay,
+                executor_options=dict(executor_options) if executor_options else None,
             ))
         return tasks
 

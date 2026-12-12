@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.7.2](https://github.com/neopen/neotask/compare/v1.7.1...v1.7.2) (2026-12-12)
+
+
+### 🔧 Other Changes (其他变更)
+
+* 文档优化 ([#86](https://github.com/neopen/neotask/issues/86)) ([dca6871](https://github.com/neopen/neotask/commit/dca6871259ce8c1fb75402d723f6b8197d6c83c9))
+
 ## [1.7.1](https://github.com/neopen/neotask/compare/v1.7.0...v1.7.1) (2026-12-11)
 
 

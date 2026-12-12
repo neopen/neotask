@@ -15,8 +15,8 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README_zh.md" target="_blank">中文文档</a> •
     <a href="https://task.helpenx.com" target="_blank">Website</a> •
-    <a href="https://task.helpenx.com/docs/" target="_blank">Documentation</a> •
-    <a href="https://task.helpenx.com/community.html" target="_blank">Community</a> •
+    <a href="https://task.helpenx.com/en/docs/v1.0/quickstart/" target="_blank">Documentation</a> •
+    <a href="https://github.com/neopen/neotask/discussions" target="_blank">Community</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">Issues</a>
   </p>
 </p>
@@ -516,7 +516,7 @@ How the numbers are measured:
 | `scheduler.submit_interval(data, interval_seconds)`          | Periodic task                                                |
 | `scheduler.submit_cron(data, cron_expr)`                     | Cron task                                                    |
 
-Detailed API documentation can be found [here](https://task.helpenx.com/docs/api-reference.html)
+Detailed API documentation can be found [here](https://task.helpenx.com/en/docs/v1.0/api-reference/)
 
 ### Batch submission semantics
 
@@ -653,7 +653,7 @@ config = TaskPoolConfig(
 pool = TaskPool(executor=process, config=config)
 ```
 
-Detailed usage examples can be found [here](https://task.helpenx.com/docs/configuration.html)
+Detailed usage examples can be found [here](https://task.helpenx.com/en/docs/v1.0/configuration/)
 
 
 
@@ -730,6 +730,6 @@ Thanks to all contributors and the open source community for their support.
 
 - GitHub：https://github.com/neopen/neotask
 - Email：helpenx@gmail.com
-- Docs：https://task.helpenx.com/docs/
+- Docs：https://task.helpenx.com/en/docs/v1.0/quickstart/
 - Blog: https://pengline.cn/
 - HelpenX: https://helpenx.com/

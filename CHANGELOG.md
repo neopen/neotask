@@ -6,24 +6,48 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.8.0](https://github.com/neopen/neotask/compare/v1.7.1...v1.8.0) (2026-12-13)
+
+### Features (新功能)
+
+- 稳定执行器协议：`TaskExecutor.execute_with_progress(task_data, progress_callback, executor_options)`，在异步 / 线程 / 进程执行器之外可接入第三方执行器，无需修改核心包。
+- 注册机制：新增 `neotask.executors` entry-point 组与 `ExecutorRegistry`（register / discover / get）；`ExecutorConfig.registered(name, options)` 与 `TaskPoolConfig.executor_type` 支持注册名引用，未注册名在工厂期抛 `ExecutorNotFoundError`。
+- 任务规格透传：新增任务级 `executor_options`（不透明 JSON，≤ 64 KiB），由提交 → 任务 → 三后端存储 → Worker → 执行器原样透传。
+- 参考实现：`reference-process` 进程执行器与示例 `examples/28_custom_executor.py`。
+
+### Performance Improvements (性能优化)
+
+- 完成路径拷贝开销治理：内存仓储写时仅深拷贝本次写入的可变容器字段（不再整对象 clone），`_shadow_task` 在 `start/complete/fail/cancel` 跳过 `data` 深拷贝，隔离语义不变。
+- 本机聚焦基准（6 轮中位数，对比 1.1.0）：complete_noop 2.12×、sustained 1.82×、prefetch_off 1.50×、submit 1.24×；单轮波动约 1.2×（1.1.0 约 2.4×）。
+
+### Bug Fixes (问题修复)
+
+- 修正 `project.entry-points."neotask.executors"` 组名引号，修复 `pip install -e` / 打包时报 `configuration error ... must be string`。
+
+### Documentation (文档更新)
+
+- 丰富 PyPI 描述、关键词与分类器（新增 `Typing :: Typed`、`Python :: 3 :: Only`）。
+- 补充 2.0 投递语义设计、基准页「完成路径拷贝开销治理」章节，并同步路线图 v1.8 状态。
+- 文档链接统一到 `latest` 入口（合并 #86 文档优化）。
+
 ## [1.7.1](https://github.com/neopen/neotask/compare/v1.7.0...v1.7.1) (2026-12-11)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * v1.7.1 分布式锁可靠性加固与路线重排 ([#84](https://github.com/neopen/neotask/issues/84)) ([a5f13a9](https://github.com/neopen/neotask/commit/a5f13a9415f53dfb8c9a5831827d46bf6821bb11))
 
 ## [1.7.0](https://github.com/neopen/neotask/compare/v1.6.0...v1.7.0) (2026-12-09)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * v1.7.0 幂等提交与结构化任务能力 ([#81](https://github.com/neopen/neotask/issues/81)) ([8be0378](https://github.com/neopen/neotask/commit/8be03787aa2f4d092d25ed6576f4d544458ab30a))
 
 ## [1.6.0](https://github.com/neopen/neotask/compare/v1.5.1...v1.6.0) (2026-12-08)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * v1.6.0 单节点可靠持久化事件 ([#79](https://github.com/neopen/neotask/issues/79)) ([cf6a08b](https://github.com/neopen/neotask/commit/cf6a08b1837734870ef9ad903144cf8886e1ba86))
 * **event:** 生命周期事件与任务状态在同一事务/脚本内原子写入（Memory 共享锁、SQLite 单事务、Redis 单条 Lua），存储失败时状态迁移一起失败，不产生缺失或虚假事件
@@ -34,20 +58,20 @@
 * **cli:** 新增 `neotask events` 命令，直读 SQLite/Redis 事件存储，支持任务/游标/类型过滤与 `--json` 输出
 * **monitor:** `get_metrics()` 新增 `event_store` 段：序号水位、`pruned_total`、`dead_letter_count`、消费者位点与 lag、投递成功/重试/死信计数
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * **event:** Dispatcher 协程锁改为惰性创建，修复低版本 asyncio（Python 3.8）在无事件循环线程构造 `TaskPool(events)` 时抛 `RuntimeError` 的问题
 
-### ⚠️ 兼容性变更
+### 兼容性变更
 
 * 最低支持 Python 版本提升至 **3.10**（3.8/3.9 均已 EOL）；`requires-python` 与 classifiers 同步，CI 矩阵调整为 3.10 + 3.13
 
-### 🧪 Tests (测试)
+### Tests (测试)
 
 * 新增 Redis 任务脚本原子事件（14 例）、事件只读路由（18 例）、`neotask events` CLI（12 例）与崩溃重启重放验收（SQLite/Redis 各 2 例）
 * 三后端死信计数、Dispatcher 投递计数与 `event_store` 指标用例；崩溃重放用例改为按 `consumer_lag=0` 收敛等待，重复运行稳定
 
-### 📝 Documentation (文档更新)
+### Documentation (文档更新)
 
 * 新增 `examples/26_reliable_events.py`：原子事件、进度节流、重试→死信→重放、重启续读
 * README 中英补充可靠事件能力与用法；执行契约 8.5 更新为已交付；路线图标记 v1.6 验收通过并记录功能/混沌/分布式/性能/突发验收数据
@@ -55,43 +79,43 @@
 ## [1.5.1](https://github.com/neopen/neotask/compare/v1.5.0...v1.5.1) (2026-12-06)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * 1.5 收尾加固（生命周期缓存竞态与分组状态上界） ([#77](https://github.com/neopen/neotask/issues/77)) ([945edd9](https://github.com/neopen/neotask/commit/945edd9af74502f20735304101e282b6925dee3f))
 * **lifecycle:** 修复共享队列下 `get_task` 的慢速仓储读取在本地状态转换之后回填旧 `PENDING` 快照，导致 `complete_task` 拒绝收尾、任务卡住的竞态
 * **worker:** 默认分组限流的动态状态按 LRU 限制为 1024 个空闲分组，避免高基数分组名导致内存无界增长
 
-### 🧪 Tests (测试)
+### Tests (测试)
 
 * 新增队列拒绝延迟重排时的阻塞准入集成用例，以及慢读回填与动态分组状态上限的单元回归
 
-### 📝 Documentation (文档更新)
+### Documentation (文档更新)
 
 * **group-limits:** 设计文档补充动态分组 LRU 淘汰、活跃分组保护与全局延迟计数语义
 
 ## [1.5.0](https://github.com/neopen/neotask/compare/v1.4.2...v1.5.0) (2026-12-06)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * **v1.5:** 周期任务 slot 去重与分组限流 ([#75](https://github.com/neopen/neotask/issues/75)) ([5b7700d](https://github.com/neopen/neotask/commit/5b7700db360da748928d9ff73b2ce57c36ab66aa))
 
 ## [1.4.2](https://github.com/neopen/neotask/compare/v1.4.1...v1.4.2) (2026-12-04)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * **queue:** pause 屏障修复与 v1.8 沙箱文档补全 ([#73](https://github.com/neopen/neotask/issues/73)) ([b13fbfd](https://github.com/neopen/neotask/commit/b13fbfd5f5ccad7beede874eaf2bdbcdba0977ff))
 
 ## [1.4.1](https://github.com/neopen/neotask/compare/v1.4.0...v1.4.1) (2026-12-04)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * **webui:** v1.4 操作台收尾与可观测性完善 ([#69](https://github.com/neopen/neotask/issues/69)) ([1331a6c](https://github.com/neopen/neotask/commit/1331a6cae1571938f2f6bfe360e9854302e837db))
 
 
-### 📝 Documentation (文档更新)
+### Documentation (文档更新)
 
 * **roadmap:** 标记 1.4.0 已发布并同步路线图状态 ([#67](https://github.com/neopen/neotask/issues/67)) ([f4606f3](https://github.com/neopen/neotask/commit/f4606f3a886c2392773e2df393b0a7eef910ea67))
 * **roadmap:** 规划 v1.8 可选沙箱执行器与不可信内容隔离 ([#70](https://github.com/neopen/neotask/issues/70)) ([9414dce](https://github.com/neopen/neotask/commit/9414dcea4e8b1ac66f98f1e284074691de665e6b))
@@ -99,54 +123,54 @@
 ## [1.4.0](https://github.com/neopen/neotask/compare/v1.3.3...v1.4.0) (2026-12-03)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * v1.4.0 单节点操作台、任务列表分页与监控导出 ([#65](https://github.com/neopen/neotask/issues/65)) ([6f66ad4](https://github.com/neopen/neotask/commit/6f66ad4af10959f7791e1e7015e16a3ed0ee2073))
 
 ## [1.3.3](https://github.com/neopen/neotask/compare/v1.3.2...v1.3.3) (2026-11-30)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * 完善单节点任务可靠性与 Web 可观测性 ([#62](https://github.com/neopen/neotask/issues/62)) ([fc75c47](https://github.com/neopen/neotask/commit/fc75c4746e51e91f045788b132c1a70ba70f6695))
 
 ## [1.3.2](https://github.com/neopen/neotask/compare/v1.3.1...v1.3.2) (2026-11-29)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * 收敛 1.3.2 生命周期与存储并发边界 ([#60](https://github.com/neopen/neotask/issues/60)) ([7aa0672](https://github.com/neopen/neotask/commit/7aa067245f9edf4bbf363a78c355f8d4c1f1a840))
 
 ## [1.3.1](https://github.com/neopen/neotask/compare/v1.3.0...v1.3.1) (2026-11-27)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * v1.3.1 四项收尾修复（指标/状态校验/统计口径/执行器配置） ([#58](https://github.com/neopen/neotask/issues/58)) ([1078cea](https://github.com/neopen/neotask/commit/1078ceaecf155e4a02fbccf07e875ddf15e4b6a3))
 
 ## [1.3.0](https://github.com/neopen/neotask/compare/v1.2.1...v1.3.0) (2026-11-26)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * **core:** v1.3 人工介入——等待状态与信号唤醒 ([#56](https://github.com/neopen/neotask/issues/56)) ([9cc8bee](https://github.com/neopen/neotask/commit/9cc8bee09f1366757c071b02be662c7961d044cf))
 
 
-### 🔧 Other Changes (其他变更)
+### Other Changes (其他变更)
 
 * **license:** 将项目许可证从 MIT 迁移至 Apache-2.0 ([#54](https://github.com/neopen/neotask/issues/54)) ([b09cc87](https://github.com/neopen/neotask/commit/b09cc875c49c91549c5deddfd557038bf55613f2))
 
 ## [1.2.1](https://github.com/neopen/neotask/compare/v1.2.0...v1.2.1) (2026-11-22)
 
 
-### ⚡ Performance Improvements (性能优化)
+### Performance Improvements (性能优化)
 
 * 全面性能分析修复（预取 / 内存队列 / 监控 / 热点日志） ([#52](https://github.com/neopen/neotask/issues/52)) ([33ae65c](https://github.com/neopen/neotask/commit/33ae65c8be43e32808df7d02ea91e016a7dab3c6))
 
 ## [1.2.0](https://github.com/neopen/neotask/compare/v1.1.2...v1.2.0) (2026-11-20)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * **benchmarks:** 新增 1000 任务高并发执行基线 ([54ce414](https://github.com/neopen/neotask/commit/54ce414040652983836126d603d91a869aa6ba51))
 * **benchmarks:** 新增 Checkpoint 写入开销基准 ([1ecc3a6](https://github.com/neopen/neotask/commit/1ecc3a628bc008a5b6d623cb36ce26869dbda994))
@@ -159,19 +183,19 @@
 * **storage:** 补齐监控快照所需的仓储计数与重试计数接口 ([2729909](https://github.com/neopen/neotask/commit/2729909feb55e840262ad47bb984025b345d4186))
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * **benchmark:** 基准延迟改用 perf_counter 事件计时 ([ff75a7e](https://github.com/neopen/neotask/commit/ff75a7e0c50a7693797dba2a974d161f12e876a0))
 
 
-### ⚡ Performance Improvements (性能优化)
+### Performance Improvements (性能优化)
 
 * **event:** 无订阅事件不再入队，内部处理器按类型订阅 ([97ad7ce](https://github.com/neopen/neotask/commit/97ad7ce8c6f51d53c6939897fb4eb41ff054b630))
 * **sqlite:** 跳过自动提交模式下的空转 commit，checkpoint 超限才 prune ([8e02899](https://github.com/neopen/neotask/commit/8e02899b589265b7b0b20920d858b7b5fc8fbdfc))
 * **worker:** 内存仓储定向拷贝任务，预取取任务免 wait_for ([ddb6442](https://github.com/neopen/neotask/commit/ddb64429df141135464fe1463ef872fc5e2f1567))
 
 
-### 📝 Documentation (文档更新)
+### Documentation (文档更新)
 
 * **readme:** 修复 Mermaid 标签解析错误并同步架构规划 ([c50223c](https://github.com/neopen/neotask/commit/c50223c1264289c26f47c2c79dd3163c7744436b))
 * **readme:** 补充 HelpenX 与星阵万象站点外链 ([4a569bb](https://github.com/neopen/neotask/commit/4a569bb41b101c6cea75aae847353b213c123245))
@@ -179,7 +203,7 @@
 * 修复 README Mermaid 解析错误并同步架构规划 ([3cb9e48](https://github.com/neopen/neotask/commit/3cb9e483f7b4bebbccc4c23b24b81fdf71fe0e03))
 
 
-### 🔧 Other Changes (其他变更)
+### Other Changes (其他变更)
 
 * **merge:** 合并 main（v1.1.2）到 dev，保留发布基线 ([066417f](https://github.com/neopen/neotask/commit/066417fbe401c8ef6a2191db2b048fa91e06d68b))
 * **merge:** 合并 v1.2 性能优化与轻量监控到 main ([9dc076a](https://github.com/neopen/neotask/commit/9dc076aebe1484291a6306f51efd7157e0f69155))
@@ -187,21 +211,21 @@
 ## [1.1.2](https://github.com/neopen/neotask/compare/v1.1.1...v1.1.2) (2026-11-18)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * v1.1.2 调度精度与执行器配置修复 ([#47](https://github.com/neopen/neotask/issues/47)) ([65bbfdb](https://github.com/neopen/neotask/commit/65bbfdb6bb0404b53d1178150045502b38042fc2))
 
 ## [1.1.1](https://github.com/neopen/neotask/compare/v1.1.0...v1.1.1) (2026-11-15)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * v1.1.1 稳定性与升级体验补丁 ([#44](https://github.com/neopen/neotask/issues/44)) ([1180660](https://github.com/neopen/neotask/commit/1180660c73981a35b1d280481ef07a609d077724))
 
 ## [1.1.0](https://github.com/neopen/neotask/compare/v1.0.8...v1.1.0) (2026-11-13)
 
 
-### ✨ Features (新功能)
+### Features (新功能)
 
 * **api:** 定稿外部 task_id 幂等语义并补齐 TaskScheduler 异步存在性检查 ([ee0d77c](https://github.com/neopen/neotask/commit/ee0d77ce38fc6782b67a08ecc7c3385e1c0f264e))
 * **checkpoint:** CheckpointRepository 三后端实现与独立工厂 ([ca4c629](https://github.com/neopen/neotask/commit/ca4c629b656e475065ec008943e314199e24fcee))
@@ -216,7 +240,7 @@
 * **storage:** 新增 statements_transaction 多语句事务原语 ([c61fc0f](https://github.com/neopen/neotask/commit/c61fc0fc4080e82ced0baa6076bbde5c5b16423f))
 
 
-### 📝 Documentation (文档更新)
+### Documentation (文档更新)
 
 * **contract:** 冻结执行面线协议并改写路线图为控制面/执行面定位 ([ae95075](https://github.com/neopen/neotask/commit/ae95075be4d3505b984b1e6c450180aa684bc2d9))
 * **examples:** 批次 3 Checkpoint 与 Blackboard 示例、索引导航与文档同步 ([a0cc31e](https://github.com/neopen/neotask/commit/a0cc31ed8fabd90243af40f0737cca42f8bd7ada))
@@ -224,7 +248,7 @@
 * 批次 2 文档、示例索引与设计进度同步 ([e5fc224](https://github.com/neopen/neotask/commit/e5fc224ab42953f8a6e6579f0e6b499e7f062929))
 
 
-### 🔧 Other Changes (其他变更)
+### Other Changes (其他变更)
 
 * **merge:** 合并 dev 的 1.1.0 本地能力组件到 main ([09b5872](https://github.com/neopen/neotask/commit/09b587212007fe8142fe75bcb7822a467fcc9554))
 * **merge:** 合并 main（v1.0.8）到 dev，保留 1.0.8 版本基线 ([5ed9988](https://github.com/neopen/neotask/commit/5ed9988c57d46508fa585bd5470aa25a43449fb6))
@@ -232,56 +256,56 @@
 ## [1.0.8](https://github.com/neopen/neotask/compare/v1.0.7...v1.0.8) (2026-11-11)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * 事件驱动调度、EventBus 背压与万级任务性能可靠性提升（v1.0.8） ([#40](https://github.com/neopen/neotask/issues/40)) ([c486c02](https://github.com/neopen/neotask/commit/c486c02981dba2074f11377ea90e3c445dc8ed41))
 
 ## [1.0.7](https://github.com/neopen/neotask/compare/v1.0.6...v1.0.7) (2026-11-10)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * v1.0 本地能力与稳定性（停机/批量语义、日志统一、存储迁移与压测） ([#38](https://github.com/neopen/neotask/issues/38)) ([920dde4](https://github.com/neopen/neotask/commit/920dde41edb397fea6d46cc395d4c37c65dfe314))
 
 ## [1.0.6](https://github.com/neopen/neotask/compare/v1.0.5...v1.0.6) (2026-11-08)
 
 
-### ⚡ Performance Improvements (性能优化)
+### Performance Improvements (性能优化)
 
 * 存储并发、批量提交的性能优化与提交路径优化 ([#36](https://github.com/neopen/neotask/issues/36)) ([2fa8f6b](https://github.com/neopen/neotask/commit/2fa8f6b05fe226f62eda5228e8a3fc63c9b0ba17))
 
 ## [1.0.5](https://github.com/neopen/neotask/compare/v1.0.4...v1.0.5) (2026-10-29)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * 修复跨事件循环等待、手动重试、Cron 别名与优雅停机问题 ([#34](https://github.com/neopen/neotask/issues/34)) ([9d85201](https://github.com/neopen/neotask/commit/9d852015191fe1ae1803e5ad51da576fbc1c7fc6))
 
 
-### 💄 Styles (代码样式)
+### Styles (代码样式)
 
 * 格式 ([#32](https://github.com/neopen/neotask/issues/32)) ([fd3f019](https://github.com/neopen/neotask/commit/fd3f019c0844acdc1d983a7e4ee015ef741393ac))
 
 ## [1.0.4](https://github.com/neopen/neotask/compare/v1.0.3...v1.0.4) (2026-10-04)
 
-### 💄 Styles (代码样式)
+### Styles (代码样式)
 
 * Dev ([#26](https://github.com/neopen/neotask/issues/26)) ([cd2cd8a](https://github.com/neopen/neotask/commit/cd2cd8aeaa9b01a5c17e2db445f3673e80674dbb))
 
 ## [1.0.3](https://github.com/neopen/neotask/compare/v1.0.2...v1.0.3) (2026-10-03)
 
 
-### 🐛 Bug Fixes (问题修复)
+### Bug Fixes (问题修复)
 
 * 合并Dev ([#18](https://github.com/neopen/neotask/issues/18)) ([74996d5](https://github.com/neopen/neotask/commit/74996d5a067b3e0275a54992b14efe969ab30fde))
 
 
-### 📝 Documentation (文档更新)
+### Documentation (文档更新)
 
 * 修复文档 ([#17](https://github.com/neopen/neotask/issues/17)) ([f36be26](https://github.com/neopen/neotask/commit/f36be26e86f9314dabdde5e794ea3f559c3fc172))
 
 
-### 💄 Styles (代码样式)
+### Styles (代码样式)
 
 * 合并 ([#24](https://github.com/neopen/neotask/issues/24)) ([fa6654a](https://github.com/neopen/neotask/commit/fa6654ab4a5509a2c1c2c4362d130d3e000c1356))
 

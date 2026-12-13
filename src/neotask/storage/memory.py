@@ -1361,6 +1361,15 @@ class MemoryQueueRepository(QueueRepository):
                 debug(f"Queue peek: {result}")
             return result
 
+    async def snapshot(self) -> List[Tuple[str, int, float]]:
+        """返回内存队列快照；内存后端不支持持久化延迟队列。"""
+        with self._lock:
+            return [
+                (task_id, priority, 0.0)
+                for priority, _, task_id in self._heap
+                if task_id not in self._removed
+            ]
+
     async def count_by_priority(self) -> Dict[Any, int]:
         """统计各优先级排队任务数（跳过墓碑；系统保留带聚合为 ``system``）"""
         with self._lock:

@@ -2112,6 +2112,27 @@ class SQLiteQueueRepository(QueueRepository):
         await conn.commit()
         return changed
 
+    async def snapshot(self) -> List[Tuple[str, int, float]]:
+        """返回队列快照（含延迟任务的剩余秒数）。"""
+        await self._ensure_init()
+        cursor = await self._conn.execute(
+            "SELECT task_id, priority, execute_at FROM queue"
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        now = time.time()
+        return [
+            (
+                task_id,
+                int(priority),
+                max(0.0, float(execute_at) - now)
+                if execute_at is not None else 0.0,
+            )
+            for task_id, priority, execute_at in rows
+        ]
+
     async def count_by_priority(self) -> Dict[Any, int]:
         """按优先级分组计数（走 idx_queue_order 索引；系统带聚合为 ``system``）"""
         await self._ensure_init()

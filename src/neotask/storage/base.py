@@ -1032,6 +1032,14 @@ class QueueRepository(ABC):
     async def contains(self, task_id: str) -> bool:
         return False
 
+    async def snapshot(self) -> List[Tuple[str, int, float]]:
+        """返回队列快照 ``(task_id, priority, remaining_delay)``。
+
+        用于备份/迁移；默认不支持的后端返回空列表。``remaining_delay`` 为
+        距离到期的剩余秒数，即时任务为 ``0``。
+        """
+        return []
+
     async def count_by_priority(self) -> Dict[Any, int]:
         """统计各优先级的排队任务数；不支持的后端返回空字典。
 

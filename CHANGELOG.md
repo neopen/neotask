@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.8.1](https://github.com/neopen/neotask/compare/v1.8.0...v1.8.1) (2026-12-13)
+
+
+### Documentation (文档更新)
+
+* 标准化 CHANGELOG 并补全 1.8.0 说明（去图标） ([69ab95f](https://github.com/neopen/neotask/commit/69ab95fe906e06eee2506e0e6d5e3cde4dad7f11))
+
 ## [1.8.0](https://github.com/neopen/neotask/compare/v1.7.1...v1.8.0) (2026-12-13)
 
 ### Features (新功能)

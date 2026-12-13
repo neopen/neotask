@@ -70,6 +70,8 @@ def test_pool_diagnostics_include_recent_error_without_task_data():
     try:
         task_id = pool.submit({"secret": "payload"})
         assert _wait_until(lambda: (pool.get_task(task_id) or {}).get("status") == "failed")
+        # 指标由事件处理器异步更新，状态已 failed 时计数可能尚未落到快照
+        assert _wait_until(lambda: int((pool.get_metrics() or {}).get("failed") or 0) >= 1)
         bundle = pool.get_diagnostics(recent_error_limit=5)
     finally:
         pool.shutdown()

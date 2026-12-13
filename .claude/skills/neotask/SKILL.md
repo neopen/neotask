@@ -570,7 +570,7 @@ server.stop()
 - 单任务最大数据量：10MB
 - 内存模式最大并发：1000
 - 超时范围：1-3600 秒
-- 优先级范围：1-5（1 最高）
+- 优先级范围：0-3（0 最高，3 最低；v1.9 系统保留带不对用户开放）
 - 最大延迟：30 天
 
 ## 向用户询问
@@ -591,3 +591,13 @@ server.stop()
 - 按时调用 `shutdown()` 或使用 `with` 语句自动清理
 - 使用异步 executor 以获得最佳性能
 - 生产环境推荐 `storage_type="sqlite"` 持久化
+
+## v1.9 运维与多进程
+
+- 运维 CLI：`neotask deadletters list|count|status|replay|purge`、`neotask diagnose`、
+  `neotask worker` / `neotask worker status --state-file FILE`。
+- 多进程：`workers > 1` 仅支持 Redis；control 进程负责周期任务、维护扫描与事件消费者，
+  worker 只执行任务。SQLite 仍单写入者。
+- 逻辑备份/迁移：`scripts/storage_backup.py`、`storage_restore.py`、`storage_migrate.py`；
+  事件存储与幂等记录不在归档范围。
+- 详见 `docs/neotask-v1.9-plan.md` 与 `docs/neotask-multiprocess-deployment.md`。

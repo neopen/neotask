@@ -402,7 +402,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 | `pool.report_failure(task_id, reason)` | 同上，仅接受 `RUNNING` 任务 |
 | 超时（`ttl`） | 按普通失败进入重试策略；重试耗尽后 `failed`。重派入队使用系统保留优先级带 |
 | 人工等待（`wait_for_signal`） | `running` → `waiting`，释放 worker 槽位，不完成 future；等待期间不参与 `ttl` 与自动重试 |
-| `signal` 唤醒 | `waiting` → `pending` → 重新执行 Handler；先到先得，重复 signal 无效 |
+| `signal` 唤醒 | `waiting` → `pending` → 重新执行 Handler；先到先得，重复 signal 无效；重新入队使用系统保留优先级带 |
 | 等待超时（`timeout` / `waiting_timeout`） | `waiting` → `failed`，`failure_reason="waiting_timeout"`，不自动重试 |
 | 手动重试 | `failed` → `pending`，保留 checkpoint |
 
@@ -762,3 +762,22 @@ terminal commit → outbox → publish → target ack → mark acked
   TTL，过期不得用于放置；NeoTask 只上报，放置决策归 NeoFlow。
 - [ ] 三个端口可使用不同传输；状态以 `task_id` + 状态机为准，不以到达顺序为准；单端口
   故障不拖垮本地执行。
+
+---
+
+## 15. v1.9 单机多进程与运维接口
+
+- 部署形态：单机内一个 control（`TaskScheduler`）+ N 个 worker（`TaskPool`），共享 Redis
+  队列、延迟队列、锁与心跳；每个进程 `node_id = hostname-pid` 唯一。
+- 角色隔离：control 负责启动恢复、维护扫描、周期任务与持久化事件消费者；worker 关闭
+  这些能力，只拉取/执行、持锁与心跳。`workers > 1` 仅允许 Redis；SQLite 仍单写入者。
+- 节点状态新增 `draining`：停机时先停止本地拉取并标记排空，心跳继续；`draining` 节点
+  在心跳有效期内视为存活，不被同伴回收。worker 停止后再注销节点。
+- 停机行为：`shutdown_drain_scope=local` 只排空本进程在途任务，不等待共享队列清空；
+  未消费积压保留给其他进程或下次启动。
+- 崩溃回收：进程退出后由父进程重启；旧进程 RUNNING 任务在心跳超时后由同伴回收为
+  PENDING，并按系统保留档 `RECOVERY` 入队。语义仍是 at-least-once。
+- 运维入口：`neotask worker` / `worker status`、`neotask deadletters`、`neotask diagnose`、
+  `scripts/storage_{backup,restore,migrate}.py`。指标命名与 CLI 输出格式不属于线协议。
+- 归档边界：逻辑备份覆盖任务、队列（含延迟剩余时间）、最新 checkpoint、周期任务与执行
+  记录；事件存储与幂等记录显式排除。`memory` 只能通过进程内迁移函数落盘。

@@ -34,10 +34,12 @@ NeoTask 示例索引（examples/）
 26_reliable_events.py    可靠持久事件    事件原子落库、进度事件、重试/死信重放与重启续读
 27_idempotency_and_query.py 幂等与查询    v1.7 幂等键、结构化字段/查询、结构化错误与 wait_all 视图
 28_custom_executor.py      执行扩展点    v1.8 注册自定义执行器、构造期选项与逐任务透传选项
+29_multiprocess.py         多进程部署    v1.9 control+workers、共享 Redis 队列/锁、聚合状态与优雅停机
 99_all_features.py       完整演示        即时+优先级+批量+事件+进度+统计+定时（约 7 秒）
 
 说明：
 - 示例默认使用 memory 存储；需要持久化时参考 11_sqlite_persistence.py。
 - 周期/Cron 任务在 memory 模式下重启会丢失，生产环境请使用 sqlite 或 redis。
 - 延时任务按截止时间提升、入队事件即时唤醒 Worker，触发开销通常在几十毫秒内（精度对比见 15_low_jitter_delay.py）。
-- 存储迁移工具（memory → SQLite/Redis、SQLite → Redis）见 scripts/migrate_*.py。
+- 存储迁移/备份/恢复工具见 scripts/storage_migrate.py、storage_backup.py、storage_restore.py；
+  memory → SQLite/Redis 需在源进程内调用 scripts/migrate_memory_*.py 的函数。

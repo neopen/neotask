@@ -9,10 +9,10 @@ description = "NeoTask — 轻量级纯 Python 异步任务队列与调度器：
 readme = "README.md"
 license = {text = "Apache-2.0"}
 authors = [
-    {name = "neopen", email = "helpenx+task@gmail.com"}
+    {name = "neopen", email = "neopen.dev@gmail.com"}
 ]
 maintainers = [
-    {name = "neopen", email = "helpenx+task@gmail.com"}
+    {name = "neopen", email = "neopen.dev@gmail.com"}
 ]
 keywords = [
     # 英文关键词（功能 + 领域，提升 PyPI 检索命中）

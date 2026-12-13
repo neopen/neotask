@@ -717,7 +717,7 @@ Apache License 2.0 © 2026 neopen（余一叶知秋尽）
 
 - 项目主页：https://github.com/neopen/neotask
 - 作者：neopen
-- 邮箱：helpenx@gmail.com
+- 邮箱：neopen.dev@gmail.com
 - 文档：https://task.helpenx.com/docs/latest/
 - 博客: https://pengline.cn/
 - 星阵万象: https://helpenx.com/

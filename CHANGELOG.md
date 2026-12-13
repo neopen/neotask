@@ -6,6 +6,18 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.8.0](https://github.com/neopen/neotask/compare/v1.7.1...v1.8.0) (2026-12-13)
+
+
+### ✨ Features (新功能)
+
+* v1.8 执行扩展点与完成路径吞吐治理 ([#88](https://github.com/neopen/neotask/issues/88)) ([da9e9ec](https://github.com/neopen/neotask/commit/da9e9ec070b896839d648bcfe3338059b004f4e9))
+
+
+### 🔧 Other Changes (其他变更)
+
+* 文档优化 ([#86](https://github.com/neopen/neotask/issues/86)) ([dca6871](https://github.com/neopen/neotask/commit/dca6871259ce8c1fb75402d723f6b8197d6c83c9))
+
 ## [1.7.1](https://github.com/neopen/neotask/compare/v1.7.0...v1.7.1) (2026-12-11)
 
 

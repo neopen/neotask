@@ -219,8 +219,8 @@ def test_label_values_escape_backslash_quote_and_newline():
 
     expected_labels = 'node_id="node\\"\\\\\\nnext",storage_backend="mem\\"\\\\\\nory"'
     assert f"neotask_pending{{{expected_labels}}} 2" in output
-    # 每个指标一对 HELP/TYPE；14 个标量样本 + 4 个优先级队列样本
-    assert len(output.splitlines()) == len(METRIC_NAMES) * 2 + 14 + 4
+    # 每个指标一对 HELP/TYPE；14 个标量样本 + 4 个用户优先级 + 1 个系统档样本
+    assert len(output.splitlines()) == len(METRIC_NAMES) * 2 + 14 + 5
 
 
 def test_queue_depth_is_exported_per_priority(snapshot):

@@ -28,7 +28,7 @@ from typing import (
     Union,
 )
 
-from neotask.common.constants import EventType
+from neotask.common.constants import EventType, RequeueSource, SystemPriority
 from neotask.common.exceptions import (
     UnknownGroupError,
     UnsupportedFeatureError,
@@ -689,14 +689,14 @@ class TaskPool:
                 await self._queue_scheduler.start()
                 if self._config.storage_type == StorageType.SQLITE:
                     await self._lifecycle.restore_abandoned_running_tasks(
-                        self._queue_scheduler.restore,
+                        self._queue_scheduler.restore_recovery,
                         contains=self._queue_scheduler.contains,
                     )
                 # 进程崩溃时预取器已从队列弹出、但尚未执行的任务会从队列中
                 # 消失而只留在任务表里；只恢复曾成功入队的记录，显式创建但
                 # 从未入队的任务不会被自动执行。重复 push 按 task_id 幂等。
                 await self._lifecycle.restore_pending_tasks(
-                    self._queue_scheduler.restore,
+                    self._queue_scheduler.restore_recovery,
                     contains=self._queue_scheduler.contains,
                 )
                 await self._restore_unenqueued_pending()
@@ -1879,8 +1879,10 @@ class TaskPool:
             return False
 
         try:
-            queued = await self._queue_scheduler.push(
-                task_id, task.priority.value
+            queued = await self._queue_scheduler.push_internal(
+                task_id,
+                SystemPriority.SIGNAL,
+                source=RequeueSource.SIGNAL,
             )
         except Exception as exc:
             error(f"Signal for task {task_id} could not be enqueued: {exc}")
@@ -2310,7 +2312,7 @@ class TaskPool:
         with self._counter_lock:
             cancelled_count = self._cancelled_count
 
-        queue_depth: Dict[int, int] = {}
+        queue_depth: Dict[Any, int] = {}
         try:
             queue_depth = await self._queue_scheduler.count_by_priority()
         except Exception as e:
@@ -2373,6 +2375,7 @@ class TaskPool:
             "group_deferrals": self._worker_pool.get_group_deferrals(),
             "group_deferrals_total": self._worker_pool.group_deferrals_total(),
             "lock_metrics": self._lock_metrics_snapshot(),
+            "internal_requeues": self._queue_scheduler.internal_requeues_snapshot(),
             "event_store": await self._event_metrics_snapshot(),
         }
 

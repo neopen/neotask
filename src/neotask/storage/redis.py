@@ -2541,19 +2541,24 @@ class RedisQueueRepository(QueueRepository):
             keys=[self._delayed_key, self._queue_key, self._delayed_priority_key]
         ))
 
-    async def count_by_priority(self) -> Dict[int, int]:
+    async def count_by_priority(self) -> Dict[Any, int]:
         """按优先级统计排队任务数（每个档位一次 ZCOUNT，合并为一个 pipeline）"""
         client = await self._get_client()
         levels = [level.value for level in TaskPriority]
         pipe = client.pipeline(transaction=False)
         for level in levels:
             pipe.zcount(self._queue_key, level, level)
+        pipe.zcount(self._queue_key, "-inf", "-1")
         results = await pipe.execute()
-        return {
+        counts: Dict[Any, int] = {
             level: int(count)
-            for level, count in zip(levels, results)
+            for level, count in zip(levels, results[:-1])
             if int(count) > 0
         }
+        system = int(results[-1])
+        if system:
+            counts["system"] = system
+        return counts
 
     async def peek(self, count: int = 1) -> List[str]:
         """查看队首任务"""

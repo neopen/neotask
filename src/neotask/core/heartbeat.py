@@ -31,7 +31,11 @@ except ImportError:  # pragma: no cover
     ConnectionPool = None  # type: ignore[assignment]
     HAS_REDIS = False
 
-from neotask.common.constants import REDIS_KEY_PREFIX
+from neotask.common.constants import (
+    REDIS_KEY_PREFIX,
+    RequeueSource,
+    SystemPriority,
+)
 from neotask.common.logger import debug, warning
 from neotask.models.config import HeartbeatConfig
 from neotask.models.task import Task, TaskStatus
@@ -298,8 +302,10 @@ class HeartbeatManager:
                 return False
 
             try:
-                queued = await queue_scheduler.push(
-                    task.task_id, task.priority.value
+                queued = await queue_scheduler.push_internal(
+                    task.task_id,
+                    SystemPriority.RECOVERY,
+                    source=RequeueSource.RECOVERY,
                 )
             except BaseException:
                 task.status = TaskStatus.RUNNING

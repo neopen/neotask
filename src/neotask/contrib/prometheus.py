@@ -136,6 +136,24 @@ def _success_rate(snapshot: Mapping) -> Any:
     return completed / finished
 
 
+def _internal_requeue_lines(snapshot: Mapping, labels: str) -> list:
+    """渲染系统内部重排队计数器（按 signal/timeout/recovery 区分）。"""
+    requeues = snapshot.get("internal_requeues")
+    if not isinstance(requeues, Mapping):
+        return []
+    lines = [
+        "# HELP neotask_internal_requeues_total "
+        "Total number of system-internal requeues by source",
+        "# TYPE neotask_internal_requeues_total counter",
+    ]
+    for source, count in requeues.items():
+        lines.append(
+            f'neotask_internal_requeues_total{{{labels},'
+            f'source="{_escape_label(source)}"}} {_format_number(count)}'
+        )
+    return lines
+
+
 def _lock_metric_lines(snapshot: Mapping, labels: str) -> list:
     """渲染锁可靠性计数器。
 
@@ -235,6 +253,10 @@ class MetricsExporter:
                 f"neotask_queue_depth{{{labels},priority=\"{priority}\"}} "
                 f"{_format_number(_queue_depth(snapshot, priority))}"
             )
+        lines.append(
+            f'neotask_queue_depth{{{labels},priority="system"}} '
+            f'{_format_number(_queue_depth(snapshot, "system"))}'
+        )
 
         group_specs = (
             (
@@ -260,6 +282,7 @@ class MetricsExporter:
                 )
 
         lines.extend(_lock_metric_lines(snapshot, labels))
+        lines.extend(_internal_requeue_lines(snapshot, labels))
         return "\n".join(lines) + "\n"
 
     def render(self) -> str:

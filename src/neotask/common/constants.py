@@ -66,6 +66,30 @@ class EventType:
     SIGNAL_REVERTED = "task.signal_reverted"
 
 
+class SystemPriority:
+    """仅系统内部使用的保留优先级带，高于全部用户优先级。
+
+    用户优先级固定为 ``0..3``；本类不扩展 ``TaskPriority`` 枚举，避免系统
+    档位成为公开可传值。数值越小越先出队，具体数值是实现细节，契约只承诺
+    “高于用户带、仅内部可用”。
+    """
+
+    MIN = -8
+    MAX = -1
+    SIGNAL = -3      # signal 唤醒续跑（最高）
+    TIMEOUT = -2     # 执行/等待超时后的重派
+    RECOVERY = -1    # 启动恢复、死节点/孤儿回收
+    ALL = frozenset(range(MIN, MAX + 1))
+
+
+class RequeueSource:
+    """系统内部重排队来源（用于指标区分，不写入任务记录）。"""
+
+    SIGNAL = "signal"
+    TIMEOUT = "timeout"
+    RECOVERY = "recovery"
+
+
 class FailureReason:
     """任务失败原因标识（写入 ``Task.failure_reason``）。
 

@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Optional
 import copy
 import json
 
+from neotask.common.exceptions import InvalidPriorityError
+
 
 class TaskStatus(str, Enum):
     """Task status enumeration.
@@ -65,11 +67,27 @@ class TaskPriority(Enum):
 
     @classmethod
     def from_value(cls, value: int) -> "TaskPriority":
-        """Create from integer value."""
+        """宽松还原（内部兼容）：未知值回退 ``NORMAL``。
+
+        公开入口必须使用 :meth:`coerce`，系统保留带不会被静默接受。
+        """
         for priority in cls:
             if priority.value == value:
                 return priority
         return cls.NORMAL
+
+    @classmethod
+    def coerce(cls, value: Any) -> "TaskPriority":
+        """严格转换公开优先级：只接受枚举或 ``0..3`` 的整数。"""
+        if isinstance(value, cls):
+            return value
+        if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value not in (0, 1, 2, 3)
+        ):
+            raise InvalidPriorityError(value)
+        return cls(value)
 
 
 def _elapsed_ms(start: Optional[datetime], end: Optional[datetime]) -> Optional[float]:

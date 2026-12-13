@@ -2112,8 +2112,8 @@ class SQLiteQueueRepository(QueueRepository):
         await conn.commit()
         return changed
 
-    async def count_by_priority(self) -> Dict[int, int]:
-        """按优先级分组计数（走 idx_queue_order 索引）"""
+    async def count_by_priority(self) -> Dict[Any, int]:
+        """按优先级分组计数（走 idx_queue_order 索引；系统带聚合为 ``system``）"""
         await self._ensure_init()
         conn: Any = self._conn
         cursor = await conn.execute(
@@ -2123,7 +2123,17 @@ class SQLiteQueueRepository(QueueRepository):
             rows = await cursor.fetchall()
         finally:
             await cursor.close()
-        return {int(priority): int(count) for priority, count in rows}
+        counts: Dict[Any, int] = {}
+        system = 0
+        for priority, count in rows:
+            priority = int(priority)
+            if priority < 0:
+                system += int(count)
+            else:
+                counts[priority] = int(count)
+        if system:
+            counts["system"] = system
+        return counts
 
     async def peek(self, count: int = 1) -> List[str]:
         if count <= 0:

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Optional, cast
 
-from neotask.common.constants import FailureReason
+from neotask.common.constants import FailureReason, RequeueSource, SystemPriority
 from neotask.common.error_codes import (
     DEFAULT_TRACEBACK_MAX_BYTES,
     TaskErrorCode,
@@ -345,7 +345,10 @@ class WorkerPool:
         return self._group_gate.snapshot()
 
     async def _resolve_task_priority(self, task_id: str) -> int:
-        """从存储还原任务的优先级，供 drain_back 重新入队使用"""
+        """还原任务的入队优先级；优先保留进程内的系统档提示"""
+        override = self._queue.resolve_priority(task_id)
+        if override is not None:
+            return override
         task = await self._lifecycle.get_task(task_id)
         if task is None:
             return TaskPriority.NORMAL.value
@@ -750,6 +753,8 @@ class WorkerPool:
                             max_traceback_bytes=self._error_traceback_max_bytes,
                         ),
                         lock_fence=lock_fence,
+                        requeue_priority=SystemPriority.TIMEOUT,
+                        requeue_source=RequeueSource.TIMEOUT,
                     )
 
                 except Exception as e:
@@ -1036,6 +1041,8 @@ class WorkerPool:
             error_info: Optional[Dict[str, Any]] = None,
             failure_reason: Optional[str] = None,
             lock_fence: Optional[int] = None,
+            requeue_priority: Optional[int] = None,
+            requeue_source: Optional[str] = None,
     ) -> None:
         """处理任务失败和重试（重试策略优先采用任务级覆盖）
 
@@ -1084,9 +1091,19 @@ class WorkerPool:
                 )
                 return
 
-            # 重新入队（带延迟）
+            # 重新入队（带延迟）；系统动作可指定保留档位，其余沿用用户优先级
             delay = retry_delay * new_retry_count
-            requeued = await self._queue.push(task_id, task.priority.value, delay=delay)
+            if requeue_priority is None:
+                requeued = await self._queue.push(
+                    task_id, task.priority.value, delay=delay
+                )
+            else:
+                requeued = await self._queue.push_internal(
+                    task_id,
+                    requeue_priority,
+                    source=requeue_source or RequeueSource.RECOVERY,
+                    delay=delay,
+                )
 
             if not requeued:
                 # 队列已满/禁用，无法重试，直接失败并投递死信

@@ -1361,14 +1361,20 @@ class MemoryQueueRepository(QueueRepository):
                 debug(f"Queue peek: {result}")
             return result
 
-    async def count_by_priority(self) -> Dict[int, int]:
-        """统计各优先级排队任务数（跳过墓碑）"""
+    async def count_by_priority(self) -> Dict[Any, int]:
+        """统计各优先级排队任务数（跳过墓碑；系统保留带聚合为 ``system``）"""
         with self._lock:
-            counts: Dict[int, int] = {}
+            counts: Dict[Any, int] = {}
+            system = 0
             for priority, _, task_id in self._heap:
                 if task_id in self._removed:
                     continue
-                counts[priority] = counts.get(priority, 0) + 1
+                if priority < 0:
+                    system += 1
+                else:
+                    counts[priority] = counts.get(priority, 0) + 1
+            if system:
+                counts["system"] = system
             return counts
 
     async def clear(self) -> None:

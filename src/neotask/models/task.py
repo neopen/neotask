@@ -149,6 +149,8 @@ class Task:
     restore_pending: bool = True
     #: v1.8 执行锁的 fencing token；None 表示该次执行未使用 fencing（旧数据同）
     lock_fence: Optional[int] = None
+    #: v1.8 执行器透传选项（不透明 JSON）；核心不解释，执行时原样交给执行器
+    executor_options: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for storage - 修复 None 值问题"""
@@ -184,6 +186,9 @@ class Task:
             "duration_ms": self.duration_ms,
             "restore_pending": self.restore_pending,
             "lock_fence": self.lock_fence,
+            "executor_options": (
+                dict(self.executor_options) if self.executor_options else None
+            ),
         }
 
     def update_progress(self, progress: float, message: str = "") -> None:
@@ -208,6 +213,9 @@ class Task:
         clone.metadata = copy.deepcopy(self.metadata or {})
         clone.error_info = (
             copy.deepcopy(self.error_info) if self.error_info else None
+        )
+        clone.executor_options = (
+            copy.deepcopy(self.executor_options) if self.executor_options else None
         )
         return clone
 
@@ -277,6 +285,7 @@ class Task:
                 int(data["lock_fence"])
                 if data.get("lock_fence") is not None else None
             ),
+            executor_options=_parse_json_field(data.get("executor_options"), dict),
         )
 
     def start(self, node_id: str) -> None:

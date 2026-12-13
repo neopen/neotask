@@ -179,13 +179,15 @@ failed  → pending   （手动重试）
 | `queue_wait_ms` | float \| null | 排队耗时（`started_at - created_at`） |
 | `duration_ms` | float \| null | 执行耗时（`completed_at - started_at`） |
 | `lock_fence` | int \| null | 内部字段（v1.7.1）：本次执行的锁 fencing token；旧任务或未启用 fencing 为 `null`，调用方不应依赖其值 |
+| `executor_options` | object \| null | 执行器透传选项（v1.8）：不透明 JSON，核心不解释，执行时原样交给执行器；未设置为 `null` |
 
 `cost_tracking` 解析后字段：`{tokens_in, tokens_out, api_calls, currency}`（`currency` 可缺省）。
 
 v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务不入库）：
 `task_type` ≤ 64 字符，`batch_id` ≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
-重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串。字段可缺省，
-缺省取上表默认值；旧 SQLite 库启动时自动补列，旧任务按默认值读取。
+重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串；`executor_options`
+序列化后 ≤ 64 KiB。字段可缺省，缺省取上表默认值；旧 SQLite 库启动时自动补列，
+旧任务按默认值读取。
 
 内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
 锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验
@@ -473,22 +475,176 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 
 ## 12. 2.0 执行面接入（NeoFlow）
 
-2.0 只增加「执行面对接」，不改变 1.x 的任何公开结构。
+> **状态**：2.0 契约草案。1.x 不实现本节；定稿前不构成对 2.0 实现的冻结承诺。
+> 1.x 的公开结构与本地行为不受影响。
 
-| 能力 | 说明 | 复用/新增 |
-| :--- | :--- | :--- |
-| 任务拉取 | NeoTask 从控制面通道拉取任务，消息体沿用第 6 节任务 JSON（`data` 为 JSON 字符串） | 新增 TaskConsumer；候选 Redis Stream 消费者组，确认/重投语义在 2.0 定义 |
-| Handler 执行 | 复用现有 Executor 与 WorkerPool，按 `data` 执行 | 复用 1.x |
-| 事件上报 | 按第 8 节序列化 `task.*` 事件并上报控制面 | 新增 EventReporter；建议至少一次 + 控制面幂等 |
-| 实例注册与心跳 | 复用既有 `NodeManager` / `HeartbeatManager` | 复用 1.x |
-| 控制消息 | 取消、暂停等指令通道 | 1.x 已有本地 `cancel` / `pause`；跨服务通道在 2.0 定义 |
-| 本地重试存储 | 执行面内重试状态不依赖控制面 | 复用 1.x 重试与 checkpoint |
+投递状态机、失败分类与实施拆分见
+[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)。
 
-**2.0 不做**：DAG 拆解、状态推进、任务下发策略、跨服务事件监听。这些是 NeoFlow 控制面的职责。
+2.0 只增加执行面对接。跨边界通信拆成三个**单向端口**，每个端口独立定义传输、可靠性与
+安全边界；允许不同端口使用不同通信方式（例如任务入站用 MQ、事件上报用 HTTPS）。
 
-安装方式上，2.0 的能力作为可选依赖提供，未安装 2.0 的 1.x 用户使用 Memory / SQLite / Redis 本地能力不受任何影响。
+| 方向 | 端口 | 传输候选 | 可靠性 |
+| :--- | :--- | :--- | :--- |
+| NeoFlow → NeoTask | `TaskSource` / `TaskConsumer`（含控制消息） | MQ、Redis Stream、gRPC pull | 至少一次；事务性收件 + ack |
+| NeoTask → NeoFlow | `EventSink` / `EventReporter` | HTTPS webhook、gRPC、MQ | 至少一次；控制面幂等 |
+| NeoTask → NeoFlow | `InstanceRegistry` | HTTPS、gRPC、Redis/MQ | 周期心跳；快照带 TTL |
 
-### 12.1 沙箱资源与信任字段（沙箱组件 1.0 规划）
+Handler 执行、本地重试、Checkpoint 与正在执行的取消/暂停语义仍复用 1.x，不属于跨边界端口。
+
+### 12.1 通用原则
+
+1. 契约只约束消息信封、状态语义、幂等键与每个端口的最小保证，不约束具体传输。
+2. 三个端口彼此独立：出站积压不阻塞本地执行，入站暂停不取消在途任务，注册失败不改变任务状态。
+3. 入站与出站端口至少一次投递；注册端口按周期快照 + TTL，不承诺每条心跳必达。
+   不承诺跨系统 exactly-once 副作用，重复由接收方按稳定键幂等。
+4. 跨端口只通过稳定标识关联：`task_id` / `event_id` / `execution_id` / `sandbox_id` /
+   `message_id` / `instance_id`。
+5. 消息带 `schema_version`；新增字段可选，接收方忽略未知字段；破坏性变更提升版本并至少
+   兼容一个 minor。
+6. 任何端口都不得传输容器 ID、runtime 参数、Socket、挂载路径或宿主凭证。
+
+### 12.2 方向一：任务入站 `TaskSource` / `TaskConsumer`
+
+- 方向：NeoFlow → NeoTask。
+- 任务消息体沿用第 6 节任务 JSON；`data` 仍为 JSON 字符串。
+- 入站信封（草案）：
+
+```json
+{
+  "message_id": "msg_...",
+  "message_type": "task.submit",
+  "schema_version": 1,
+  "sent_at": 1790000000.0,
+  "task": {}
+}
+```
+
+- 投递语义：至少一次的事务性收件。消费者先把任务持久化接收（创建任务 + 入队，启用持久化
+  事件时含 `created` 事件）到本地存储，提交成功后再 ack；消息只负责交付，不在执行期保持
+  未 ack。
+- 入站 claim 只覆盖接收事务，不覆盖执行期；长任务不需要续租消息。执行、重试、等待与恢复
+  由本地队列负责。
+- 跨节点执行互斥依赖共享任务锁 + fence，或由控制面保证同一任务不会同时分配给两个节点；
+  终态写入必须带 fence 校验，旧执行者不得提交结果。
+- 崩溃语义：提交前崩溃 → 消息重投；提交后、ack 前崩溃 → 重投后查重并 ack，不重复创建；
+  执行中崩溃 → 本地存储恢复，不依赖消息重投。
+
+```text
+receive → validate → persist(task + enqueue [+ created]) → ack
+                          └─ local WorkerPool: execute / retry / wait / recover
+```
+
+- 重复消息按 `task_id`（及可选 `idempotency_key`）收敛：已存在则 ack，不重复创建；同键
+  不同参数按幂等冲突处理。执行期仍由状态 CAS + fence 拒绝旧执行者的终态写入。
+- Handler 业务失败不是消息 nack：本地按第 9 节重试或转 `failed`；入站阶段已 ack。
+- 消息格式非法、`schema_version` 不支持或缺少必填字段：拒绝并进入入站死信，不执行；
+  稳定错误码在 2.0 定稿时补充。
+- 顺序：不承诺跨任务全局顺序；同一 `task_id` 只允许一条本地任务记录，执行互斥由任务锁保证。
+
+控制消息使用同一入站端口，`message_type` 为 `control.cancel` / `control.pause` 等：
+
+- 按 `message_id` 幂等；对终态任务重复投递返回成功并对齐当前状态，不产生二次副作用。
+- `cancel` 只接受 `pending` / `running` / `waiting`，语义与 `pool.cancel()` 一致；
+  `pause` 只影响本地拉取，不取消在途任务。
+- 不支持的控制消息 ack 后记录告警，不重投。
+- 针对单任务的控制消息先于任务到达：按 `task_id` 有界退避重试；超过上限进入控制死信并
+  告警，不预写 tombstone。实例级 `pause` / `resume` 不需要任务存在。
+
+### 12.3 方向二：事件与状态上报 `EventSink` / `EventReporter`
+
+- 方向：NeoTask → NeoFlow。
+- 负载沿用第 8 节事件信封；可选携带 `sandbox.*` / `execution.*`（见 12.7）。
+- 投递语义：至少一次。上报端维护独立的 **Publisher / Delivery State**，按目标记录
+  `pending` / `inflight` / `acked` / `dead`；不得复用 v1.6 `EventStore` 的本地消费者位点。
+- 可靠性前提：出站以本地持久化事件为源；未启用 `EventStoreConfig` 时只能尽力而为，
+  不得声称 2.0 出站可靠。
+- 发送源：本地事件与任务状态在同一事务提交后，由 outbox 转发器读取并发布；本地提交
+  成功前不得发布：
+
+```text
+terminal commit → outbox → publish → target ack → mark acked
+                            └─ retry / dead-letter
+```
+
+- 幂等：接收方按 `event_id` 去重；同时按 `task_id` + 状态机推进，重复或乱序事件不得回退
+  状态。同一任务建议携带单调 `sequence`。
+- 顺序：只保证单任务内有序；跨任务不保证。传输无法保序时，接收方按 `sequence` 丢弃过期事件。
+- 重试与死信：指数退避；超过目标上限进入按目标隔离的死信，可查询、可重放；终态事件不得
+  因队列满被静默丢弃。
+- `progress` 事件可节流或采样；终态、重试、等待与控制相关事件不得丢弃。
+- 安全：HTTPS 出站必须校验证书与主机名，并受宿主出口策略约束，防止 SSRF；凭证按目标
+  最小化，不进入事件负载。
+
+### 12.4 方向三：实例注册、心跳与能力/资源上报 `InstanceRegistry`
+
+- 方向：NeoTask → NeoFlow，周期上报。
+- 注册动作即 Shared Contracts 中的 `runtime-registration`；本端口只定义传输方式，
+  不改变其字段语义。
+- 注册载荷（草案）：
+
+```json
+{
+  "instance_id": "node-...",
+  "schema_version": 1,
+  "version": "2.0.0",
+  "started_at": 1790000000.0,
+  "heartbeat_at": 1790000010.0,
+  "status": "active",
+  "capabilities": {
+    "executors": ["async", "thread", "process"],
+    "task_capabilities": ["video_generation"],
+    "sandbox_support": {
+      "backends": ["oci"],
+      "runtime_classes": ["runc"],
+      "isolation": ["CONTAINER"]
+    }
+  },
+  "resources": {
+    "sampled_at": 1790000010.0,
+    "ttl_seconds": 30,
+    "cpu": {"capacity": 8, "available": 6},
+    "memory": {"total_mb": 16384, "free_mb": 8192},
+    "gpu": [
+      {"index": 0, "memory_total_mb": 24576, "memory_free_mb": 18342, "available": true}
+    ]
+  },
+  "labels": {}
+}
+```
+
+- `capabilities` 是**静态能力声明**：执行器类型、沙箱 backend / runtime class / 隔离等级、
+  任务能力（如 `video_generation`）、模型或工具能力。缺省表示未声明，接收方不得推断。
+- `resources` 是**动态资源快照**：CPU/内存/GPU/磁盘、队列深度与在途数。必须带单位、
+  采样时间与有效期；过期快照不得用于放置决策，也不得视为资源预留。
+- `status` 取值沿用 1.x `NodeStatus`：`active` / `stopped` / `failed`。
+- 实际消耗属于 **Usage**，随执行结果或事件上报，不混入注册快照。
+- 上报职责：NeoTask 只报告能力与资源；任务分配到哪个节点由 NeoFlow 决定。
+- `sandbox_support` 在本端口上报，字段见 12.7；未声明或不支持的维度按 fail-closed 处理。
+- 心跳过期即视为实例离线；重连后重新注册全量快照。注册失败不停止本地执行，按退避重试。
+
+### 12.5 混合传输与关联规则
+
+- 三个端口可使用不同传输；契约不要求同一中间件。
+- 端到端状态以 `task_id` + 状态机为准，不以消息到达顺序为准；同一任务的事件必须可排序
+  （`sequence` / `event_id`）。
+- 入站与控制消息共用端口时，控制消息优先处理，但不得绕过状态机校验。
+- 任一端口不可用时的降级必须明确：入站不可用 → 不接收新任务，在途任务继续；出站不可用 →
+  本地继续执行，事件进入持久待投递；注册不可用 → 本地继续执行，NeoFlow 按心跳过期处理。
+- 每个端口独立暴露指标：入站 lag / claim 数 / ack 延迟，出站 pending / 重试 / 死信，
+  注册心跳年龄与能力/资源快照陈旧度。
+
+### 12.6 2.0 不做
+
+- DAG 拆解、状态推进、任务下发与放置策略；这些归 NeoFlow。
+- 内置特定 MQ 厂商 SDK；只提供端口与适配方式。
+- 跨系统事务或 exactly-once 副作用承诺。
+- 未在 12.2 定义的控制指令；远程控制仍受鉴权与传输安全约束。
+
+安装方式上，2.0 的能力作为可选依赖提供，未安装 2.0 的 1.x 用户使用 Memory / SQLite / Redis
+本地能力不受任何影响。
+
+### 12.7 沙箱资源与信任字段（沙箱组件 1.0 规划）
 
 沙箱组件以可选伴随包 `neotask-sandbox` 提供。1.0 起 `data.__helpenx__` 可携带以下可选字段，与 Shared Contracts 的 Task / Sandbox 结构一致：
 
@@ -530,7 +686,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - `sandbox_spec` 只描述命令模型；1.0 不定义"把宿主 Handler 连同依赖送入沙箱"的线协议。
 - 容器 ID、runtime 参数、Adapter 句柄、Socket 与挂载路径等实现细节不进入结果、事件或证明。
 - 未启用沙箱的 1.x 实例收到带策略任务时必须拒绝，不得忽略字段后执行。
-- 2.0 实例在 `runtime-registration` 上报 `sandbox_support`（backend、runtime class、
+- 2.0 实例在实例注册端口（12.4 节）上报 `sandbox_support`（backend、runtime class、
   隔离等级、各维度模式与资源上限）；未声明或不支持的维度按 fail-closed 拒绝，不由提交方推断。
 
 错误码：
@@ -590,3 +746,13 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - [ ] 批量清理先查询 ID 再按 ID 删除，只删终态任务，单次有上限。
 - [ ] `wait_all` 使用共享截止时间，结果顺序与输入一致，不逐任务串行等待。
 - [ ] 失败分支优先读 `error_info.code`，`error` / `failure_reason` 文本仅作展示。
+- [ ] 入站消费者先把任务与入队（及 `created` 事件）持久化提交后再 ack；执行由本地队列负责，
+  不在执行期保持消息未 ack。
+- [ ] 入站查重按 `task_id` / 幂等键收敛；执行互斥由任务锁 + fence 保证；非法消息进入入站死信。
+- [ ] 控制消息按 `message_id` 幂等，并受任务状态机约束；不支持的控制消息 ack 后告警，不重投。
+- [ ] 出站使用独立 Publisher / Delivery State，不复用 `EventStore` 消费位点；以本地持久化
+  事件为源，按 `event_id` 去重、按 `sequence` 排序，终态事件不得丢弃。
+- [ ] 实例注册区分静态 `capabilities`、动态 `resources` 与 `Usage`；资源快照带单位、采样时间与
+  TTL，过期不得用于放置；NeoTask 只上报，放置决策归 NeoFlow。
+- [ ] 三个端口可使用不同传输；状态以 `task_id` + 状态机为准，不以到达顺序为准；单端口
+  故障不拖垮本地执行。

@@ -387,19 +387,34 @@ class TaskPool:
 
     def _init_executor(self, executor: Union[TaskExecutor, Callable, None]) -> TaskExecutor:
         """初始化执行器"""
+        executor_type = self._config.executor_type
+        executor_options = self._config.executor_options
         if executor is None:
             async def default_executor(data):
                 return {"result": "executed", "data": data}
-            return ExecutorFactory.create(default_executor)
+            return ExecutorFactory.create(
+                default_executor,
+                executor_type=executor_type,
+                executor_options=executor_options,
+            )
 
         if isinstance(executor, TaskExecutor):
             return executor
+
+        # 自定义注册执行器：不包装，把原始处理器交给注册工厂，由工厂决定执行模型。
+        if isinstance(executor_type, str):
+            return ExecutorFactory.create(
+                executor,
+                executor_type=executor_type,
+                max_workers=self._config.max_workers,
+                executor_options=executor_options,
+            )
 
         # 显式要求 thread / process / class 时，必须把原始同步函数交给工厂，
         # 否则会被包装成协程并在事件循环线程里直接调用，配置形同虚设。
         # ASYNC / AUTO 保持原有包装行为（同步函数在事件循环内执行）。
         if (not inspect.iscoroutinefunction(executor)
-                and self._config.executor_type
+                and executor_type
                 not in (ExecutorType.THREAD, ExecutorType.PROCESS, ExecutorType.CLASS)):
             async def wrapped_executor(data):
                 return executor(data)
@@ -407,8 +422,9 @@ class TaskPool:
 
         return ExecutorFactory.create(
             executor,
-            executor_type=self._config.executor_type,
-            max_workers=self._config.max_workers
+            executor_type=executor_type,
+            max_workers=self._config.max_workers,
+            executor_options=executor_options,
         )
 
     def _init_storage(self):
@@ -1019,6 +1035,7 @@ class TaskPool:
             retry_delay: Optional[float] = None,
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
+            executor_options: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """提交任务（同步）
 
@@ -1028,6 +1045,7 @@ class TaskPool:
         v1.7 新增 ``task_type`` / ``batch_id`` / ``tags`` / ``metadata``
         （结构化字段）、``max_retries`` / ``retry_delay``（单任务重试覆盖）
         与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）。
+        v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
         """
         self._check_group(group)
         self._ensure_running()
@@ -1053,6 +1071,7 @@ class TaskPool:
                     if idempotency_ttl is None
                     else idempotency_ttl
                 ),
+                executor_options=executor_options,
             )
         )
         return result.task_id if hasattr(result, 'task_id') else result
@@ -1075,6 +1094,7 @@ class TaskPool:
             retry_delay: Optional[float] = None,
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
+            executor_options: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """提交任务（异步）；参数语义同 :meth:`submit`。"""
         self._check_group(group)
@@ -1100,6 +1120,7 @@ class TaskPool:
                 if idempotency_ttl is None
                 else idempotency_ttl
             ),
+            executor_options=executor_options,
         )
         return result.task_id if hasattr(result, 'task_id') else result
 

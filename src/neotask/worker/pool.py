@@ -993,7 +993,8 @@ class WorkerPool:
         try:
             execution = self._executor.execute_with_progress(
                 task.data,
-                progress_callback
+                progress_callback,
+                executor_options=task.executor_options,
             )
             if self._task_timeout:
                 return await asyncio.wait_for(execution, timeout=self._task_timeout)

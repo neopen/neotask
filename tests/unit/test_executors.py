@@ -18,7 +18,9 @@ from neotask import TaskPool, TaskPoolConfig
 from neotask.core.engine import EngineConfig
 from neotask.executor import (
     AsyncExecutor, ThreadExecutor, ProcessExecutor,
-    ClassExecutor, ExecutorFactory, ExecutorType
+    ClassExecutor, ExecutorFactory, ExecutorType,
+    ExecutorNotFoundError, TaskExecutor, get_registry,
+    ExecutorRegistry,
 )
 from neotask.executor.exceptions import ExecutionTimeoutError
 
@@ -113,28 +115,114 @@ async def test_factory_manual_type():
     assert isinstance(executor, ProcessExecutor)
 
 
+class _RecordingExecutor(TaskExecutor):
+    """测试用自定义执行器：记录构造参数并把执行选项回显到结果。"""
+
+    def __init__(self, options=None, max_workers=None):
+        self.options = options
+        self.max_workers = max_workers
+
+    async def execute(self, task_data):
+        return {"options": self.options, "data": task_data}
+
+
+def _recording_factory(func, *, options=None, max_workers=None):
+    return _RecordingExecutor(options=options, max_workers=max_workers)
+
+
+def test_factory_creates_registered_executor_with_options():
+    get_registry().register("tests.recording", _recording_factory)
+    executor = ExecutorFactory.create(
+        lambda data: None,
+        executor_type="tests.recording",
+        executor_options={"backend": "x"},
+        max_workers=2,
+    )
+    assert isinstance(executor, _RecordingExecutor)
+    assert executor.options == {"backend": "x"}
+    assert executor.max_workers == 2
+
+
+def test_factory_unknown_registered_name_raises():
+    with pytest.raises(ExecutorNotFoundError):
+        ExecutorFactory.create(lambda data: None, executor_type="tests.does_not_exist")
+
+
+def test_task_pool_builds_registered_executor_from_config():
+    get_registry().register("tests.recording", _recording_factory)
+    pool = TaskPool(
+        config=TaskPoolConfig(
+            storage_type="memory",
+            executor_type="tests.recording",
+            executor_options={"backend": "y"},
+        )
+    )
+    assert isinstance(pool._executor, _RecordingExecutor)
+    assert pool._executor.options == {"backend": "y"}
+
+
+def test_registry_discovers_entry_points_idempotently(monkeypatch):
+    class _FakeEntryPoint:
+        name = "tests.fake"
+
+        def load(self):
+            return _recording_factory
+
+    monkeypatch.setattr(
+        "neotask.executor.registry._entry_points",
+        lambda group: [_FakeEntryPoint()],
+    )
+    registry = ExecutorRegistry()
+    assert registry.discover() == 1
+    assert registry.get("tests.fake") is _recording_factory
+    assert registry.discover() == 0
+
+
+def test_registry_skips_broken_entry_points(monkeypatch):
+    class _BrokenEntryPoint:
+        name = "tests.broken"
+
+        def load(self):
+            raise ImportError("no such module")
+
+    monkeypatch.setattr(
+        "neotask.executor.registry._entry_points",
+        lambda group: [_BrokenEntryPoint()],
+    )
+    registry = ExecutorRegistry()
+    assert registry.discover() == 0
+    assert registry.get("tests.broken") is None
+
+
+def test_reference_factory_builds_process_executor():
+    from neotask.executor.reference import create_reference_executor
+
+    executor = create_reference_executor(
+        _echo_for_executor, options={"use_cloudpickle": False}, max_workers=2
+    )
+    assert isinstance(executor, ProcessExecutor)
+
+
 def test_task_pool_config_normalizes_executor_type_string():
     """字符串 executor_type 在配置入口归一化为枚举，避免下游身份比较失效"""
     assert TaskPoolConfig(executor_type="thread").executor_type is ExecutorType.THREAD
     assert TaskPoolConfig(executor_type="PROCESS").executor_type is ExecutorType.PROCESS
 
 
-def test_task_pool_config_rejects_unknown_executor_type():
-    """未知字符串在配置构造期即报错，而不是延迟到创建执行器时"""
-    with pytest.raises(ValueError):
-        TaskPoolConfig(executor_type="bogus")
+def test_task_pool_config_keeps_custom_executor_name():
+    """自定义注册名在配置入口原样保留，存在性延后到执行器创建时校验"""
+    assert TaskPoolConfig(executor_type="myorg.custom").executor_type == "myorg.custom"
 
 
 def test_task_pool_config_normalizes_executor_type_assignment():
-    """构造后再赋字符串同样归一化，非法值在赋值处即报错"""
+    """构造后再赋字符串同样归一化：内置名转枚举，自定义名原样保留"""
     config = TaskPoolConfig(storage_type="memory")
     config.executor_type = "thread"
     assert config.executor_type is ExecutorType.THREAD
     config.executor_type = "PROCESS"
     assert config.executor_type is ExecutorType.PROCESS
-
-    with pytest.raises(ValueError):
-        config.executor_type = "bogus"
+    config.executor_type = "myorg.custom"
+    assert config.executor_type == "myorg.custom"
 
 
 def test_task_pool_honors_late_executor_type_assignment():
@@ -153,9 +241,8 @@ def test_engine_config_normalizes_executor_type_assignment():
     config = EngineConfig()
     config.executor_type = "thread"
     assert config.executor_type is ExecutorType.THREAD
-
-    with pytest.raises(ValueError):
-        config.executor_type = "bogus"
+    config.executor_type = "myorg.custom"
+    assert config.executor_type == "myorg.custom"
 
 
 @pytest.mark.parametrize(

@@ -26,19 +26,24 @@ class TaskExecutor(ABC):
     async def execute_with_progress(
         self,
         task_data: Dict[str, Any],
-        progress_callback: Optional[Callable] = None
+        progress_callback: Optional[Callable] = None,
+        executor_options: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        """Execute task with progress reporting.
+        """Execute task with progress reporting and opaque executor options.
 
         Args:
             task_data: Task data
             progress_callback: Async callback for progress updates
                                signature: async def callback(progress: float, message: str)
+            executor_options: Opaque per-task execution options carried by the
+                              task and passed through verbatim; core does not
+                              interpret them. Built-in executors ignore this.
 
         Returns:
             Task result
         """
-        # Default implementation falls back to execute()
+        # Default implementation falls back to execute(); built-in executors
+        # ignore ``executor_options``.
         return await self.execute(task_data)
 
     async def shutdown(self) -> None:

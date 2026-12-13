@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neotask"
-version = "1.7.1"
-description = "NeoTask - 轻量级 Python 异步分布式任务队列，支持即时/延时/周期任务，内置优先级队列、自动重试 | Lightweight Python Async Task Queue Manager"
+version = "1.8.0"
+description = "NeoTask — 轻量级纯 Python 异步任务队列与调度器：即时/延时/周期/Cron、优先级、自动重试与死信、幂等与断点续跑、事件/进度/信号、分组限流、分布式锁与租约、内存/SQLite/Redis 多后端、可扩展执行器 | Lightweight pure-Python async task queue & scheduler: immediate/delayed/periodic/cron, priorities, retries & DLQ, idempotency, checkpoint/resume, events/progress/signals, rate limits, distributed locking, memory/SQLite/Redis backends, pluggable executors"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 authors = [
@@ -15,13 +15,20 @@ maintainers = [
     {name = "neopen", email = "helpenx+task@gmail.com"}
 ]
 keywords = [
-    # 英文关键词
+    # 英文关键词（功能 + 领域，提升 PyPI 检索命中）
     "task-queue", "async", "asyncio", "task-scheduler", "job-queue",
-    "background-tasks", "task-manager", "priority-queue", "cron",
-    "scheduled-tasks", "distributed-tasks", "worker-pool",
+    "background-jobs", "background-tasks", "task-manager", "priority-queue",
+    "cron", "cron-jobs", "scheduled-tasks", "periodic-tasks", "delayed-tasks",
+    "distributed-tasks", "distributed-locking", "worker-pool",
+    "retry", "dead-letter-queue", "idempotency", "checkpoint",
+    "event-bus", "progress-tracking", "task-locking",
+    "sqlite", "redis", "persistence", "observability", "metrics",
+    "task-queue-python",
     # 中文关键词
-    "任务队列", "异步任务", "定时任务", "任务调度", "后台任务", "异常恢复", "错误重试",
-    "优先级队列", "周期任务", "分布式任务", "工作池", "嵌入式任务池", "分布式任务"
+    "任务队列", "异步任务", "定时任务", "任务调度", "延时任务", "周期任务",
+    "后台任务", "异常恢复", "错误重试", "死信队列", "幂等提交", "断点续跑",
+    "优先级队列", "工作池", "嵌入式任务池", "事件总线", "进度上报", "信号等待",
+    "分布式任务", "分布式锁", "分布式调度", "任务持久化", "可观测性",
 ]
 classifiers = [
     # 开发状态
@@ -35,12 +42,15 @@ classifiers = [
     "Operating System :: OS Independent",
     # 编程语言
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     # 框架
     "Framework :: AsyncIO",
+    # 类型
+    "Typing :: Typed",
     # 主题
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Distributed Computing",
@@ -126,6 +136,9 @@ Author = "https://github.com/neopen"
 
 [project.scripts]
 neotask = "neotask.cli:main"
+
+[project.entry-points."neotask.executors"]
+reference-process = "neotask.executor.reference:create_reference_executor"
 
 [tool.setuptools.packages.find]
 where = ["src"]

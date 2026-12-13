@@ -65,6 +65,16 @@ from neotask.storage.base import (
 )
 
 
+#: 写回存储时需从调用方对象隔离的可变容器字段。其余字段（状态枚举、时间戳、
+#: 字符串、标量）不可变或按不可变对待，直接共享引用即可。整对象 ``clone()`` 会
+#: 对每个容器走一遍 ``copy.deepcopy``，而无缓存持有旧容器引用时属于纯浪费；
+#: 只在写入字段命中这些容器时才做一次深拷贝。
+_MUTABLE_CONTAINER_FIELDS = frozenset({
+    "data", "result", "cost_tracking", "metadata", "tags",
+    "error_info", "executor_options",
+})
+
+
 @dataclass
 class _TaskEventMeta:
     """单任务事件水位与计数。"""
@@ -236,10 +246,12 @@ class MemoryTaskRepository(TaskRepository):
                 return False
             await self._append_events_locked(events)
             for field in field_names:
-                setattr(stored, field, getattr(task, field))
+                value = getattr(task, field)
+                if field in _MUTABLE_CONTAINER_FIELDS and value is not None:
+                    value = copy.deepcopy(value)
+                setattr(stored, field, value)
             if "status" in field_names or stored.status != TaskStatus.PENDING:
                 self._start_claims.pop(task.task_id, None)
-            self._tasks[task.task_id] = stored.clone()
         return True
 
     async def save_fields_if_status(
@@ -270,8 +282,10 @@ class MemoryTaskRepository(TaskRepository):
                 return False
             await self._append_events_locked(events)
             for field in field_names:
-                setattr(stored, field, getattr(task, field))
-            self._tasks[task.task_id] = stored.clone()
+                value = getattr(task, field)
+                if field in _MUTABLE_CONTAINER_FIELDS and value is not None:
+                    value = copy.deepcopy(value)
+                setattr(stored, field, value)
             if "status" in field_names or stored.status != TaskStatus.PENDING:
                 self._start_claims.pop(task.task_id, None)
             return True

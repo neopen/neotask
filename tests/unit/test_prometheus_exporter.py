@@ -223,6 +223,37 @@ def test_label_values_escape_backslash_quote_and_newline():
     assert len(output.splitlines()) == len(METRIC_NAMES) * 2 + 14 + 5
 
 
+def test_event_store_metrics_are_exported():
+    snapshot = {
+        "event_store": {
+            "enabled": True,
+            "latest_sequence": 42,
+            "dead_letter_count": 2,
+            "pruned_total": 3,
+            "consumer_lag": {"worker-a": 5, "worker-b": 0},
+            "delivery": {"delivered": 10, "retried": 1, "dead_lettered": 2},
+        }
+    }
+    output = MetricsExporter(FakeProvider(snapshot)).render()
+
+    assert "neotask_event_latest_sequence{node_id=\"\",storage_backend=\"\"} 42" in output
+    assert "neotask_event_dead_letters{node_id=\"\",storage_backend=\"\"} 2" in output
+    assert 'neotask_event_consumer_lag{node_id="",storage_backend="",consumer="worker-a"} 5' in output
+    assert 'neotask_event_consumer_lag{node_id="",storage_backend="",consumer="worker-b"} 0' in output
+    assert "neotask_event_pruned_total{node_id=\"\",storage_backend=\"\"} 3" in output
+    assert 'neotask_event_delivery_total{node_id="",storage_backend="",result="delivered"} 10' in output
+    assert output.count("# TYPE neotask_event_consumer_lag gauge") == 1
+
+
+def test_event_store_disabled_emits_no_event_metrics():
+    output = MetricsExporter(
+        FakeProvider({"event_store": {"enabled": False}})
+    ).render()
+
+    assert "neotask_event_latest_sequence" not in output
+    assert "neotask_event_delivery_total" not in output
+
+
 def test_queue_depth_is_exported_per_priority(snapshot):
     output = MetricsExporter(FakeProvider(snapshot)).render()
 

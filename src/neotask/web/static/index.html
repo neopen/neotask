@@ -108,6 +108,17 @@ __THEME_CSS__
         .queue { --accent: var(--cyan); --accent-soft: var(--blue-soft); }
         .workers { --accent: var(--green); --accent-soft: var(--green-soft); }
         .success { --accent: var(--violet); --accent-soft: var(--violet-soft); }
+        .runtime-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 15px; padding: 0 22px 22px; }
+        .runtime-card { padding: 16px; border: 1px solid var(--border); border-radius: 13px; background: var(--soft); }
+        .runtime-card h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; }
+        .rt-badge { margin-left: auto; padding: 2px 7px; color: var(--muted); background: var(--surface);
+            border: 1px solid var(--border); border-radius: 5px; font-size: 10px; font-weight: 600; }
+        .rt-badge.on { color: var(--green); border-color: color-mix(in srgb,var(--green) 35%,transparent); background: var(--green-soft); }
+        .rt-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 7px 0;
+            border-top: 1px dashed var(--border); font-size: 11px; }
+        .rt-row:first-of-type { border-top: 0; }
+        .rt-row span { color: var(--muted); }
+        .rt-row strong { font-variant-numeric: tabular-nums; font-weight: 650; text-align: right; }
         .panel { overflow: hidden; margin-top: 18px; border: 1px solid var(--border); border-radius: 17px; background: var(--surface); box-shadow: var(--shadow); }
         .panel-head { padding: 20px 22px 15px; }
         .panel-title { gap: 9px; }
@@ -239,7 +250,7 @@ __THEME_CSS__
         @keyframes rise-in { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: none; } }
         @keyframes slide-in { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: none; } }
         @keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
-        @media (max-width:1050px) { .shell { padding: 24px; } .kpis { grid-template-columns: repeat(2,minmax(0,1fr)); } .node-pill { display: none; } }
+        @media (max-width:1050px) { .shell { padding: 24px; } .kpis { grid-template-columns: repeat(2,minmax(0,1fr)); } .node-pill { display: none; } .runtime-grid { grid-template-columns: 1fr; } }
         @media (max-width:700px) {
             .shell { padding: 18px 14px 30px; } h1 { font-size: 17px; } .brand p { font-size: 10px; }
             .topbar { flex-wrap: wrap; } .top-actions { margin-left: auto; }
@@ -248,6 +259,7 @@ __THEME_CSS__
             .controls { width: 100%; justify-content: flex-start; } .controls .select-wrap { flex: 1; }
             .controls select { width: 100%; } .kpis { gap: 10px; } .kpi { padding: 15px; }
             .kpi-value { font-size: 25px; } .kpi-foot { font-size: 10px; }
+            .runtime-grid { gap: 10px; padding: 0 15px 16px; } .runtime-card { padding: 13px; }
             .panel-head { padding: 17px 15px 13px; } .chips { padding: 0 15px 14px; gap: 6px; } .chip { padding: 6px 8px; }
             .toolbar { flex-wrap: wrap; padding: 12px 15px; } .search { max-width: none; flex-basis: 100%; }
             .toolbar-spacer { display: none; } .result-count { flex: 1; }
@@ -313,6 +325,30 @@ __THEME_CSS__
             <article class="kpi queue"><div class="kpi-head"><span class="kpi-label">队列长度</span><span class="kpi-icon"><svg class="icon"><use href="#i-queue"/></svg></span></div><div class="kpi-value" id="kpiQueue">--</div><div class="kpi-foot" id="kpiQueueFoot">等待调度</div></article>
             <article class="kpi workers"><div class="kpi-head"><span class="kpi-label">活跃 Worker</span><span class="kpi-icon"><svg class="icon"><use href="#i-workers"/></svg></span></div><div class="kpi-value" id="kpiWorkers">--</div><div class="kpi-foot" id="kpiWorkersFoot">实时指标</div></article>
             <article class="kpi success"><div class="kpi-head"><span class="kpi-label">任务成功率</span><span class="kpi-icon"><svg class="icon"><use href="#i-check"/></svg></span></div><div class="kpi-value" id="kpiSuccess">--</div><div class="kpi-foot" id="kpiSuccessFoot">终态任务口径</div></article>
+        </section>
+        <section class="panel" aria-labelledby="runtimeTitle">
+            <div class="panel-head"><div class="panel-title"><h2 id="runtimeTitle">运行时状态</h2><span class="readonly">只读</span></div>
+                <p class="panel-subtitle">事件、锁与队列分布来自同一次指标快照；未启用的能力显示为未启用</p></div>
+            <div class="runtime-grid">
+                <article class="runtime-card"><h3>事件存储<span class="rt-badge" id="rtEventBadge">未启用</span></h3>
+                    <div class="rt-row"><span>最新序号</span><strong id="rtEventSeq">--</strong></div>
+                    <div class="rt-row"><span>消费者滞后（最大）</span><strong id="rtEventLag">--</strong></div>
+                    <div class="rt-row"><span>死信</span><strong id="rtDlq">--</strong></div>
+                    <div class="rt-row"><span>投递 成功 / 重试 / 死信</span><strong id="rtDelivery">--</strong></div>
+                </article>
+                <article class="runtime-card"><h3>锁可靠性<span class="rt-badge" id="rtLockBadge">--</span></h3>
+                    <div class="rt-row"><span>续期失败</span><strong id="rtLockRenew">--</strong></div>
+                    <div class="rt-row"><span>锁丢失 / 不确定</span><strong id="rtLockLost">--</strong></div>
+                    <div class="rt-row"><span>过期 fence 拒绝</span><strong id="rtLockStale">--</strong></div>
+                    <div class="rt-row"><span>安全重取</span><strong id="rtLockRegrab">--</strong></div>
+                </article>
+                <article class="runtime-card"><h3>队列分布<span class="rt-badge">priority + system</span></h3>
+                    <div class="rt-row"><span>紧急 / 高</span><strong id="rtQueueHigh">--</strong></div>
+                    <div class="rt-row"><span>普通 / 低</span><strong id="rtQueueLow">--</strong></div>
+                    <div class="rt-row"><span>系统保留档</span><strong id="rtQueueSystem">--</strong></div>
+                    <div class="rt-row"><span>内部重排队</span><strong id="rtRequeues">--</strong></div>
+                </article>
+            </div>
         </section>
         <section class="panel" aria-labelledby="tasksTitle">
             <div class="panel-head"><div class="panel-title"><h2 id="tasksTitle">任务明细</h2><span class="readonly">运维操作</span></div><p class="panel-subtitle">指标与筛选计数来自同一次统计快照</p></div>
@@ -533,6 +569,45 @@ __THEME_CSS__
             $('nodeDot').title = stats.storage_backend ? `存储：${stats.storage_backend}` : '节点在线';
             $('countAll').textContent = number(stats.total);
             for (const status of Object.keys(labels)) $(countIds[status]).textContent = number(stats[status === 'success' ? 'completed' : status]);
+            renderRuntime(stats);
+        }
+        function renderRuntime(stats) {
+            const rt = stats && stats.runtime_metrics && typeof stats.runtime_metrics === 'object' ? stats.runtime_metrics : {};
+            const ev = rt.event_store && typeof rt.event_store === 'object' ? rt.event_store : {};
+            const evOn = ev.enabled === true;
+            const evBadge = $('rtEventBadge'); evBadge.textContent = evOn ? '已启用' : '未启用'; evBadge.classList.toggle('on', evOn);
+            $('rtEventSeq').textContent = evOn ? number(ev.latest_sequence) : '--';
+            const lag = ev.consumer_lag && typeof ev.consumer_lag === 'object' ? ev.consumer_lag : {};
+            const lagEntries = Object.entries(lag);
+            const lagMax = lagEntries.reduce((max, entry) => Math.max(max, Number(entry[1]) || 0), 0);
+            $('rtEventLag').textContent = !evOn ? '--' : lagEntries.length ? `${number(lagMax)} · ${lagEntries.length} 个消费者` : '无消费者';
+            $('rtDlq').textContent = evOn ? number(ev.dead_letter_count) : '--';
+            const delivery = ev.delivery && typeof ev.delivery === 'object' ? ev.delivery : {};
+            $('rtDelivery').textContent = evOn ? `${number(delivery.delivered)} / ${number(delivery.retried)} / ${number(delivery.dead_lettered)}` : '--';
+            const lock = rt.lock_metrics && typeof rt.lock_metrics === 'object' ? rt.lock_metrics : {};
+            const lockOn = Object.keys(lock).length > 0;
+            const lockBadge = $('rtLockBadge'); lockBadge.textContent = lockOn ? '计数器' : '无指标'; lockBadge.classList.toggle('on', lockOn);
+            const renew = lock.renew_fail && typeof lock.renew_fail === 'object' ? lock.renew_fail : {};
+            const renewTotal = Object.values(renew).reduce((sum, value) => sum + (Number(value) || 0), 0);
+            const renewEl = $('rtLockRenew'); renewEl.textContent = lockOn ? number(renewTotal) : '--';
+            renewEl.title = lockOn ? `transient ${number(renew.transient)} · missing ${number(renew.missing)} · mismatch ${number(renew.mismatch)}` : '';
+            $('rtLockLost').textContent = lockOn ? `${number(lock.lost_total)} / ${number(lock.lost_uncertain_total)}` : '--';
+            $('rtLockStale').textContent = lockOn ? number(lock.stale_fence_total) : '--';
+            $('rtLockRegrab').textContent = lockOn ? number(lock.regrab_total) : '--';
+            const depth = rt.queue_depth_by_priority && typeof rt.queue_depth_by_priority === 'object' ? rt.queue_depth_by_priority : {};
+            const hasDepth = Object.keys(depth).length > 0;
+            const q = level => depth[level] ?? depth[String(level)] ?? 0;
+            $('rtQueueHigh').textContent = hasDepth ? `${number(q(0))} / ${number(q(1))}` : '--';
+            $('rtQueueLow').textContent = hasDepth ? `${number(q(2))} / ${number(q(3))}` : '--';
+            $('rtQueueSystem').textContent = hasDepth ? number(q('system')) : '--';
+            const requeues = rt.internal_requeues && typeof rt.internal_requeues === 'object' ? rt.internal_requeues : {};
+            const requeueEl = $('rtRequeues');
+            if (Object.keys(requeues).length) {
+                requeueEl.textContent = `${number(requeues.signal)} / ${number(requeues.timeout)} / ${number(requeues.recovery)}`;
+                requeueEl.title = 'signal / timeout / recovery';
+            } else {
+                requeueEl.textContent = '--'; requeueEl.title = '';
+            }
         }
         function cell(text, label, className = '') {
             const td = document.createElement('td'); td.dataset.label = label; if (className) td.className = className;

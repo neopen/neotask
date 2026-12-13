@@ -136,6 +136,71 @@ def _success_rate(snapshot: Mapping) -> Any:
     return completed / finished
 
 
+def _event_metric_lines(snapshot: Mapping, labels: str) -> list:
+    """渲染持久化事件指标：水位、消费者 lag、死信与投递计数。"""
+    event = snapshot.get("event_store")
+    if not isinstance(event, Mapping) or not event.get("enabled"):
+        return []
+
+    lines: list = []
+
+    def gauge_block(
+        name: str,
+        help_text: str,
+        samples: list,
+    ) -> None:
+        samples = [sample for sample in samples if sample[0] is not None]
+        if not samples:
+            return
+        lines.extend([f"# HELP {name} {help_text}", f"# TYPE {name} gauge"])
+        for value, extra in samples:
+            lines.append(
+                f"{name}{{{labels}{extra}}} {_format_number(value)}"
+            )
+
+    gauge_block(
+        "neotask_event_latest_sequence",
+        "Latest persisted event sequence",
+        [(event.get("latest_sequence"), "")],
+    )
+    gauge_block(
+        "neotask_event_dead_letters",
+        "Current number of persisted event dead letters",
+        [(event.get("dead_letter_count"), "")],
+    )
+    lag = event.get("consumer_lag")
+    if isinstance(lag, Mapping):
+        gauge_block(
+            "neotask_event_consumer_lag",
+            "Persisted event consumer lag",
+            [
+                (value, f',consumer="{_escape_label(consumer)}"')
+                for consumer, value in lag.items()
+            ],
+        )
+
+    pruned = event.get("pruned_total")
+    if pruned is not None:
+        lines.extend([
+            "# HELP neotask_event_pruned_total Total number of pruned events",
+            "# TYPE neotask_event_pruned_total counter",
+            f"neotask_event_pruned_total{{{labels}}} {_format_number(pruned)}",
+        ])
+
+    delivery = event.get("delivery")
+    if isinstance(delivery, Mapping):
+        lines.extend([
+            "# HELP neotask_event_delivery_total Event delivery outcomes",
+            "# TYPE neotask_event_delivery_total counter",
+        ])
+        for result, value in delivery.items():
+            lines.append(
+                f'neotask_event_delivery_total{{{labels},'
+                f'result="{_escape_label(result)}"}} {_format_number(value)}'
+            )
+    return lines
+
+
 def _internal_requeue_lines(snapshot: Mapping, labels: str) -> list:
     """渲染系统内部重排队计数器（按 signal/timeout/recovery 区分）。"""
     requeues = snapshot.get("internal_requeues")
@@ -281,6 +346,7 @@ class MetricsExporter:
                     f"{_format_number(count)}"
                 )
 
+        lines.extend(_event_metric_lines(snapshot, labels))
         lines.extend(_lock_metric_lines(snapshot, labels))
         lines.extend(_internal_requeue_lines(snapshot, labels))
         return "\n".join(lines) + "\n"

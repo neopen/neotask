@@ -730,7 +730,7 @@ Thanks to all contributors and the open source community for their support.
 ## Contact
 
 - GitHub：https://github.com/neopen/neotask
-- Email：helpenx@gmail.com
+- Email：neopen.dev@gmail.com
 - Docs：https://task.helpenx.com/en/docs/latest/
 - Blog: https://pengline.cn/
 - HelpenX: https://helpenx.com/

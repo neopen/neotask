@@ -851,5 +851,5 @@ Copyright (c) 2025-2026 neopen
 
 - 项目主页：https://github.com/neopen/neotask
 - 作者：NeoPen
-- 邮箱：helpenx@gmail.com
+- 邮箱：neopen.dev@gmail.com
 - 文档：https://pengline.cn/2026/03/0ec8d887591a40c98be76645d33a2f23

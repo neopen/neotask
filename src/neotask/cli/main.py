@@ -18,6 +18,7 @@ _HELP = """NeoTask CLI
 用法：
   neotask webui --executor M:F    启动单节点任务操作台（查看任务、signal/cancel/retry）
   neotask events [参数...]        只读查看持久化事件（sqlite / redis 事件存储）
+  neotask deadletters [操作...]   巡检 / 重放 / 清理事件或任务死信
   neotask --benchmark [参数...]   运行轻量性能自测（用自己的 executor 验证吞吐/延迟）
   neotask benchmark [参数...]     同上（子命令写法）
   neotask --version               显示版本号
@@ -32,6 +33,11 @@ _HELP = """NeoTask CLI
   --limit N               最多返回条数（默认 100）
   --event-type TYPE       按事件类型过滤，可重复传入
   --json                  输出 JSON，便于脚本消费
+
+死信操作（neotask deadletters --help 查看全部）：
+  list|count|status       巡检事件死信；任务死信需 --kind task 且存储为 redis
+  replay --event-id ID    重放单条事件死信
+  purge --yes             清理死信（必须显式确认）
 
 基准参数（与 python -m neotask.benchmark 完全一致）：
   --executor MODULE:FUNC  执行器，如 my_tasks:handle 或 ./bench.py:my_task
@@ -70,6 +76,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from neotask.cli.commands.events import main as events_main
 
         return events_main(args[1:])
+
+    if args[0] in ("deadletters", "--deadletters", "dlq"):
+        from neotask.cli.commands.deadletters import main as dlq_main
+
+        return dlq_main(args[1:])
 
     if args[0] in ("--benchmark", "benchmark"):
         # 延迟导入：只有真正跑基准时才加载任务池依赖

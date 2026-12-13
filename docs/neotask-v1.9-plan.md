@@ -32,6 +32,7 @@
   drain 退出）、聚合指标 state file 与 `worker status`、按进程日志文件。
   实测 3 进程 60 任务全部完成；`taskkill` worker 后自动重启并完成 40 任务；强杀父进程后
   子进程全部退出。
+- 本轮测试报告：[neotask-v1.9-test-report-2026-12-13.md](./neotask-v1.9-test-report-2026-12-13.md)。
 - C8 已完成：路线图状态/计划链接、契约 §15、部署文档、README 中英入口、AGENTS、
   ARCHITECTURE、skills/CLAUDE、`examples/29_multiprocess.py` 均已更新。门禁：
   unit 1188 passed / 20 skipped；integration 148 passed / 2 skipped；distributed 112；

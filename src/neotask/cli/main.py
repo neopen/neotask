@@ -20,6 +20,8 @@ _HELP = """NeoTask CLI
   neotask events [参数...]        只读查看持久化事件（sqlite / redis 事件存储）
   neotask deadletters [操作...]   巡检 / 重放 / 清理事件或任务死信
   neotask diagnose [参数...]      导出脱敏诊断信息包（JSON）
+  neotask worker [参数...]        单机多进程受管启动（workers > 1 仅 Redis）
+  neotask worker status --state-file FILE  查看多进程聚合指标
   neotask --benchmark [参数...]   运行轻量性能自测（用自己的 executor 验证吞吐/延迟）
   neotask benchmark [参数...]     同上（子命令写法）
   neotask --version               显示版本号
@@ -91,6 +93,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from neotask.cli.commands.diagnose import main as diagnose_main
 
         return diagnose_main(args[1:])
+
+    if args[0] in ("worker", "--worker"):
+        from neotask.cli.commands.worker import main as worker_main
+
+        return worker_main(args[1:])
 
     if args[0] in ("--benchmark", "benchmark"):
         # 延迟导入：只有真正跑基准时才加载任务池依赖

@@ -41,6 +41,7 @@ from neotask.common.constants import REDIS_KEY_PREFIX
 class NodeStatus(Enum):
     """节点状态"""
     ACTIVE = "active"  # 活跃
+    DRAINING = "draining"  # 停止拉取、排空在途任务（v1.9）
     STOPPED = "stopped"  # 已停止
     FAILED = "failed"  # 故障
 
@@ -150,6 +151,13 @@ class NodeManager:
 
         return True
 
+    async def mark_draining(self) -> None:
+        """标记节点正在排空，避免同伴在停机期间回收在途任务。"""
+        client = await self._get_client()
+        key = f"{self.NODE_KEY_PREFIX}{self._node_id}"
+        await client.hset(key, "status", NodeStatus.DRAINING.value)
+        await client.hset(key, "last_heartbeat", str(time.time()))
+
     async def heartbeat(self) -> None:
         """上报心跳"""
         client = await self._get_client()
@@ -176,7 +184,10 @@ class NodeManager:
             last_heartbeat = float(data.get("last_heartbeat", 0))
             status = data.get("status", "")
 
-            if status == NodeStatus.ACTIVE.value and (now - last_heartbeat) < self.HEARTBEAT_TIMEOUT:
+            if (
+                    status in (NodeStatus.ACTIVE.value, NodeStatus.DRAINING.value)
+                    and (now - last_heartbeat) < self.HEARTBEAT_TIMEOUT
+                ):
                 active_nodes.append(NodeInfo(
                     node_id=node_id,
                     hostname=data.get("hostname", ""),

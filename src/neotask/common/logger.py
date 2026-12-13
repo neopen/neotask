@@ -13,6 +13,7 @@ See LICENSE File For Details.
 """
 
 import logging
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -444,6 +445,11 @@ class Logger:
             log_path_str = log_path_str.replace('%Y-%m-%d', date_str)
             log_path = Path(log_path_str)
 
+        # 多进程部署时用独立文件，避免多个进程轮转同一个文件
+        tag = os.environ.get("NEOTASK_LOG_TAG", "").strip()
+        if tag:
+            log_path = log_path.with_name(f"{log_path.stem}_{tag}{log_path.suffix}")
+
         # 确保目录存在
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -479,6 +485,26 @@ class Logger:
 
         for lib_name in libraries_to_disable:
             logging.getLogger(lib_name).setLevel(logging.WARNING)
+
+    def set_process_tag(self, tag: str) -> None:
+        """把已打开的文件处理器切换到带进程标签的文件。"""
+        tag = (tag or "").strip()
+        if not tag:
+            return
+        for handler in list(self.logger.handlers):
+            if not isinstance(handler, logging.FileHandler):
+                continue
+            base = Path(handler.baseFilename)
+            if base.stem.endswith(f"_{tag}"):
+                continue
+            target = base.with_name(f"{base.stem}_{tag}{base.suffix}")
+            handler.acquire()
+            try:
+                handler.close()
+                handler.baseFilename = str(target)
+                handler.stream = handler._open()
+            finally:
+                handler.release()
 
     def _check_windows_color(self):
         """检查Windows颜色支持"""
@@ -524,6 +550,11 @@ logger = Logger(name="NeoTask")
 
 
 # 方便使用的函数
+
+def set_process_tag(tag: str) -> None:
+    """给当前进程的文件日志加后缀，避免多进程轮转同一文件。"""
+    logger.set_process_tag(tag)
+
 
 def is_debug_enabled() -> bool:
     """DEBUG 级别是否开启。

@@ -681,13 +681,19 @@ class TaskPool:
                     self._event_repo, "ensure_ready"
                 ):
                     await self._event_repo.ensure_ready()
-                if self._event_dispatcher is not None:
+                if (
+                    self._event_dispatcher is not None
+                    and self._config.event_dispatcher_enabled
+                ):
                     await self._event_dispatcher.start()
                 # 启动核心组件
                 self._lifecycle.start_progress_flusher()
                 await self._event_bus.start()
                 await self._queue_scheduler.start()
-                if self._config.storage_type == StorageType.SQLITE:
+                if (
+                        self._config.startup_recovery_enabled
+                        and self._config.storage_type == StorageType.SQLITE
+                ):
                     await self._lifecycle.restore_abandoned_running_tasks(
                         self._queue_scheduler.restore_recovery,
                         contains=self._queue_scheduler.contains,
@@ -695,11 +701,12 @@ class TaskPool:
                 # 进程崩溃时预取器已从队列弹出、但尚未执行的任务会从队列中
                 # 消失而只留在任务表里；只恢复曾成功入队的记录，显式创建但
                 # 从未入队的任务不会被自动执行。重复 push 按 task_id 幂等。
-                await self._lifecycle.restore_pending_tasks(
-                    self._queue_scheduler.restore_recovery,
-                    contains=self._queue_scheduler.contains,
-                )
-                await self._restore_unenqueued_pending()
+                if self._config.startup_recovery_enabled:
+                    await self._lifecycle.restore_pending_tasks(
+                        self._queue_scheduler.restore_recovery,
+                        contains=self._queue_scheduler.contains,
+                    )
+                    await self._restore_unenqueued_pending()
                 await self._worker_pool.start()
                 await self._supervisor.start()
 
@@ -728,19 +735,23 @@ class TaskPool:
                     await self._reporter_manager.start()
 
                 # 周期清理终态任务，避免内存与存储随任务量无限增长
-                if self._config.enable_terminal_cleanup:
+                if self._config.maintenance_enabled and self._config.enable_terminal_cleanup:
                     self._cleanup_task = asyncio.create_task(
                         self._terminal_cleanup_loop()
                     )
 
                 # 周期处理等待超时（单次 wait_for_signal(timeout) 依赖该扫描）
-                if self._config.waiting_scan_interval > 0:
+                if (
+                    self._config.maintenance_enabled
+                    and self._config.waiting_scan_interval > 0
+                ):
                     self._waiting_scan_task = asyncio.create_task(
                         self._waiting_timeout_loop()
                     )
 
                 if (
-                    self._event_repo is not None
+                    self._config.maintenance_enabled
+                    and self._event_repo is not None
                     and self._config.event_store.prune_interval > 0
                 ):
                     self._event_prune_task = asyncio.create_task(
@@ -852,9 +863,21 @@ class TaskPool:
             delayed_pending = await self._queue_scheduler.delayed_size()
             unenqueued_pending = self._unenqueued_count()
 
-            # 等待队列清空
-            if graceful:
+            # 等待队列清空：仅单进程语义；多进程 local 模式只排空本进程在途任务
+            if graceful and self._config.shutdown_drain_scope == "shared":
                 await self._queue_scheduler.wait_until_empty(timeout)
+
+            # 先标记 draining，再停 worker：避免同伴把排空中的在途任务判为孤儿
+            for manager in (self._heartbeat_manager, self._node_manager):
+                if manager is not None:
+                    try:
+                        await manager.mark_draining()
+                    except Exception as exc:
+                        warning(f"Failed to mark node draining: {exc}")
+
+            # 停止核心执行组件（先排空/回灌，再注销节点）
+            await self._supervisor.stop()
+            await self._worker_pool.stop(graceful, timeout)
 
             # 停止分布式组件
             if self._reclaimer:
@@ -867,9 +890,6 @@ class TaskPool:
             if self._dead_letter:
                 await self._dead_letter.close()
 
-            # 停止核心组件
-            await self._supervisor.stop()
-            await self._worker_pool.stop(graceful, timeout)
             await self._executor.shutdown()
             await self._queue_scheduler.stop()
 

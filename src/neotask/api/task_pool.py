@@ -2509,6 +2509,76 @@ class TaskPool:
 
         return self._collect_health()
 
+    def get_diagnostics(self, recent_error_limit: int = 10) -> Dict[str, Any]:
+        """获取诊断信息包（同步）"""
+        return self._run_coroutine(
+            self.get_diagnostics_async(recent_error_limit)
+        )
+
+    async def get_diagnostics_async(
+            self, recent_error_limit: int = 10
+    ) -> Dict[str, Any]:
+        """获取诊断信息包：版本、配置白名单、指标、健康与近期错误。"""
+        from neotask.monitor.diagnostics import (
+            build_diagnostics,
+            redact_url,
+            summarize_task_error,
+        )
+
+        limit = max(0, int(recent_error_limit))
+        metrics = await self.get_metrics_async()
+        health = await self.get_health_status_async()
+        recent = await self._recent_failed_tasks(limit)
+        return build_diagnostics(
+            node_id=self._config.node_id,
+            config=self._diagnostic_config(redact_url),
+            metrics=metrics,
+            health=health,
+            recent_errors=[summarize_task_error(task) for task in recent],
+        )
+
+    def _diagnostic_config(self, redact_url) -> Dict[str, Any]:
+        """只导出运维相关的配置白名单，不导出任意 metadata/secret。"""
+        storage_type = self._config.storage_type
+        return {
+            "storage_backend": (
+                storage_type.value
+                if hasattr(storage_type, "value") else str(storage_type)
+            ),
+            "sqlite_path": self._config.sqlite_path,
+            "redis_url": redact_url(self._config.redis_url),
+            "worker_concurrency": self._config.worker_concurrency,
+            "max_retries": self._config.max_retries,
+            "retry_delay": self._config.retry_delay,
+            "task_timeout": self._config.task_timeout,
+            "enable_prefetch": self._config.enable_prefetch,
+            "enable_checkpoint": self._config.enable_checkpoint,
+            "enable_heartbeat": self._config.enable_heartbeat,
+            "heartbeat_interval": self._config.heartbeat_interval,
+            "heartbeat_timeout": self._config.heartbeat_timeout,
+            "enable_reclaimer": self._config.enable_reclaimer,
+            "reclaimer_interval": self._config.reclaimer_interval,
+            "lock_type": self._config.lock_type,
+            "lock_timeout": self._config.lock_timeout,
+            "event_store_enabled": self._config.event_store.enabled,
+        }
+
+    async def _recent_failed_tasks(self, limit: int) -> list:
+        if limit <= 0:
+            return []
+        try:
+            tasks = await self._task_repo.list_by_status(
+                TaskStatus.FAILED, limit=max(limit * 4, limit)
+            )
+        except Exception as exc:
+            debug(f"Diagnostics: recent errors unavailable: {exc}")
+            return []
+        tasks.sort(
+            key=lambda task: task.completed_at or task.created_at,
+            reverse=True,
+        )
+        return tasks[:limit]
+
     async def _refresh_health_if_stale(self) -> None:
         """检查结果过期（或从未执行）时重新执行一次检查"""
         last = self._health_checker.last_check

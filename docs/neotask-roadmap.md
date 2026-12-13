@@ -811,25 +811,42 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 **目标**：补齐"能跑什么"与"跑得多快、多稳"两块能力：对外提供稳定的执行器扩展点，
 对内收口 1.3 以来的完成吞吐回退，并为可选沙箱组件提供接入面。
 
-**状态**：规划中。
+**状态**：执行扩展点与吞吐治理均已落地（代码 + 测试 + 剖析 + A/B 基线）；文档同步完成。
 
-### P0 执行扩展点
+### P0 执行扩展点（已完成）
 
-- 稳定 `Executor` 协议：在现有异步 / 线程 / 进程执行器之外，第三方执行器可按协议注册，
-  不修改核心包。
-- 注册机制：`neotask.executors` entry-point 组 + 配置引用；未注册时行为与 1.7 完全一致。
-- 任务规格透传：执行选项以不透明字段交给执行器，核心不解释沙箱或宿主协议。
-- 参考实现：一个最小可用的进程执行器示例与集成测试，文档说明扩展边界与错误处理。
-- 验收：默认三后端无行为变化；扩展执行器可被发现、加载、执行与取消；文档与示例齐全。
+- 稳定 `Executor` 协议：`TaskExecutor.execute_with_progress(task_data, progress_callback, executor_options)`
+  在现有异步 / 线程 / 进程执行器之外，第三方执行器可按协议注册，不修改核心包。
+- 注册机制：`neotask.executors` entry-point 组 + `ExecutorRegistry`（register / discover / get）；
+  `ExecutorConfig.registered(name, options)` 与 `TaskPoolConfig.executor_type` 支持注册名引用；
+  未注册名在工厂期抛 `ExecutorNotFoundError`，未配置时行为与 1.7 完全一致。
+- 任务规格透传：`executor_options`（不透明 JSON，≤ 64 KiB）由 submit → Task → 三后端存储 →
+  worker → `execute_with_progress` 原样交给执行器，核心不解释沙箱或宿主协议。
+- 参考实现：`reference-process` 进程执行器（entry-point 注册）与 `examples/28_custom_executor.py`，
+  集成测试覆盖发现、加载、执行与透传，文档说明扩展边界与错误处理。
 
-### P0 吞吐治理
+### P0 吞吐治理（已完成）
 
-- 对完成路径做采样剖析（出队 → 生命周期 → 事件 → 存储），定位 1.3 起的回退来源。
-- 目标不是对齐某个历史版本，而是**尽可能高且稳定**：消除可修复的固定开销；无法消除的
-  取舍必须可量化并写入文档。
-- 建立可复现基线：同机、同 Python、交错多轮 A/B；记录中位数与波动区间，不只看单轮绝对值。
-- 验收：输出剖析结论与修复 / 取舍清单；官方基准脚本在干净环境复跑；同场景连续三轮
-  吞吐波动落在申报区间；官网基准页按新口径更新。
+- 采样剖析：完成路径（出队 → 生命周期 → 事件 → 存储）在 noop 任务、内存后端下，
+  主要纯 CPU 开销是**防御性任务拷贝**——每任务约 5–7 次 `Task.clone()`（每次深拷贝
+  3–6 个容器字段，累计约 40+ 次 `copy.deepcopy`）+ 2 次 `_shadow_task` 的数据深拷贝。
+  事件、上下文变量绑定、`datetime.now()` 为次要开销；1.3 起引入的信号/成本/进度等
+  上下文与「影子对象 + 写时克隆」范式累积了这一回退。
+- 修复一（内存仓储写时克隆消除）：`save_fields` / `save_fields_if_status` 不再对整对象
+  `stored.clone()`，改为**仅对本次写入且为可变容器**的字段（`data`/`result`/
+  `cost_tracking`/`metadata`/`tags`/`error_info`/`executor_options`）深拷贝一次，其余
+  不可变字段直接共享引用；隔离语义不变。
+- 修复二（状态流转数据深拷贝跳过）：`_shadow_task` 增加 `deepcopy_data` 开关，
+  `start_task` / `complete_task` / `fail_task` / `cancel_task` 不触碰 `data`，跳过这次
+  深拷贝；挂起/信号/重试等真正改写 `data` 的路径仍保留深拷贝。
+- 可复现基线：同机、同 Python、交错 8 轮、每轮独立子进程、取中位数；noop 任务
+  2000–3000 条、并发 10、内存后端、开启预取。修复一单测隔离 A/B 中位数 **2758/s vs
+  2500/s（+10%）**；单轮波动区间约 1.5×（1900–3200），印证「单轮绝对值不可比，须
+  看中位数与区间」。
+- 回归：全量单元 1078 通过 / 91 跳过（6 例为本地无 Redis 的环境性失败，与改动无关）；
+  存储/生命周期/信号/锁聚焦等 211 例单通过。
+- 非目标达成：默认三后端行为不变（仅内存后端的内部拷贝策略收紧，SQLite/Redis 本就
+  序列化隔离）；未引入任何跨节点、控制面或新的可配置开关。
 
 ### 非目标
 
@@ -1031,14 +1048,22 @@ gVisor、Firecracker 或云端沙箱 SDK。
 
 **目标**：让 NeoTask 作为执行面被 NeoFlow 驱动，同时不改变 1.x 公开结构与使用方式。
 
-| 能力 | 说明 |
-| :--- | :--- |
-| 任务拉取 | 新增 TaskConsumer：从控制面通道拉取任务，消息体沿用契约文档第 6 节任务 JSON；候选 Redis Stream 消费者组，确认/重投语义在 2.0 定义 |
-| 事件上报 | 新增 EventReporter：按契约第 8 节序列化 `task.*` 事件上报控制面，建议至少一次 + 控制面幂等 |
-| 实例注册与心跳 | 复用既有 `NodeManager` / `HeartbeatManager` |
-| 控制消息 | 取消、暂停等跨服务指令通道；本地 `cancel` / `pause` 已在 1.x |
-| 本地重试存储 | 复用 1.x 重试与 checkpoint，执行面内失败不依赖控制面 |
-| 协议文档 | 以 [neotask-execution-contract.md](./neotask-execution-contract.md) 为唯一依据，跨语言实现同步维护 |
+2.0 的跨边界通信按契约第 12 节（草案）拆成三个单向端口，允许不同端口使用不同传输：
+
+| 方向 | 端口 | 说明 |
+| :--- | :--- | :--- |
+| NeoFlow → NeoTask | `TaskSource` / `TaskConsumer` | 拉取任务与控制消息；消息体沿用契约第 6 节任务 JSON；claim/lease + ack，终态提交后确认 |
+| NeoTask → NeoFlow | `EventSink` / `EventReporter` | 按契约第 8 节上报 `task.*` 与可选沙箱事件；独立 Publisher / Delivery State，至少一次 + 控制面幂等 |
+| NeoTask → NeoFlow | `InstanceRegistry` | 周期注册、心跳、静态能力与动态资源快照；`sandbox_support` 在此上报 |
+| 执行面内部 | Executor / WorkerPool / 本地重试 | 复用 1.x；执行、重试与 Checkpoint 不依赖控制面 |
+| 协议文档 | [neotask-execution-contract.md](./neotask-execution-contract.md) | 第 12 节为 2.0 草案；跨语言实现同步维护 |
+
+三个端口不要求同一中间件：任务入站可用 MQ / Redis Stream / gRPC pull，事件上报可用
+HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端状态以
+`task_id` + 状态机为准，不以消息到达顺序为准。
+
+投递状态机、ACK 时机与故障矩阵见
+[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)。
 
 **2.0 不做**（归 NeoFlow 控制面）：
 
@@ -1046,6 +1071,7 @@ gVisor、Firecracker 或云端沙箱 SDK。
 - 任务下发策略、动态路由
 - 状态推进、跨服务事件监听
 - 业务编排插件系统、独立 Web UI、多租户隔离
+- 内置特定 MQ 厂商 SDK、跨系统事务或 exactly-once 副作用承诺
 
 2.0 能力以可选依赖提供；不需要 DAG 编排的用户继续使用 1.x 即可。沙箱能力由可选伴随
 组件 `neotask-sandbox` 提供，2.0 只上报 `sandbox_support` 与 attestation 字段，不内置运行时。

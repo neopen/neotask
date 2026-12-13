@@ -1063,7 +1063,7 @@ class TestLockLeaseExecution:
             async def stop(self, key):
                 pass
 
-        async def slow_execute(data, progress_callback):
+        async def slow_execute(data, progress_callback, executor_options=None):
             await asyncio.sleep(30)
 
         monkeypatch.setattr("neotask.lock.watchdog.WatchDog", LostWatchDog)

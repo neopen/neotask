@@ -29,7 +29,7 @@ _NEW_COLUMNS = {
     "task_type", "batch_id", "tags", "metadata",
     "max_retries", "retry_delay", "error_info",
     # v1.8
-    "lock_fence",
+    "lock_fence", "executor_options",
 }
 
 

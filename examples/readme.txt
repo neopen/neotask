@@ -33,6 +33,7 @@ NeoTask 示例索引（examples/）
 25_group_limits.py       分组限流        按 group 限制并发与启动速率、准入重新入队与分组指标
 26_reliable_events.py    可靠持久事件    事件原子落库、进度事件、重试/死信重放与重启续读
 27_idempotency_and_query.py 幂等与查询    v1.7 幂等键、结构化字段/查询、结构化错误与 wait_all 视图
+28_custom_executor.py      执行扩展点    v1.8 注册自定义执行器、构造期选项与逐任务透传选项
 99_all_features.py       完整演示        即时+优先级+批量+事件+进度+统计+定时（约 7 秒）
 
 说明：

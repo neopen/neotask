@@ -91,8 +91,10 @@ class EngineConfig:
 
     # 执行器配置
     executor_func: Optional[Any] = None
-    executor_type: ExecutorType = ExecutorType.AUTO
+    executor_type: Union[str, ExecutorType] = ExecutorType.AUTO
     max_workers: int = 10
+    #: 执行器构造期不透明参数（交给自定义工厂）；内置执行器忽略
+    executor_options: Dict[str, Any] = field(default_factory=dict)
 
     # Worker配置
     worker_concurrency: int = 10
@@ -134,10 +136,12 @@ class EngineConfig:
     node_id: str = ""
 
     def __setattr__(self, name: str, value) -> None:
-        # 与 TaskPoolConfig 同口径：executor_type 传字符串时构造后也归一化，
-        # 非法值在赋值处即报错，而不是留到创建执行器时。
+        # 与 TaskPoolConfig 同口径：内置名归一化为枚举，其余字符串作为注册名保留。
         if name == "executor_type" and isinstance(value, str):
-            value = ExecutorType(value.lower())
+            try:
+                value = ExecutorType(value.lower())
+            except ValueError:
+                pass
         super().__setattr__(name, value)
 
     def __post_init__(self) -> None:
@@ -376,7 +380,8 @@ class TaskEngine:
         self._executor = ExecutorFactory.create(
             self.config.executor_func,
             executor_type=self.config.executor_type,
-            max_workers=self.config.max_workers
+            max_workers=self.config.max_workers,
+            executor_options=self.config.executor_options,
         )
 
     async def start(self) -> None:
@@ -545,6 +550,7 @@ class TaskEngine:
             retry_delay: Optional[float] = None,
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
+            executor_options: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """提交任务
 
@@ -563,6 +569,7 @@ class TaskEngine:
             retry_delay: 单任务重试间隔覆盖（v1.7）
             idempotency_key: 幂等键（v1.7）
             idempotency_ttl: 幂等记录存活时间（秒）
+            executor_options: 执行器透传选项（v1.8，不透明 JSON）
 
         Returns:
             task_id
@@ -587,6 +594,7 @@ class TaskEngine:
                 if idempotency_ttl is None
                 else idempotency_ttl
             ),
+            executor_options=executor_options,
         )
 
     def _check_group(self, group: Optional[str]) -> None:

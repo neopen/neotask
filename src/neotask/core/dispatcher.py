@@ -81,6 +81,7 @@ class TaskDispatcher:
         retry_delay: Optional[float] = None,
         idempotency_key: Optional[str] = None,
         idempotency_ttl: int = 86400,
+        executor_options: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """分发任务
 
@@ -120,6 +121,7 @@ class TaskDispatcher:
             metadata=metadata,
             max_retries=max_retries,
             retry_delay=retry_delay,
+            executor_options=executor_options,
         )
         idempotency_key = validate_idempotency_key(idempotency_key)
 
@@ -274,6 +276,7 @@ class TaskDispatcher:
             retry_delay=fields["retry_delay"],
             resume_from_checkpoint=resume_from_checkpoint,
             task_id=task_id,
+            executor_options=fields["executor_options"],
         ))
         expires_at = time.time() + max(0, int(idempotency_ttl))
 
@@ -373,6 +376,7 @@ class TaskDispatcher:
             metadata=dict(task.metadata or {}),
             max_retries=task.max_retries,
             retry_delay=task.retry_delay,
+            executor_options=dict(task.executor_options) if task.executor_options else None,
         )
         if not queued:
             reason = "queue is disabled" if self._queue.is_disabled else "queue is full"

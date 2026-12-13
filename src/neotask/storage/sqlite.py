@@ -63,6 +63,7 @@ _TASK_COLUMNS = {
     "cost_tracking", "queue_wait_ms", "duration_ms", "restore_pending",
     "task_group", "task_type", "batch_id", "tags", "metadata",
     "max_retries", "retry_delay", "error_info", "lock_fence",
+    "executor_options",
 }
 
 #: v1.1.0 起新增的任务列：老库文件在启动期按此表自动补列。
@@ -90,6 +91,8 @@ _NEW_TASK_COLUMNS = (
     ("error_info", "TEXT"),
     # v1.8.0：执行锁 fencing token；旧行与未启用 fencing 的执行为 NULL
     ("lock_fence", "INTEGER"),
+    # v1.8.0：执行器透传选项（不透明 JSON，核心不解释）
+    ("executor_options", "TEXT"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -334,6 +337,8 @@ def _serialize_field(name: str, value: Any) -> Any:
         return json.dumps(dict(value or {}), ensure_ascii=False, default=str)
     if name == "error_info":
         return json.dumps(value, ensure_ascii=False, default=str) if value else None
+    if name == "executor_options":
+        return json.dumps(dict(value or {}), ensure_ascii=False, default=str)
     return value
 
 
@@ -375,6 +380,7 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "retry_delay": row.get("retry_delay"),
         "error_info": row.get("error_info"),
         "lock_fence": row.get("lock_fence"),
+        "executor_options": row.get("executor_options"),
     })
 
 
@@ -719,6 +725,10 @@ class SQLiteTaskRepository(TaskRepository):
                 if task.error_info else None
             ),
             getattr(task, 'lock_fence', None),
+            (
+                json.dumps(dict(task.executor_options or {}), ensure_ascii=False, default=str)
+                if task.executor_options else None
+            ),
         )
 
     @staticmethod
@@ -766,9 +776,9 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence)
+                 max_retries, retry_delay, error_info, lock_fence, executor_options)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             await self._insert_task_index_rows(self._conn, task)
             await self._conn.commit()
@@ -782,9 +792,9 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence)
+                 max_retries, retry_delay, error_info, lock_fence, executor_options)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             await cursor.close()
             await self._append_events_in_transaction(db, events)
@@ -808,9 +818,9 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence)
+                 max_retries, retry_delay, error_info, lock_fence, executor_options)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             inserted = cursor.rowcount > 0
             await cursor.close()
@@ -827,9 +837,9 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence)
+                 max_retries, retry_delay, error_info, lock_fence, executor_options)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             inserted = cursor.rowcount > 0
             await cursor.close()
@@ -875,9 +885,9 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence)
+                 max_retries, retry_delay, error_info, lock_fence, executor_options)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 self._task_values(task),
             )
@@ -945,9 +955,9 @@ class SQLiteTaskRepository(TaskRepository):
                      parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
                      duration_ms, signal_timeout_at, restore_pending, task_group,
                      task_type, batch_id, tags, metadata, max_retries,
-                     retry_delay, error_info, lock_fence)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     retry_delay, error_info, lock_fence, executor_options)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     self._task_values(task),
                 )
@@ -1089,9 +1099,9 @@ class SQLiteTaskRepository(TaskRepository):
                      failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                      cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                      restore_pending, task_group, task_type, batch_id, tags, metadata,
-                     max_retries, retry_delay, error_info, lock_fence)
+                     max_retries, retry_delay, error_info, lock_fence, executor_options)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?, ?, ?)
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, values)
                 inserted = cursor.rowcount > 0
                 await cursor.close()
@@ -1495,9 +1505,9 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence)
+                 max_retries, retry_delay, error_info, lock_fence, executor_options)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?)
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 self._task_values(task),
             )

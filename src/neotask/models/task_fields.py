@@ -23,6 +23,7 @@ TAG_MAX_LENGTH = 64
 TAGS_MAX_COUNT = 16
 METADATA_MAX_BYTES = 16 * 1024
 METADATA_KEY_MAX_LENGTH = 64
+EXECUTOR_OPTIONS_MAX_BYTES = 64 * 1024
 
 
 def _normalize_text(field: str, value: Optional[str], max_length: int) -> str:
@@ -107,6 +108,33 @@ def normalize_retry_policy(
     return max_retries, retry_delay
 
 
+def normalize_executor_options(
+    options: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """校验执行器透传选项可 JSON 序列化且不超过上限；空对象归一化为 None。"""
+    if options is None:
+        return None
+    if not isinstance(options, Mapping):
+        raise InvalidTaskFieldError("executor_options", "must be a JSON object")
+    normalized = dict(options)
+    if not normalized:
+        return None
+    try:
+        encoded = json.dumps(
+            normalized, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise InvalidTaskFieldError(
+            "executor_options", f"must be JSON serializable ({exc})"
+        ) from exc
+    if len(encoded) > EXECUTOR_OPTIONS_MAX_BYTES:
+        raise InvalidTaskFieldError(
+            "executor_options",
+            f"serialized size exceeds {EXECUTOR_OPTIONS_MAX_BYTES} bytes",
+        )
+    return normalized
+
+
 def normalize_submission_fields(
     *,
     task_type: Optional[str] = None,
@@ -115,8 +143,9 @@ def normalize_submission_fields(
     metadata: Optional[Mapping[str, Any]] = None,
     max_retries: Optional[int] = None,
     retry_delay: Optional[float] = None,
+    executor_options: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """一次性归一化 v1.7 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
+    """一次性归一化 v1.7 / v1.8 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
     normalized_retries, normalized_delay = normalize_retry_policy(max_retries, retry_delay)
     return {
         "task_type": _normalize_text("task_type", task_type, TASK_TYPE_MAX_LENGTH),
@@ -125,6 +154,7 @@ def normalize_submission_fields(
         "metadata": normalize_metadata(metadata),
         "max_retries": normalized_retries,
         "retry_delay": normalized_delay,
+        "executor_options": normalize_executor_options(executor_options),
     }
 
 

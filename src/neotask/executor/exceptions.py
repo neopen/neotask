@@ -29,3 +29,16 @@ class ExecutionCancelledError(ExecutorError):
 class InvalidExecutorError(ExecutorError):
     """Raised when executor is invalid."""
     pass
+
+
+class ExecutorNotFoundError(InvalidExecutorError):
+    """Raised when a referenced custom executor is not registered."""
+
+    def __init__(self, name: str, available: list):
+        self.name = name
+        self.available = available
+        super().__init__(
+            f"Unknown executor: {name!r}. "
+            f"Built-in: async, thread, process, class, auto. "
+            f"Registered: {', '.join(available) or '(none)'}"
+        )

@@ -685,10 +685,10 @@ timeline
                : 停机与崩溃恢复矩阵
 
     section v2.0 NeoFlow 执行面
-        计划中 : 任务消费者（拉取）
-               : 远端事件上报
+        计划中 : 任务入站（TaskSource / TaskConsumer）
+               : 事件与状态上报（EventSink / EventReporter）
+               : 实例注册与能力/资源上报（InstanceRegistry）
                : 控制消息处理
-               : 复用节点与心跳注册
 ```
 
 ### 能力矩阵

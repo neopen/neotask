@@ -15,7 +15,7 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README_zh.md" target="_blank">中文文档</a> •
     <a href="https://task.helpenx.com" target="_blank">Website</a> •
-    <a href="https://task.helpenx.com/en/docs/v1.0/quickstart/" target="_blank">Documentation</a> •
+<a href="https://task.helpenx.com/en/docs/latest/" target="_blank">Documentation</a> •
     <a href="https://github.com/neopen/neotask/discussions" target="_blank">Community</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">Issues</a>
   </p>
@@ -256,10 +256,11 @@ timeline
                                            : Single-Host Multi-Process Deployment
 
     section v2.0
-        NeoFlow Execution Plane: Task Consumer (pull)
-                                          : Remote Event Reporting
+        NeoFlow Execution Plane: Task Source / Consumer (pull)
+                                          : Event & State Reporting (EventSink)
+                                          : Instance Registry: Capability & Resource
                                           : Control Message Handling
-                                          : Reuse Node & Heartbeat Registry
+
 
     section sandbox 1.0
         Optional Companion : Sandbox / Execution / Workspace / Lease
@@ -516,7 +517,7 @@ How the numbers are measured:
 | `scheduler.submit_interval(data, interval_seconds)`          | Periodic task                                                |
 | `scheduler.submit_cron(data, cron_expr)`                     | Cron task                                                    |
 
-Detailed API documentation can be found [here](https://task.helpenx.com/en/docs/v1.0/api-reference/)
+Detailed API documentation can be found [here](https://task.helpenx.com/en/docs/latest/api-reference/)
 
 ### Batch submission semantics
 
@@ -653,7 +654,7 @@ config = TaskPoolConfig(
 pool = TaskPool(executor=process, config=config)
 ```
 
-Detailed usage examples can be found [here](https://task.helpenx.com/en/docs/v1.0/configuration/)
+Detailed usage examples can be found [here](https://task.helpenx.com/en/docs/latest/configuration/)
 
 
 
@@ -730,6 +731,6 @@ Thanks to all contributors and the open source community for their support.
 
 - GitHub：https://github.com/neopen/neotask
 - Email：helpenx@gmail.com
-- Docs：https://task.helpenx.com/en/docs/v1.0/quickstart/
+- Docs：https://task.helpenx.com/en/docs/latest/
 - Blog: https://pengline.cn/
 - HelpenX: https://helpenx.com/

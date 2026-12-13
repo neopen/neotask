@@ -183,6 +183,7 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            executor_options: Optional[Dict[str, Any]] = None,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -210,6 +211,7 @@ class TaskLifecycleManager:
             metadata=dict(metadata or {}),
             max_retries=max_retries,
             retry_delay=retry_delay,
+            executor_options=dict(executor_options) if executor_options else None,
         )
 
         if not await self._task_repo.save_if_absent(
@@ -244,6 +246,7 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            executor_options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -272,6 +275,7 @@ class TaskLifecycleManager:
             metadata=dict(metadata or {}),
             max_retries=max_retries,
             retry_delay=retry_delay,
+            executor_options=dict(executor_options) if executor_options else None,
         )
 
         created_data = task.to_dict()
@@ -380,6 +384,7 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            executor_options: Optional[Dict[str, Any]] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -413,6 +418,7 @@ class TaskLifecycleManager:
                 metadata=dict(metadata or {}),
                 max_retries=max_retries,
                 retry_delay=retry_delay,
+                executor_options=dict(executor_options) if executor_options else None,
             ))
         return tasks
 
@@ -816,14 +822,17 @@ class TaskLifecycleManager:
             self._terminal_cache_set.discard(task_id)
 
     @staticmethod
-    def _shadow_task(task: Task) -> Task:
+    def _shadow_task(task: Task, deepcopy_data: bool = True) -> Task:
         """复制一份任务用于状态转换
 
         直接修改从缓存取出的对象会在 CAS 失败时把本地缓存改脏；``data`` 可能
-        含嵌套的信号条目，必须深拷贝，其余字段在转换中只做整体赋值。
+        含嵌套的信号条目，须深拷贝。调用方若只改状态/时间戳等、不触碰 ``data``
+        （如 start/complete/fail/cancel），可传 ``deepcopy_data=False`` 省掉
+        一次深拷贝；这些写入的字段里不含 ``data``，共享引用无副作用。
         """
         shadow = copy.copy(task)
-        shadow.data = copy.deepcopy(task.data) if task.data else {}
+        if deepcopy_data:
+            shadow.data = copy.deepcopy(task.data) if task.data else {}
         return shadow
 
     def start_progress_flusher(self) -> None:
@@ -1342,7 +1351,7 @@ class TaskLifecycleManager:
             warning(f"Cannot start task {task_id}: status={task.status if task else 'not found'}")
             return False
 
-        shadow = self._shadow_task(task)
+        shadow = self._shadow_task(task, deepcopy_data=False)
         shadow.start(node_id)
         if lock_fence is not None:
             shadow.lock_fence = lock_fence
@@ -1819,7 +1828,7 @@ class TaskLifecycleManager:
         # 先结束延迟的 RUNNING 落库，保证终态写入之后不会再出现 RUNNING 写入
         expected = await self._running_origin(task_id, TaskStatus.RUNNING)
 
-        shadow = self._shadow_task(task)
+        shadow = self._shadow_task(task, deepcopy_data=False)
         fields = [
             "status", "node_id", "started_at", "queue_wait_ms",
             "completed_at", "result", "progress", "duration_ms",
@@ -1931,7 +1940,7 @@ class TaskLifecycleManager:
 
         old_status = task.status
         expected = await self._running_origin(task_id, old_status)
-        shadow = self._shadow_task(task)
+        shadow = self._shadow_task(task, deepcopy_data=False)
         fields = [
             "status", "node_id", "started_at", "queue_wait_ms", "error",
             "completed_at", "failure_reason", "duration_ms",
@@ -1998,7 +2007,7 @@ class TaskLifecycleManager:
 
         old_status = task.status
         expected = await self._running_origin(task_id, old_status)
-        shadow = self._shadow_task(task)
+        shadow = self._shadow_task(task, deepcopy_data=False)
         shadow.cancel()
         event_data = {"old_status": old_status.value}
         if not await self._task_repo.save_fields_if_status(

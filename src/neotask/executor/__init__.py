@@ -11,20 +11,25 @@ See LICENSE File For Details.
 """
 
 from neotask.executor.async_executor import AsyncExecutor
-from neotask.executor.base import TaskExecutor, CallbackExecutor
+from neotask.executor.base import CallbackExecutor, TaskExecutor
 from neotask.executor.class_executor import ClassExecutor
-from neotask.executor.factory import ExecutorFactory, create_executor, ExecutorType
+from neotask.executor.exceptions import ExecutorNotFoundError
+from neotask.executor.factory import ExecutorFactory, ExecutorType, create_executor
 from neotask.executor.process_executor import ProcessExecutor
+from neotask.executor.registry import ExecutorRegistry, get_registry
 from neotask.executor.thread_executor import ThreadExecutor
 
 __all__ = [
-    "TaskExecutor",
-    "CallbackExecutor",
     "AsyncExecutor",
-    "ThreadExecutor",
-    "ProcessExecutor",
+    "CallbackExecutor",
     "ClassExecutor",
     "ExecutorFactory",
+    "ExecutorNotFoundError",
+    "ExecutorRegistry",
     "ExecutorType",
+    "ProcessExecutor",
+    "TaskExecutor",
+    "ThreadExecutor",
     "create_executor",
+    "get_registry",
 ]

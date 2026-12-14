@@ -188,11 +188,8 @@ class TaskLifecycleManager:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
 
-        # 转换优先级为 TaskPriority 枚举
-        if isinstance(priority, int):
-            priority_enum = TaskPriority(priority)
-        else:
-            priority_enum = priority
+        # 公开入口严格校验：系统保留带与非法值一律拒绝
+        priority_enum = TaskPriority.coerce(priority)
 
         # 先创建任务，再由存储判定是否重复：Redis 用单条 Lua、SQLite 用
         # INSERT OR IGNORE 原子完成「查重 + 写入」，避免额外的查询往返
@@ -258,7 +255,7 @@ class TaskLifecycleManager:
         """
         task_id = task_id or self._generate_task_id()
 
-        priority_enum = TaskPriority(priority) if isinstance(priority, int) else priority
+        priority_enum = TaskPriority.coerce(priority)
 
         task = Task(
             task_id=task_id,
@@ -394,7 +391,7 @@ class TaskLifecycleManager:
         if not data_list:
             return []
 
-        priority_enum = TaskPriority(priority) if isinstance(priority, int) else priority
+        priority_enum = TaskPriority.coerce(priority)
 
         # 批内去重：任务 ID 精度到微秒 + 随机后缀，批量生成时仍可能撞车
         tasks: List[Task] = []

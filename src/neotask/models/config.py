@@ -488,6 +488,13 @@ class TaskPoolConfig:
     # 默认 False 保持原有“未到期任务留待下次启动”的兼容行为
     drain_delayed_on_shutdown: bool = False
 
+    # 多进程角色（v1.9）：worker 只执行任务，维护/事件消费由 control 进程承担
+    maintenance_enabled: bool = True  # 终态清理、等待超时扫描、事件清理
+    event_dispatcher_enabled: bool = True  # 持久化事件消费者
+    startup_recovery_enabled: bool = True  # 启动时恢复 PENDING / abandoned RUNNING
+    # 停机排空范围：shared 等待共享队列清空（单进程兼容）；local 只排空本进程在途
+    shutdown_drain_scope: str = "shared"
+
     # 回收配置
     enable_reclaimer: bool = True  # 是否启用任务回收器
     reclaimer_interval: float = 30.0  # 回收器扫描间隔（秒）
@@ -531,6 +538,8 @@ class TaskPoolConfig:
             raise ValueError(
                 "running_persist_delay must be 0 when event_store is enabled"
             )
+        if self.shutdown_drain_scope not in ("shared", "local"):
+            raise ValueError("shutdown_drain_scope must be 'shared' or 'local'")
         if not self.node_id:
             import os
             import socket
@@ -591,6 +600,10 @@ class SchedulerConfig:
 
     # Worker配置
     worker_concurrency: int = 10
+    maintenance_enabled: bool = True
+    event_dispatcher_enabled: bool = True
+    startup_recovery_enabled: bool = True
+    shutdown_drain_scope: str = "shared"
 
     # 分组限流（进程内）：与 TaskPoolConfig 同名字段语义一致
     group_limits: Dict[str, GroupLimit] = field(default_factory=dict)
@@ -677,6 +690,8 @@ class SchedulerConfig:
             raise ValueError(
                 "running_persist_delay must be 0 when event_store is enabled"
             )
+        if self.shutdown_drain_scope not in ("shared", "local"):
+            raise ValueError("shutdown_drain_scope must be 'shared' or 'local'")
 
     @classmethod
     def memory(cls) -> "SchedulerConfig":

@@ -55,13 +55,17 @@ class TestEndToEnd:
         """测试完整工作流：提交 → 执行 → 获取结果"""
         pool, events = task_pool
 
-        # 1. 提交任务
-        task_id = await pool.submit_async({"id": 1, "data": "test"})
-        assert task_id is not None
+        # 1. 提交任务（先暂停，避免刚提交就被 worker 执行导致状态断言竞态）
+        await pool.pause_async()
+        try:
+            task_id = await pool.submit_async({"id": 1, "data": "test"})
+            assert task_id is not None
 
-        # 2. 检查状态
-        status = await pool.get_status_async(task_id)
-        assert status == TaskStatus.PENDING.value
+            # 2. 检查状态
+            status = await pool.get_status_async(task_id)
+            assert status == TaskStatus.PENDING.value
+        finally:
+            await pool.resume_async()
 
         # 3. 等待结果
         result = await pool.wait_for_result_async(task_id, timeout=5)

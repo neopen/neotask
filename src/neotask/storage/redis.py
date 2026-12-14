@@ -2541,19 +2541,44 @@ class RedisQueueRepository(QueueRepository):
             keys=[self._delayed_key, self._queue_key, self._delayed_priority_key]
         ))
 
-    async def count_by_priority(self) -> Dict[int, int]:
+    async def snapshot(self) -> List[Tuple[str, int, float]]:
+        """返回队列快照（含延迟任务的剩余秒数）。"""
+        client = await self._get_client()
+        now = time.time()
+        entries: List[Tuple[str, int, float]] = []
+        immediate = await client.zrange(self._queue_key, 0, -1, withscores=True)
+        for task_id, score in immediate:
+            entries.append((task_id, int(float(score)), 0.0))
+        delayed = await client.zrange(self._delayed_key, 0, -1, withscores=True)
+        if delayed:
+            ids = [task_id for task_id, _ in delayed]
+            priorities = await client.hmget(self._delayed_priority_key, ids)
+            for (task_id, score), priority in zip(delayed, priorities):
+                entries.append((
+                    task_id,
+                    int(priority) if priority is not None else 2,
+                    max(0.0, float(score) - now),
+                ))
+        return entries
+
+    async def count_by_priority(self) -> Dict[Any, int]:
         """按优先级统计排队任务数（每个档位一次 ZCOUNT，合并为一个 pipeline）"""
         client = await self._get_client()
         levels = [level.value for level in TaskPriority]
         pipe = client.pipeline(transaction=False)
         for level in levels:
             pipe.zcount(self._queue_key, level, level)
+        pipe.zcount(self._queue_key, "-inf", "-1")
         results = await pipe.execute()
-        return {
+        counts: Dict[Any, int] = {
             level: int(count)
-            for level, count in zip(levels, results)
+            for level, count in zip(levels, results[:-1])
             if int(count) > 0
         }
+        system = int(results[-1])
+        if system:
+            counts["system"] = system
+        return counts
 
     async def peek(self, count: int = 1) -> List[str]:
         """查看队首任务"""

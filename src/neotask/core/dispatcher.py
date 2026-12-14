@@ -108,11 +108,8 @@ class TaskDispatcher:
         Returns:
             task_id
         """
-        # 确保 priority 是 TaskPriority 枚举（越界整数按 NORMAL 处理，不抛异常）
-        if isinstance(priority, int):
-            priority_enum = TaskPriority.from_value(priority)
-        else:
-            priority_enum = priority
+        # 公开入口严格校验：系统保留带不对用户开放，越界值直接拒绝
+        priority_enum = TaskPriority.coerce(priority)
 
         fields = normalize_submission_fields(
             task_type=task_type,
@@ -450,7 +447,7 @@ class TaskDispatcher:
         if not items:
             return BatchSubmitResult() if partial_on_error else []
 
-        priority_enum = TaskPriority(priority) if isinstance(priority, int) else priority
+        priority_enum = TaskPriority.coerce(priority)
         reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
 
         result = BatchSubmitResult()

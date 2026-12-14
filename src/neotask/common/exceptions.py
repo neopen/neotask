@@ -62,6 +62,18 @@ class TaskAlreadyExistsError(TaskSchedulerError):
         self.task_id = task_id
 
 
+class InvalidPriorityError(TaskSchedulerError, ValueError):
+    """公开入口收到非法优先级（系统保留带不对用户开放）。"""
+
+    def __init__(self, priority: object):
+        super().__init__(
+            f"Invalid task priority {priority!r}: allowed 0..3 "
+            "(system priorities are internal only)"
+        )
+        self.priority = priority
+        self.allowed = (0, 1, 2, 3)
+
+
 class UnknownGroupError(ValueError):
     """提交了未登记的 ``group`` 且配置了 ``strict_groups=True``"""
 

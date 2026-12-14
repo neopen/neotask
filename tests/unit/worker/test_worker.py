@@ -48,6 +48,9 @@ def mock_queue_scheduler():
     """模拟队列调度器"""
     queue = Mock(spec=QueueScheduler)
     queue.push = AsyncMock(return_value=True)
+    queue.push_internal = AsyncMock(return_value=True)
+    queue.restore_recovery = AsyncMock(return_value=True)
+    queue.resolve_priority = Mock(return_value=None)
     # 默认返回空队列：避免 worker 持续用固定 task_id 覆盖测试手工注入的运行中任务
     queue.pop = AsyncMock(return_value=[])
     queue.remove = AsyncMock(return_value=True)
@@ -120,7 +123,9 @@ class TestReclaimEnqueueFailure:
         await repo.save(task)
 
         queue = Mock(spec=QueueScheduler)
-        queue.push = AsyncMock(side_effect=RuntimeError("storage unavailable"))
+        queue.push_internal = AsyncMock(
+            side_effect=RuntimeError("storage unavailable")
+        )
 
         if heartbeat:
             manager = HeartbeatManager(
@@ -161,7 +166,7 @@ class TestReclaimCancellation:
             await release_push.wait()
             return True
 
-        queue.push = AsyncMock(side_effect=push)
+        queue.push_internal = AsyncMock(side_effect=push)
         if heartbeat:
             manager = HeartbeatManager(
                 "local", "redis://unused", repo, queue_scheduler=queue
@@ -184,7 +189,7 @@ class TestReclaimCancellation:
 
         stored = await repo.get(task.task_id)
         assert stored.status == TaskStatus.PENDING
-        queue.push.assert_awaited_once()
+        queue.push_internal.assert_awaited_once()
 
 
 class TestHeartbeatStop:

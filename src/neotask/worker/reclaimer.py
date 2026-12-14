@@ -18,7 +18,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set
 
-from neotask.common.constants import EventType
+from neotask.common.constants import EventType, RequeueSource, SystemPriority
 from neotask.common.logger import warning
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.lock.base import TaskLock
@@ -397,9 +397,18 @@ class TaskReclaimer:
                         return None
 
                     delay = retry_delay * new_retry_count
+                    if reason == ReclaimReason.TIMEOUT:
+                        requeue_priority = SystemPriority.TIMEOUT
+                        requeue_source = RequeueSource.TIMEOUT
+                    else:
+                        requeue_priority = SystemPriority.RECOVERY
+                        requeue_source = RequeueSource.RECOVERY
                     try:
-                        requeued = await self._queue.push(
-                            task.task_id, task.priority.value, delay=delay
+                        requeued = await self._queue.push_internal(
+                            task.task_id,
+                            requeue_priority,
+                            source=requeue_source,
+                            delay=delay,
                         )
                     except BaseException:
                         task.status = TaskStatus.RUNNING

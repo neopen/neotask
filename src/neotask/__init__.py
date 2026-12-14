@@ -10,7 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/4/8 00:00
 """
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 __author__ = "neopen"
 
 # API 入口
@@ -27,6 +27,7 @@ from neotask.common.exceptions import (
     EventCursorExpiredError,
     EventStoreFullError,
     IdempotencyConflictError,
+    InvalidPriorityError,
     InvalidTaskFieldError,
     NeoTaskError,
     QueueFullError,
@@ -326,6 +327,7 @@ __all__ = [
     "EventStoreFullError",
     "EventCursorExpiredError",
     "InvalidTaskFieldError",
+    "InvalidPriorityError",
     "IdempotencyConflictError",
     "UnsupportedQueryError",
     "WaitAllTimeoutError",

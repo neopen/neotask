@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project overview
 
-NeoTask is a pure-Python async task queue (v1.7.x, requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
+NeoTask is a pure-Python async task queue (v1.8.0 released; v1.9 in progress; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
 
 **Package layout**: `src/neotask/` (install with `pip install -e .`).
 
@@ -39,7 +39,16 @@ mypy src/neotask/
 
 # Run an example
 python examples/01_simple.py
+
+# Operations CLI (v1.9)
+neotask deadletters list --storage sqlite --sqlite-path data/tasks.db
+neotask diagnose --storage sqlite --sqlite-path data/tasks.db --output bundle.json
+neotask backup --from sqlite --sqlite-path data/tasks.db --output archive.json
+neotask migrate --from sqlite --from-sqlite-path data/tasks.db --to redis --to-redis-url redis://127.0.0.1:6379/2 --apply
+neotask worker --workers 3 --storage redis --redis-url redis://127.0.0.1:6379/2 --executor app.tasks:handle
 ```
+
+Ops CLI implementation lives in `src/neotask/cli/commands/`; `scripts/storage_*.py` are repository compatibility wrappers. `examples/` only contains numbered examples.
 
 Pre-commit hooks: `ruff`, `ruff-format`, `mypy`, `mdformat`, `trailing-whitespace`, `end-of-file-fixer`.
 
@@ -66,6 +75,8 @@ User code → TaskPool / TaskScheduler  (public API, Facade over internals)
 - **`EventBus`** — async pub-sub. `subscribe(event_type, handler)` or `subscribe_global`. Events: `task.created`, `task.started`, `task.completed`, `task.failed`, `task.cancelled`, `task.retry`.
 - **Storage** — Repository pattern: `TaskRepository` (task CRUD) + `QueueRepository` (queue push/pop). Three impls: `Memory*`, `SQLite*`, `Redis*`. `StorageFactory.create(config)` returns both.
 - **Retry** — `WorkerPool._handle_task_failure` re-queues with delay = `retry_delay * retry_count`. After `max_retries` exceeded, marks task FAILED.
+- **Internal priority (v1.9)** — `SystemPriority` (-8..-1) is used only for signal wake-up (`-3`), timeout re-dispatch (`-2`) and recovery (`-1`). It changes queue order only; `Task.priority` always stays 0..3. Public entries reject other values via `InvalidPriorityError`.
+- **Single-host multiprocess (v1.9)** — `neotask worker` / `ProcessSupervisor` runs one control `TaskScheduler` plus N `TaskPool` workers over shared Redis queue/locks/heartbeat. `WorkerSupervisor` in `worker/supervisor.py` is the in-process pool health checker and is unrelated.
 
 ## Key patterns
 

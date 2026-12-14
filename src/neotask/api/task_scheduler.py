@@ -122,6 +122,10 @@ class TaskScheduler:
             idempotency_ttl=self._config.idempotency_ttl,
             metadata_index_keys=list(self._config.metadata_index_keys),
             error_traceback_max_bytes=self._config.error_traceback_max_bytes,
+            maintenance_enabled=self._config.maintenance_enabled,
+            event_dispatcher_enabled=self._config.event_dispatcher_enabled,
+            startup_recovery_enabled=self._config.startup_recovery_enabled,
+            shutdown_drain_scope=self._config.shutdown_drain_scope,
         )
 
         self._pool = TaskPool(executor, pool_config, checkpoint_repo)

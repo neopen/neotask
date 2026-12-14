@@ -28,6 +28,8 @@ from neotask.common.constants import (
     DEFAULT_PROGRESS_FLUSH_DELTA,
     DEFAULT_PROGRESS_FLUSH_INTERVAL,
     DEFAULT_RUNNING_PERSIST_DELAY,
+    RequeueSource,
+    SystemPriority,
 )
 from neotask.common.exceptions import (
     UnknownGroupError,
@@ -409,14 +411,14 @@ class TaskEngine:
                 assert self._lifecycle_manager is not None
                 assert self._queue_scheduler is not None
                 await self._lifecycle_manager.restore_abandoned_running_tasks(
-                    self._queue_scheduler.restore,
+                    self._queue_scheduler.restore_recovery,
                     contains=self._queue_scheduler.contains,
                 )
 
             assert self._lifecycle_manager is not None
             assert self._queue_scheduler is not None
             await self._lifecycle_manager.restore_pending_tasks(
-                self._queue_scheduler.restore,
+                self._queue_scheduler.restore_recovery,
                 contains=self._queue_scheduler.contains,
             )
 
@@ -765,8 +767,10 @@ class TaskEngine:
             return False
 
         try:
-            queued = await self._queue_scheduler.push(
-                task_id, task.priority.value
+            queued = await self._queue_scheduler.push_internal(
+                task_id,
+                SystemPriority.SIGNAL,
+                source=RequeueSource.SIGNAL,
             )
         except Exception as exc:
             warning(f"Signal for task {task_id} could not be enqueued: {exc}")

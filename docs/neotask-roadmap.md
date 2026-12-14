@@ -931,8 +931,9 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 **目标**：在 core 内提供**单父、同节点、线性**的任务依赖原语，并补齐执行策略。
 
-- `depends_on`：子任务先创建不入队，父任务 `SUCCESS` 后幂等释放；父失败/取消/缺失有稳定错误码；启动补偿；SQLite 事务 / Redis Lua；不承诺跨节点。
-- `submit_chain`：`depends_on` 的链式糖；结果显式注入；每段自己的 retry；不做整链重跑。
+- 复用 `parent_task_id` 作为唯一父链接（已有提交参数、`get_children/get_parent`、SQLite/Redis 父索引与操作台父子视图），新增 `parent_trigger: none | success`；`depends_on` 仅作 API 糖，不新增第二套单父字段。
+- `parent_trigger=success` 时子任务先创建不入队，父任务 `SUCCESS` 后幂等释放；父失败/取消/缺失有稳定错误码；启动补偿；SQLite 事务 / Redis Lua；不承诺跨节点。
+- `submit_chain`：同一机制的链式糖；结果显式注入；每段自己的 retry；不做整链重跑。
 - `retry_policy`、`explain_task()`、PENDING 限定的 `update_priority`。
 - 命名统一为 **Task Dependency**，不叫 DAG；多父扇入、条件边、动态路由、跨节点依赖仍归 2.0 / 伴随包。
 

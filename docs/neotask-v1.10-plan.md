@@ -37,6 +37,7 @@
 | 终态清理 | 默认开启周期清理，按任务 `ttl` 保留；可手动 `cleanup_terminal_tasks()` | 补 `purge_completed(before=...)`、统一语义、SQLite compact |
 | 分组限流 | `GroupLimit(rate, per_seconds, burst)` + 进程内令牌桶 | 增加 `rate_limit_key` 别名与文档，不实现分布式 |
 | 死信 | 事件死信 CLI 支持 list/replay/purge；任务死信仅 list/count/status/purge；UI 只有死信数量 | 事件死信 UI + 批量操作；任务死信只读 |
+| 父子关联 | `parent_task_id` 已有提交参数、`get_children/get_parent`、SQLite/Redis 父索引与操作台父子视图；但只是弱关联，不触发执行 | 1.11 复用为唯一父链接，新增 `parent_trigger`；`depends_on` 仅作 API 糖 |
 | 节点心跳 | `neotask:node:*` / `neotask:nodes` 已有 node_id/status/last_heartbeat；NodeManager 额外写 hostname/pid | 心跳 hash 增加进程摘要；新增只读 CLI |
 | 任务上下文 | `TaskContext` / ContextVar 已存在但未注入、未导出 | 接入执行链路并导出 `current_task()` |
 | 快照 | `get_metrics()` 已包含计数、队列深度、worker 等 | 增加稳定展示子集 `snapshot()` |
@@ -459,7 +460,7 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 - 事件：`task.progress` 负载新增可选 `step / total_steps`；旧消费者忽略未知字段。
 - 心跳：节点 hash 新增 `summary / summary_updated_at / hostname / pid`，均为 additive。
 - CLI：新增 `neotask cluster status`、`neotask storage compact`；不改变现有命令参数。
-- 1.10 不实现 `depends_on`；1.11 再新增字段，避免与本期任务字段冲突。
+- 1.10 不实现依赖触发；1.11 复用现有 `parent_task_id` 并新增 `parent_trigger`，`depends_on` 仅作 API 糖，避免第二套单父字段。
 - `rate_limit_key` 只是别名，不改变任务线协议。
 - `ttl` 只改文档语义，默认行为不变。
 - 不新增 Redis 键族；不改变 1.x 任务/事件线协议。
@@ -522,8 +523,11 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 
 1.10 不实现以下内容，但保留扩展位置：
 
-- `depends_on`：单父、同节点、线性；父成功才释放子任务；父失败/取消/缺失有稳定错误码；释放幂等 + 启动补偿；终态清理跳过未释放依赖的父任务；SQLite 事务 / Redis Lua；不承诺跨节点。
-- `submit_chain`：`depends_on` 的链式糖；显式结果注入 key；每段自己的 retry；不做整链重跑。
+- 复用现有 `parent_task_id` 作为唯一父链接：它已有提交参数、`get_children/get_parent`、SQLite/Redis 父索引与操作台父子视图，但当前只是弱关联，不触发执行。
+- 新增 `parent_trigger: none | success`，默认 `none` 保持现有行为；`success` 时父任务必须已存在，父任务成功才释放子任务。
+- `depends_on=parent_id` 只作为 API 糖：内部写 `parent_task_id=parent_id` + `parent_trigger="success"`，不新增第二套单父字段。
+- 依赖释放、失败/取消传播、启动补偿、终态清理保护都挂在 `parent_trigger="success"` 上；复用现有父索引与 UI。
+- `submit_chain`：`parent_trigger="success"` 的链式糖；显式结果注入 key；每段自己的 retry；不做整链重跑。
 - `retry_policy`：指数退避/上限/jitter；不做按 `task_type` 的全局注册表。
 - `explain_task()`：确定性错误码/异常类型建议，不做概率式诊断。
 - `update_priority`：仅 PENDING、用户 0–3、best-effort；不抢占 RUNNING；系统内部优先级不可见。
@@ -532,7 +536,7 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 ## 9. 文档更新清单
 
 - `docs/neotask-roadmap.md`：版本表与 1.10/1.11 入口；
-- `docs/neotask-execution-contract.md`：进度可选字段、`ttl` 语义、后续 `depends_on` 预留；
+- `docs/neotask-execution-contract.md`：进度可选字段、`ttl` 语义、后续 `parent_task_id` + `parent_trigger` 预留；
 - `README.md` / `README_zh.md`：`cluster status`、Docker/Compose/Helm、同步等待说明；
 - `AGENTS.md`：新增 CLI 命令与部署目录；
 - `docs/ARCHITECTURE.md`：心跳摘要与 cluster status 数据流；

@@ -420,7 +420,7 @@ neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
 而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。
 详见 [docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md)。
 
-v1.9 新增系统内部保留优先级、事件/锁/死信运维入口、诊断信息包、逻辑备份/迁移脚本与
+v1.9 新增系统内部保留优先级、事件/锁/死信运维入口、诊断信息包、逻辑备份/迁移（`neotask backup|restore|migrate`）与
 单机多进程部署。参见 [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) 与
 [docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md)。
 

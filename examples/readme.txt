@@ -41,5 +41,5 @@ NeoTask 示例索引（examples/）
 - 示例默认使用 memory 存储；需要持久化时参考 11_sqlite_persistence.py。
 - 周期/Cron 任务在 memory 模式下重启会丢失，生产环境请使用 sqlite 或 redis。
 - 延时任务按截止时间提升、入队事件即时唤醒 Worker，触发开销通常在几十毫秒内（精度对比见 15_low_jitter_delay.py）。
-- 存储迁移/备份/恢复工具见 scripts/storage_migrate.py、storage_backup.py、storage_restore.py；
-  memory → SQLite/Redis 需在源进程内调用 scripts/migrate_memory_*.py 的函数。
+- 存储迁移/备份/恢复使用 neotask backup / restore / migrate（随包发布）；仓库内 scripts/storage_*.py
+  为兼容入口。memory → SQLite/Redis 需在源进程内调用 scripts/migrate_memory_*.py 的函数。

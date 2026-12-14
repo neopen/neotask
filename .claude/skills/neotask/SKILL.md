@@ -598,6 +598,6 @@ server.stop()
   `neotask worker` / `neotask worker status --state-file FILE`。
 - 多进程：`workers > 1` 仅支持 Redis；control 进程负责周期任务、维护扫描与事件消费者，
   worker 只执行任务。SQLite 仍单写入者。
-- 逻辑备份/迁移：`scripts/storage_backup.py`、`storage_restore.py`、`storage_migrate.py`；
+- 逻辑备份/迁移：`neotask backup` / `restore` / `migrate`（仓库内 `scripts/storage_*.py` 为兼容入口）；
   事件存储与幂等记录不在归档范围。
 - 详见 `docs/neotask-v1.9-plan.md` 与 `docs/neotask-multiprocess-deployment.md`。

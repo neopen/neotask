@@ -142,3 +142,23 @@ python <临时脚本>                     # 3 workers / 300 noop 任务吞吐
 ## 8. 结论
 
 v1.9 核心实现（内部优先级、可观测/诊断/死信、归档脚本、单机多进程）通过功能、集成、边界与全量回归；无阻塞发布缺陷。后续进入发布评审时，仍需按发布流程单独执行 CI、PR 与 PyPI 授权。
+## 9. 发布收尾复验（2026-12-13 晚）
+
+在代码基线推送后，按发布建议补做了以下验证：
+
+| 项目 | 命令/方式 | 结果 |
+| :--- | :--- | :--- |
+| CI（push dev） | GitHub Actions，Python 3.10/3.13 + Redis 7 | 两矩阵均 success（4m20s） |
+| 最终全量回归（含新增 supervisor 用例） | `pytest tests/ -q`（隔离 Redis 16379 + 本机 6379） | **1638 passed / 0 failed，458.49s** |
+| 真实进程集成用例 | `tests/integration/test_process_supervisor.py` | Windows 本地通过；已加入 integration，CI Linux 将随 PR 执行 |
+| wheel 内容 | `neotask-1.8.0-py3-none-any.whl` | 含 `neotask/ops/storage_archive.py` 与 `neotask/cli/commands/storage.py` |
+| sdist 内容 | `neotask-1.8.0.tar.gz` | 含 `scripts/storage_{backup,restore,migrate,archive}.py` |
+| 元数据 | `twine check dist/*` | wheel / sdist 均 PASSED |
+| 干净安装 | 新 venv 安装 wheel，`neotask backup --help`、导入 `neotask.ops` | 通过（显示版本 1.8.0，属发布前占位） |
+| 性能 A/B | v1.8.0 与当前 HEAD 交错 5 轮，500 任务/并发 10 | 吞吐中位 1859.7 → 1967.3（+5.6%）；p50 1.37 → 1.05ms；p95 5.28 → 3.50ms |
+
+说明：
+- 性能单轮波动仍明显（每轮 head/base 比值 0.87–1.96），中位无回退迹象，但正式官网数字需在干净环境按基准方法论复测。
+- 归档工具已改为包内 `neotask backup/restore/migrate`；`scripts/storage_*.py` 保留为兼容入口。
+- 新增真实进程集成用例验证启动、20 任务执行、聚合状态与优雅停机；CI 的 integration 步骤会覆盖 Linux `SIGTERM` 路径。
+- 剩余发布项：官网文档站同步、PR 评审与 release-please/PyPI 授权。

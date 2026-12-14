@@ -43,6 +43,8 @@ python examples/01_simple.py
 # Operations CLI (v1.9)
 neotask deadletters list --storage sqlite --sqlite-path data/tasks.db
 neotask diagnose --storage sqlite --sqlite-path data/tasks.db --output bundle.json
+neotask backup --from sqlite --sqlite-path data/tasks.db --output archive.json
+neotask migrate --from sqlite --from-sqlite-path data/tasks.db --to redis --to-redis-url redis://127.0.0.1:6379/2 --apply
 neotask worker --workers 3 --storage redis --redis-url redis://127.0.0.1:6379/2 --executor app.tasks:handle
 ```
 

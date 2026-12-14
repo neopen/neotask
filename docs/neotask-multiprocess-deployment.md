@@ -81,6 +81,9 @@ neotask worker status --state-file .neotask/cluster.json
 neotask worker status --state-file .neotask/cluster.json --json
 ```
 
+存储备份/恢复/迁移使用 `neotask backup` / `restore` / `migrate`；仓库内
+`scripts/storage_*.py` 保留为兼容包装。
+
 - 子进程日志写入 `logs/neotask_<date>_w<index>.log`；父进程仍写默认文件，避免多个
   RotatingFileHandler 同时轮转同一文件。
 - 状态文件只包含指标与进程信息，不含任务 data。

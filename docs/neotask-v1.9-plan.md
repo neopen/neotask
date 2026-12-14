@@ -21,17 +21,17 @@
 - C4 已落地：`TaskPool.get_diagnostics[_async]`（版本、配置白名单、指标、健康、
   近期失败摘要；不含业务 data）与离线 `neotask diagnose`（JSON，Redis URL 脱敏）。
   新增 `tests/unit/test_diagnostics.py`。
-- C5 已落地：`scripts/storage_backup.py` / `storage_restore.py` / `storage_migrate.py`
+- C5 已落地：包内 `neotask backup` / `restore` / `migrate`（`neotask.ops` + `cli/commands/storage.py`），`scripts/storage_*.py` 保留为兼容入口
   与共享 `storage_archive.py`；队列新增 `snapshot()`（含延迟剩余时间）。归档覆盖任务、
   队列、最新 checkpoint、周期任务与执行记录，显式排除事件存储/幂等记录；恢复默认
   把 RUNNING 重置为 PENDING 并重新入队，写操作需 `--apply`。SQLite 往返、预检不写、
-  CLI 迁移均已测试；Redis 队列快照在隔离实例上验证。
+  CLI 迁移均已测试；Redis 队列快照在隔离实例上验证；wheel/sdist 内容与干净安装已复验。
 - C6/C7 已落地：`maintenance_enabled` / `event_dispatcher_enabled` /
   `startup_recovery_enabled` / `shutdown_drain_scope`、`draining` 节点状态与停机顺序、
   `neotask worker` + `ProcessSupervisor`（control + workers、崩溃重启、父进程死亡时子进程
   drain 退出）、聚合指标 state file 与 `worker status`、按进程日志文件。
   实测 3 进程 60 任务全部完成；`taskkill` worker 后自动重启并完成 40 任务；强杀父进程后
-  子进程全部退出。
+  子进程全部退出。新增 `tests/integration/test_process_supervisor.py` 覆盖真实进程启动、执行与优雅停机。
 - 本轮测试报告：[neotask-v1.9-test-report-2026-12-13.md](./neotask-v1.9-test-report-2026-12-13.md)。
 - C8 已完成：路线图状态/计划链接、契约 §15、部署文档、README 中英入口、AGENTS、
   ARCHITECTURE、skills/CLAUDE、`examples/29_multiprocess.py` 均已更新。门禁：
@@ -231,9 +231,11 @@ async def push_internal(
 
 - 目标：把演示脚本收敛为可重复执行的运维工具，统一参数、预演/执行、幂等与停机语义。
 - 新增/改造：
-  - `scripts/storage_backup.py --from {sqlite,redis} --output archive.json [--no-checkpoints] [--no-periodic] [--dry-run]`
-  - `scripts/storage_restore.py --input archive.json --to {sqlite,redis} [--apply] [--keep-running]`
-  - `scripts/storage_migrate.py --from {sqlite,redis} --to {sqlite,redis} [--apply] [--keep-running]`
+  - `neotask backup --from {sqlite,redis} --output archive.json [--no-checkpoints] [--no-periodic] [--dry-run]`
+  - `neotask restore --input archive.json --to {sqlite,redis} [--apply] [--keep-running]`
+  - `neotask migrate --from {sqlite,redis} --to {sqlite,redis} [--apply] [--keep-running]`
+  - `scripts/storage_{backup,restore,migrate}.py` 保留为兼容入口，实际实现随包发布在
+    `neotask.ops.storage_archive` + `neotask.cli.commands.storage`。
 - 归档含任务、队列（即时 + 延迟剩余时间）、最新 checkpoint、周期任务定义与执行记录；
   `format_version` / `tool_version` / `source_backend` / `created_at` 固定；恢复拒绝未知版本。
 - 明确排除事件存储与幂等记录（恢复会改变事件序号且幂等记录是短期数据），归档内

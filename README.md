@@ -438,7 +438,7 @@ letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See
 [docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md).
 
 v1.9 adds reserved system-internal priority, event/lock/dead-letter operations surfaces,
-diagnostics, logical backup/migration scripts, and single-host multi-process deployment.
+diagnostics, logical backup/migration (`neotask backup|restore|migrate`), and single-host multi-process deployment.
 See [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) and
 [docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md).
 

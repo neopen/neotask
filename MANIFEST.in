@@ -32,6 +32,9 @@ recursive-include src/neotask *.pyi
 # ============================================================
 recursive-include examples *
 
+# Ops compatibility scripts (primary entry is neotask backup/restore/migrate)
+recursive-include scripts *
+
 # ============================================================
 # Include tests
 # ============================================================

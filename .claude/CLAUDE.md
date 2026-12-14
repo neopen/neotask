@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-NeoTask is a pure-Python async task queue (v1.0.5, requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
+NeoTask is a pure-Python async task queue (v1.8.0 released; v1.9 in progress; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
 
 **Package layout**: `src/neotask/` (install with `pip install -e .`).
 
@@ -39,6 +39,13 @@ mypy src/neotask/
 
 # Run an example
 python examples/01_simple.py
+
+# Operations CLI (v1.9)
+neotask deadletters list --storage sqlite --sqlite-path data/tasks.db
+neotask diagnose --storage sqlite --sqlite-path data/tasks.db --output bundle.json
+neotask backup --from sqlite --sqlite-path data/tasks.db --output archive.json
+neotask migrate --from sqlite --from-sqlite-path data/tasks.db --to redis --to-redis-url redis://127.0.0.1:6379/2 --apply
+neotask worker --workers 3 --storage redis --redis-url redis://127.0.0.1:6379/2 --executor app.tasks:handle
 ```
 
 Pre-commit hooks: `ruff`, `ruff-format`, `mypy`, `mdformat`, `trailing-whitespace`, `end-of-file-fixer`.
@@ -66,12 +73,14 @@ User code → TaskPool / TaskScheduler  (public API, Facade over internals)
 - **`EventBus`** — async pub-sub. `subscribe(event_type, handler)` or `subscribe_global`. Events: `task.created`, `task.started`, `task.completed`, `task.failed`, `task.cancelled`, `task.retry`.
 - **Storage** — Repository pattern: `TaskRepository` (task CRUD) + `QueueRepository` (queue push/pop). Three impls: `Memory*`, `SQLite*`, `Redis*`. `StorageFactory.create(config)` returns both.
 - **Retry** — `WorkerPool._handle_task_failure` re-queues with delay = `retry_delay * retry_count`. After `max_retries` exceeded, marks task FAILED.
+- **Internal priority (v1.9)** — signal/timeout/recovery use `SystemPriority` (-8..-1) for queue order only; `Task.priority` stays 0..3 and public entries reject other values.
+- **Single-host multiprocess (v1.9)** — `neotask worker` / `ProcessSupervisor` runs one control `TaskScheduler` + N `TaskPool` workers over shared Redis queue/locks/heartbeat. `WorkerSupervisor` in `worker/supervisor.py` is the in-process pool health checker.
 
 ## Key patterns
 
 - **Event loop ownership**: `TaskPool.start()` spawns a daemon `threading.Thread` running `asyncio.new_event_loop()`. All internal components share this loop. `TaskScheduler` borrows the pool's loop.
 - **Sync/async dual API**: Every public method has `method()` (sync, calls `_run_coroutine`) and `method_async()` (async). Sync calls use `asyncio.run_coroutine_threadsafe` targeting the pool's loop.
 - **Context manager**: `with TaskPool(...) as pool:` auto-calls `start()` and `shutdown()`.
-- **Task ID format**: `TSK{YYMMDDHHmmssffff}{random6}` for TaskPool, `PRD_{timestamp}_{random6}` for periodic tasks.
+- **Task ID format**: `TSK{YYMMDDHHmmssffff}{random6}` for TaskPool, `PRD_{periodic_task_id}_{slot}` for periodic executions (deterministic slot, do not parse).
 - **Config factories**: Config classes use `@classmethod` factories — e.g. `StorageConfig.sqlite(path)`, `SchedulerConfig.high_performance()`.
 - **Loop-bound storage clients**: Redis and SQLite access goes through `utils/redis_compat.py` / `utils/sqlite_compat.py`, which run every command on the process-wide dedicated loop (`utils/dedicated_loop.py`). Connection pools are reused, not recreated per command; on dedicated-loop rebuild the cached client is discarded and rebuilt.

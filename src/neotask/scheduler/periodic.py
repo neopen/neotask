@@ -20,6 +20,7 @@ from typing import Optional, Dict, List, Any, Union
 from neotask.common.exceptions import TaskAlreadyExistsError
 from neotask.common.logger import debug, warning
 from neotask.models.schedule import PeriodicTaskDefinition, PeriodicTaskInstance, PeriodicTaskStatus, MissedExecutionPolicy, PeriodicExecutionRecord
+from neotask.models.task import TaskPriority
 from neotask.scheduler.cron_parser import CronParser
 
 
@@ -183,6 +184,7 @@ class PeriodicTaskManager:
         if interval_seconds is None or interval_seconds <= 0:
             # 0/负间隔会让 next_run 永远到期，扫描循环退化为热点循环
             raise ValueError("interval_seconds must be greater than 0")
+        priority = TaskPriority.coerce(priority).value
 
         task_id = task_id or self._generate_task_id()
 
@@ -262,6 +264,7 @@ class PeriodicTaskManager:
         Returns:
             周期任务ID
         """
+        priority = TaskPriority.coerce(priority).value
         task_id = task_id or self._generate_task_id()
 
         # 解析Cron表达式

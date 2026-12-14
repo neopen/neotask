@@ -28,7 +28,7 @@ from typing import (
     Union,
 )
 
-from neotask.common.constants import EventType
+from neotask.common.constants import EventType, RequeueSource, SystemPriority
 from neotask.common.exceptions import (
     UnknownGroupError,
     UnsupportedFeatureError,
@@ -681,25 +681,32 @@ class TaskPool:
                     self._event_repo, "ensure_ready"
                 ):
                     await self._event_repo.ensure_ready()
-                if self._event_dispatcher is not None:
+                if (
+                    self._event_dispatcher is not None
+                    and self._config.event_dispatcher_enabled
+                ):
                     await self._event_dispatcher.start()
                 # 启动核心组件
                 self._lifecycle.start_progress_flusher()
                 await self._event_bus.start()
                 await self._queue_scheduler.start()
-                if self._config.storage_type == StorageType.SQLITE:
+                if (
+                        self._config.startup_recovery_enabled
+                        and self._config.storage_type == StorageType.SQLITE
+                ):
                     await self._lifecycle.restore_abandoned_running_tasks(
-                        self._queue_scheduler.restore,
+                        self._queue_scheduler.restore_recovery,
                         contains=self._queue_scheduler.contains,
                     )
                 # 进程崩溃时预取器已从队列弹出、但尚未执行的任务会从队列中
                 # 消失而只留在任务表里；只恢复曾成功入队的记录，显式创建但
                 # 从未入队的任务不会被自动执行。重复 push 按 task_id 幂等。
-                await self._lifecycle.restore_pending_tasks(
-                    self._queue_scheduler.restore,
-                    contains=self._queue_scheduler.contains,
-                )
-                await self._restore_unenqueued_pending()
+                if self._config.startup_recovery_enabled:
+                    await self._lifecycle.restore_pending_tasks(
+                        self._queue_scheduler.restore_recovery,
+                        contains=self._queue_scheduler.contains,
+                    )
+                    await self._restore_unenqueued_pending()
                 await self._worker_pool.start()
                 await self._supervisor.start()
 
@@ -728,19 +735,23 @@ class TaskPool:
                     await self._reporter_manager.start()
 
                 # 周期清理终态任务，避免内存与存储随任务量无限增长
-                if self._config.enable_terminal_cleanup:
+                if self._config.maintenance_enabled and self._config.enable_terminal_cleanup:
                     self._cleanup_task = asyncio.create_task(
                         self._terminal_cleanup_loop()
                     )
 
                 # 周期处理等待超时（单次 wait_for_signal(timeout) 依赖该扫描）
-                if self._config.waiting_scan_interval > 0:
+                if (
+                    self._config.maintenance_enabled
+                    and self._config.waiting_scan_interval > 0
+                ):
                     self._waiting_scan_task = asyncio.create_task(
                         self._waiting_timeout_loop()
                     )
 
                 if (
-                    self._event_repo is not None
+                    self._config.maintenance_enabled
+                    and self._event_repo is not None
                     and self._config.event_store.prune_interval > 0
                 ):
                     self._event_prune_task = asyncio.create_task(
@@ -852,9 +863,21 @@ class TaskPool:
             delayed_pending = await self._queue_scheduler.delayed_size()
             unenqueued_pending = self._unenqueued_count()
 
-            # 等待队列清空
-            if graceful:
+            # 等待队列清空：仅单进程语义；多进程 local 模式只排空本进程在途任务
+            if graceful and self._config.shutdown_drain_scope == "shared":
                 await self._queue_scheduler.wait_until_empty(timeout)
+
+            # 先标记 draining，再停 worker：避免同伴把排空中的在途任务判为孤儿
+            for manager in (self._heartbeat_manager, self._node_manager):
+                if manager is not None:
+                    try:
+                        await manager.mark_draining()
+                    except Exception as exc:
+                        warning(f"Failed to mark node draining: {exc}")
+
+            # 停止核心执行组件（先排空/回灌，再注销节点）
+            await self._supervisor.stop()
+            await self._worker_pool.stop(graceful, timeout)
 
             # 停止分布式组件
             if self._reclaimer:
@@ -867,9 +890,6 @@ class TaskPool:
             if self._dead_letter:
                 await self._dead_letter.close()
 
-            # 停止核心组件
-            await self._supervisor.stop()
-            await self._worker_pool.stop(graceful, timeout)
             await self._executor.shutdown()
             await self._queue_scheduler.stop()
 
@@ -1879,8 +1899,10 @@ class TaskPool:
             return False
 
         try:
-            queued = await self._queue_scheduler.push(
-                task_id, task.priority.value
+            queued = await self._queue_scheduler.push_internal(
+                task_id,
+                SystemPriority.SIGNAL,
+                source=RequeueSource.SIGNAL,
             )
         except Exception as exc:
             error(f"Signal for task {task_id} could not be enqueued: {exc}")
@@ -2310,7 +2332,7 @@ class TaskPool:
         with self._counter_lock:
             cancelled_count = self._cancelled_count
 
-        queue_depth: Dict[int, int] = {}
+        queue_depth: Dict[Any, int] = {}
         try:
             queue_depth = await self._queue_scheduler.count_by_priority()
         except Exception as e:
@@ -2373,6 +2395,7 @@ class TaskPool:
             "group_deferrals": self._worker_pool.get_group_deferrals(),
             "group_deferrals_total": self._worker_pool.group_deferrals_total(),
             "lock_metrics": self._lock_metrics_snapshot(),
+            "internal_requeues": self._queue_scheduler.internal_requeues_snapshot(),
             "event_store": await self._event_metrics_snapshot(),
         }
 
@@ -2505,6 +2528,76 @@ class TaskPool:
                 error(f"Health check failed: {e}")
 
         return self._collect_health()
+
+    def get_diagnostics(self, recent_error_limit: int = 10) -> Dict[str, Any]:
+        """获取诊断信息包（同步）"""
+        return self._run_coroutine(
+            self.get_diagnostics_async(recent_error_limit)
+        )
+
+    async def get_diagnostics_async(
+            self, recent_error_limit: int = 10
+    ) -> Dict[str, Any]:
+        """获取诊断信息包：版本、配置白名单、指标、健康与近期错误。"""
+        from neotask.monitor.diagnostics import (
+            build_diagnostics,
+            redact_url,
+            summarize_task_error,
+        )
+
+        limit = max(0, int(recent_error_limit))
+        metrics = await self.get_metrics_async()
+        health = await self.get_health_status_async()
+        recent = await self._recent_failed_tasks(limit)
+        return build_diagnostics(
+            node_id=self._config.node_id,
+            config=self._diagnostic_config(redact_url),
+            metrics=metrics,
+            health=health,
+            recent_errors=[summarize_task_error(task) for task in recent],
+        )
+
+    def _diagnostic_config(self, redact_url) -> Dict[str, Any]:
+        """只导出运维相关的配置白名单，不导出任意 metadata/secret。"""
+        storage_type = self._config.storage_type
+        return {
+            "storage_backend": (
+                storage_type.value
+                if hasattr(storage_type, "value") else str(storage_type)
+            ),
+            "sqlite_path": self._config.sqlite_path,
+            "redis_url": redact_url(self._config.redis_url),
+            "worker_concurrency": self._config.worker_concurrency,
+            "max_retries": self._config.max_retries,
+            "retry_delay": self._config.retry_delay,
+            "task_timeout": self._config.task_timeout,
+            "enable_prefetch": self._config.enable_prefetch,
+            "enable_checkpoint": self._config.enable_checkpoint,
+            "enable_heartbeat": self._config.enable_heartbeat,
+            "heartbeat_interval": self._config.heartbeat_interval,
+            "heartbeat_timeout": self._config.heartbeat_timeout,
+            "enable_reclaimer": self._config.enable_reclaimer,
+            "reclaimer_interval": self._config.reclaimer_interval,
+            "lock_type": self._config.lock_type,
+            "lock_timeout": self._config.lock_timeout,
+            "event_store_enabled": self._config.event_store.enabled,
+        }
+
+    async def _recent_failed_tasks(self, limit: int) -> list:
+        if limit <= 0:
+            return []
+        try:
+            tasks = await self._task_repo.list_by_status(
+                TaskStatus.FAILED, limit=max(limit * 4, limit)
+            )
+        except Exception as exc:
+            debug(f"Diagnostics: recent errors unavailable: {exc}")
+            return []
+        tasks.sort(
+            key=lambda task: task.completed_at or task.created_at,
+            reverse=True,
+        )
+        return tasks[:limit]
 
     async def _refresh_health_if_stale(self) -> None:
         """检查结果过期（或从未执行）时重新执行一次检查"""

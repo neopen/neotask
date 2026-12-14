@@ -31,7 +31,11 @@ except ImportError:  # pragma: no cover
     ConnectionPool = None  # type: ignore[assignment]
     HAS_REDIS = False
 
-from neotask.common.constants import REDIS_KEY_PREFIX
+from neotask.common.constants import (
+    REDIS_KEY_PREFIX,
+    RequeueSource,
+    SystemPriority,
+)
 from neotask.common.logger import debug, warning
 from neotask.models.config import HeartbeatConfig
 from neotask.models.task import Task, TaskStatus
@@ -57,6 +61,7 @@ class HeartbeatManager:
     NODES_SET_KEY = f"{REDIS_KEY_PREFIX}nodes"
 
     STATUS_ACTIVE = "active"
+    STATUS_DRAINING = "draining"
     STATUS_STOPPED = "stopped"
     STATUS_RECLAIMED = "reclaimed"
 
@@ -165,6 +170,14 @@ class HeartbeatManager:
 
         # 加入节点集合
         await client.sadd(self.NODES_SET_KEY, self._node_id)
+
+    async def mark_draining(self) -> None:
+        """标记节点正在排空；心跳继续刷新，同伴不会判定为死亡。"""
+        if not self._client:
+            return
+        key = self._node_key(self._node_id)
+        await self._client.hset(key, "status", self.STATUS_DRAINING)
+        await self._client.hset(key, "last_heartbeat", str(time.time()))
 
     async def _unregister_node(self) -> None:
         """注销节点"""
@@ -298,8 +311,10 @@ class HeartbeatManager:
                 return False
 
             try:
-                queued = await queue_scheduler.push(
-                    task.task_id, task.priority.value
+                queued = await queue_scheduler.push_internal(
+                    task.task_id,
+                    SystemPriority.RECOVERY,
+                    source=RequeueSource.RECOVERY,
                 )
             except BaseException:
                 task.status = TaskStatus.RUNNING
@@ -369,7 +384,7 @@ class HeartbeatManager:
         status = data.get("status", "")
 
         is_alive = (
-                status == self.STATUS_ACTIVE and
+                status in (self.STATUS_ACTIVE, self.STATUS_DRAINING) and
                 (time.time() - last_heartbeat) < self._config.timeout
         )
 

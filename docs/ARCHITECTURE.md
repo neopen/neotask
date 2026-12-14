@@ -509,7 +509,7 @@ config = TaskPoolConfig(
     storage_type="memory",      # memory / sqlite / redis
     sqlite_path="neotask.db",   # SQLite 数据库路径
     redis_url=None,             # Redis 连接 URL
-    node_id="",                 # 节点标识（默认取主机名）
+    node_id="",                 # 节点标识（默认 hostname-pid，多进程唯一）
 
     # 执行器配置（也接受 "async"/"thread"/"process"/"class"/"auto" 字符串）
     executor_type="async",      # ExecutorType.ASYNC（默认）
@@ -518,6 +518,12 @@ config = TaskPoolConfig(
     # Worker 配置
     worker_concurrency=10,      # 并发 Worker 数
     prefetch_size=20,           # 预取任务数量
+
+    # 多进程角色（v1.9）：worker 进程关闭维护/事件消费/启动恢复
+    maintenance_enabled=True,
+    event_dispatcher_enabled=True,
+    startup_recovery_enabled=True,
+    shutdown_drain_scope="shared",  # shared（单进程）/ local（多进程）
     enable_prefetch=True,       # 是否启用预取
     task_timeout=None,          # 任务超时时间（秒），None 表示不超时
 

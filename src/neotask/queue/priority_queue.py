@@ -194,7 +194,7 @@ class PriorityQueue(BaseQueue):
         with self._lock:
             return len(self._heap)
 
-    async def count_by_priority(self) -> Dict[int, int]:
+    async def count_by_priority(self) -> Dict[Any, int]:
         """统计各优先级的排队任务数（持久化模式委托给队列仓储）"""
         if self._use_repository:
             repository = self._repository
@@ -202,9 +202,15 @@ class PriorityQueue(BaseQueue):
             return await repository.count_by_priority()
 
         with self._lock:
-            counts: Dict[int, int] = {}
+            counts: Dict[Any, int] = {}
+            system = 0
             for priority, _, _ in self._heap:
-                counts[priority] = counts.get(priority, 0) + 1
+                if priority < 0:
+                    system += 1
+                else:
+                    counts[priority] = counts.get(priority, 0) + 1
+            if system:
+                counts["system"] = system
             return counts
 
     async def peek(self, count: int = 1) -> List[str]:

@@ -371,7 +371,9 @@ async def test_progress_reporting(reporter: TestReporter):
             # 调用带进度的版本
             return await self.execute_with_progress(data, self._dummy_callback)
 
-        async def execute_with_progress(self, data: Dict, callback) -> Dict:
+        async def execute_with_progress(
+            self, data: Dict, callback, executor_options=None
+        ) -> Dict:
             """带进度回调的执行方法"""
             self.progress_callback = callback
             total_steps = 10

@@ -152,7 +152,7 @@ failed  → pending   （手动重试）
 | `task_id` | string | 任务 ID |
 | `data` | string | 任务输入，JSON 字符串；空对象为 `"{}"` |
 | `status` | string | 见第 5 节 |
-| `priority` | int | `0` 最高 → `3` 最低；默认 `2` |
+| `priority` | int | 用户声明优先级，`0` 最高 → `3` 最低；默认 `2`。v1.9 起系统内部重排队使用保留优先级带，但不写入该字段（任务声明值不变） |
 | `progress` | float | `0.0` – `1.0` |
 | `progress_message` | string | 最近一次进度消息，无则 `""` |
 | `node_id` | string | 执行节点标识，未分配为 `""` |
@@ -400,9 +400,9 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 | Handler 抛异常 | 状态回 `pending`，`retry_delay * retry_count` 延迟后重试；超过 `max_retries` 转 `failed` |
 | `neotask.report_failure(reason)` 后正常返回 | 直接 `failed`，`failure_reason=reason`，不自动重试 |
 | `pool.report_failure(task_id, reason)` | 同上，仅接受 `RUNNING` 任务 |
-| 超时（`ttl`） | 结束为 `failed` |
+| 超时（`ttl`） | 按普通失败进入重试策略；重试耗尽后 `failed`。重派入队使用系统保留优先级带 |
 | 人工等待（`wait_for_signal`） | `running` → `waiting`，释放 worker 槽位，不完成 future；等待期间不参与 `ttl` 与自动重试 |
-| `signal` 唤醒 | `waiting` → `pending` → 重新执行 Handler；先到先得，重复 signal 无效 |
+| `signal` 唤醒 | `waiting` → `pending` → 重新执行 Handler；先到先得，重复 signal 无效；重新入队使用系统保留优先级带 |
 | 等待超时（`timeout` / `waiting_timeout`） | `waiting` → `failed`，`failure_reason="waiting_timeout"`，不自动重试 |
 | 手动重试 | `failed` → `pending`，保留 checkpoint |
 
@@ -415,6 +415,11 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
   `生效 retry_delay * retry_count`；`task.retry` 负载中的 `max_retries` 为生效值（覆盖或全局）。
   `TaskPool` / `TaskScheduler` / `TaskEngine` 使用同一套校验：`max_retries` ≥ 0，
   `retry_delay` ≥ 0，`ttl` > 0。
+- 系统内部优先级（v1.9）：signal 唤醒、执行超时重派、启动恢复与死节点/孤儿回收在
+  **入队时**使用仅系统可用的保留优先级带（高于全部用户优先级），只影响出队先后；
+  `task.priority` 保持用户声明值，统计、查询、事件负载与重试策略不变。普通异常重试、
+  手动重试、锁丢失重试与停机回灌不得升级为系统带。公开提交入口只接受 `0..3`，其他值
+  抛 `InvalidPriorityError`（错误码 `INVALID_PRIORITY`）；不提供用户开关。
 - 结构化错误（v1.7）：终态失败任务在保留 `error`（人类可读文本）与 `failure_reason` 的
   同时增加 `error_info`；重试中的中间异常不写入 `error_info`，仍以日志与 `task.retry`
   事件呈现。重试入队时清空 `error_info`，下次失败重新生成。
@@ -719,6 +724,7 @@ terminal commit → outbox → publish → target ack → mark acked
 | `IDEMPOTENCY_CONFLICT` | 同幂等键、不同提交参数 | `IdempotencyConflictError` |
 | `IDEMPOTENCY_KEY_INVALID` | 幂等键为空或超过 255 字符 | `InvalidTaskFieldError` |
 | `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `tags` / `metadata` 非法或超限 | `InvalidTaskFieldError` |
+| `INVALID_PRIORITY` | 公开入口收到 `0..3` 以外的优先级（含系统保留带） | `InvalidPriorityError`（v1.9） |
 | `QUERY_FIELD_UNSUPPORTED` | 查询未登记索引的 metadata 键 | `UnsupportedQueryError` |
 | `WAIT_ALL_TIMEOUT` | `wait_all` 超过共享截止时间 | `WaitAllTimeoutError` |
 
@@ -756,3 +762,22 @@ terminal commit → outbox → publish → target ack → mark acked
   TTL，过期不得用于放置；NeoTask 只上报，放置决策归 NeoFlow。
 - [ ] 三个端口可使用不同传输；状态以 `task_id` + 状态机为准，不以到达顺序为准；单端口
   故障不拖垮本地执行。
+
+---
+
+## 15. v1.9 单机多进程与运维接口
+
+- 部署形态：单机内一个 control（`TaskScheduler`）+ N 个 worker（`TaskPool`），共享 Redis
+  队列、延迟队列、锁与心跳；每个进程 `node_id = hostname-pid` 唯一。
+- 角色隔离：control 负责启动恢复、维护扫描、周期任务与持久化事件消费者；worker 关闭
+  这些能力，只拉取/执行、持锁与心跳。`workers > 1` 仅允许 Redis；SQLite 仍单写入者。
+- 节点状态新增 `draining`：停机时先停止本地拉取并标记排空，心跳继续；`draining` 节点
+  在心跳有效期内视为存活，不被同伴回收。worker 停止后再注销节点。
+- 停机行为：`shutdown_drain_scope=local` 只排空本进程在途任务，不等待共享队列清空；
+  未消费积压保留给其他进程或下次启动。
+- 崩溃回收：进程退出后由父进程重启；旧进程 RUNNING 任务在心跳超时后由同伴回收为
+  PENDING，并按系统保留档 `RECOVERY` 入队。语义仍是 at-least-once。
+- 运维入口：`neotask worker` / `worker status`、`neotask deadletters`、`neotask diagnose`、
+  `scripts/storage_{backup,restore,migrate}.py`。指标命名与 CLI 输出格式不属于线协议。
+- 归档边界：逻辑备份覆盖任务、队列（含延迟剩余时间）、最新 checkpoint、周期任务与执行
+  记录；事件存储与幂等记录显式排除。`memory` 只能通过进程内迁移函数落盘。

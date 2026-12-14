@@ -13,8 +13,10 @@ See LICENSE File For Details.
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+from neotask.common.constants import RequeueSource, SystemPriority
+from neotask.common.exceptions import InvalidPriorityError
 from neotask.common.logger import debug, error, is_debug_enabled
 from neotask.models.task import TaskPriority
 from neotask.queue.delayed_queue import DelayedQueue
@@ -61,6 +63,14 @@ class QueueScheduler:
         # 出队串行锁：pause() 必须等已进入 pop 的消费者完成，否则暂停后提交的
         # 任务仍可能被「检查时未暂停」的在途 pop 取走执行（见 pause 注释）。
         self._pop_lock: Optional[asyncio.Lock] = None
+        # 系统内部入队后的“有效优先级提示”：供预取回灌/未开始重排在同一
+        # 进程内保留系统档；跨进程不共享，恢复路径会重新提升。
+        self._system_overrides: Dict[str, Tuple[int, float]] = {}
+        self._internal_requeues: Dict[str, int] = {
+            RequeueSource.SIGNAL: 0,
+            RequeueSource.TIMEOUT: 0,
+            RequeueSource.RECOVERY: 0,
+        }
 
     def _get_enqueue_lock(self) -> asyncio.Lock:
         if self._enqueue_lock is None:
@@ -188,6 +198,82 @@ class QueueScheduler:
         if pushed:
             self._notify_tasks_available()
         return pushed
+
+    @staticmethod
+    def _validate_system_priority(priority: int) -> None:
+        if priority not in SystemPriority.ALL:
+            raise InvalidPriorityError(priority)
+
+    def _record_internal_requeue(
+            self,
+            task_id: str,
+            priority: int,
+            delay: float,
+            source: str,
+    ) -> None:
+        self._internal_requeues[source] = (
+            self._internal_requeues.get(source, 0) + 1
+        )
+        expires_at = time.time() + max(600.0, float(delay) + 600.0)
+        self._system_overrides[task_id] = (priority, expires_at)
+        if is_debug_enabled():
+            debug(
+                f"[QUEUE_SCHEDULER] system requeue: task_id={task_id}, "
+                f"priority={priority}, source={source}, delay={delay}"
+            )
+        if len(self._system_overrides) > 1024:
+            now = time.time()
+            for key, (_, expires) in list(self._system_overrides.items()):
+                if expires <= now:
+                    self._system_overrides.pop(key, None)
+
+    async def push_internal(
+            self,
+            task_id: str,
+            priority: int,
+            *,
+            source: str,
+            delay: float = 0.0,
+    ) -> bool:
+        """系统内部入队（不属于公开 API，用户入口不得调用）。"""
+        self._validate_system_priority(priority)
+        pushed = await self.push(task_id, priority, delay=delay)
+        if pushed:
+            self._record_internal_requeue(task_id, priority, delay, source)
+        return pushed
+
+    async def restore_internal(
+            self,
+            task_id: str,
+            priority: int = SystemPriority.RECOVERY,
+            *,
+            source: str = RequeueSource.RECOVERY,
+    ) -> bool:
+        """按系统档恢复任务；用于启动恢复，绕过新提交容量上限。"""
+        self._validate_system_priority(priority)
+        pushed = await self.restore(task_id, priority)
+        if pushed:
+            self._record_internal_requeue(task_id, priority, 0.0, source)
+        return pushed
+
+    async def restore_recovery(self, task_id: str, _priority: int = 0) -> bool:
+        """兼容生命周期恢复回调签名，统一按 ``RECOVERY`` 档恢复。"""
+        return await self.restore_internal(task_id)
+
+    def resolve_priority(self, task_id: str) -> Optional[int]:
+        """返回系统内部入队提示；过期或不存在时返回 None。"""
+        entry = self._system_overrides.get(task_id)
+        if entry is None:
+            return None
+        priority, expires_at = entry
+        if expires_at <= time.time():
+            self._system_overrides.pop(task_id, None)
+            return None
+        return priority
+
+    def internal_requeues_snapshot(self) -> Dict[str, int]:
+        """系统内部重排队计数快照（按来源）。"""
+        return dict(self._internal_requeues)
 
     async def re_enqueue(self, task_id: str, priority: int) -> bool:
         """把已出队但尚未执行的任务放回优先队列（停机回滚用）
@@ -404,17 +490,26 @@ class QueueScheduler:
             return await self._priority_queue.size() - await self._priority_queue.delayed_size()
         return await self._priority_queue.size()
 
-    async def count_by_priority(self) -> Dict[int, int]:
-        """按优先级统计排队任务数（缺失的档位补 0，按键升序返回）
+    async def count_by_priority(self) -> Dict[Union[int, str], int]:
+        """按优先级统计排队任务数（缺失的用户档补 0，系统档聚合为 ``system``）
 
         任务池的监控快照需要稳定的结构：即使某个优先级当前没有任务，也返回
         0 而不是缺少键，调用方不必自己判断键是否存在。
         """
         counts = await self._priority_queue.count_by_priority()
-        return {
+        result: Dict[Union[int, str], int] = {
             level.value: int(counts.get(level.value, 0))
             for level in TaskPriority
         }
+        system = int(counts.get("system", 0))
+        system += sum(
+            int(count)
+            for priority, count in counts.items()
+            if isinstance(priority, int) and priority < 0
+        )
+        if system:
+            result["system"] = system
+        return result
 
     async def delayed_size(self) -> int:
         """获取延迟队列大小"""

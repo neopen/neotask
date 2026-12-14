@@ -54,7 +54,9 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.7.0 | 幂等提交、结构化任务查询与执行策略 | 已发布（2026-12-09） |
 | v1.7.1 | 分布式锁可靠性加固（续期 / 丢失 / fencing） | 已发布（2026-12-11） |
 | v1.8.0 | 执行扩展点与吞吐治理             | 已发布（2026-12-13）       |
-| v1.9.0 | 生产运维、调度增强与多进程部署   | 实施中（见 v1.9 计划）     |
+| v1.9.0 | 生产运维、调度增强与多进程部署   | 已发布（2026-12-14，见 v1.9 计划） |
+| v1.10.0 | 嵌入体验、本地运维与单副本部署  | 规划中（见 v1.10 计划）    |
+| v1.11.0 | 单父任务依赖与执行策略          | 规划中（待 1.10 收尾后细化） |
 | v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 后移                     |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
@@ -860,7 +862,7 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 **目标**：补齐单节点生产运行所需的调度、可观测与部署能力；仍不引入跨节点控制面。
 
-**状态**：实施中（C1–C8 已落地，待发布门禁与版本收尾）。
+**状态**：已发布 v1.9.0（2026-12-14；tag、PyPI 与 GitHub Release 已核实）。
 
 ### P0 系统内部优先级
 
@@ -890,6 +892,49 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 - 不做跨节点协调、远程控制或租户配额。
 - 不改变默认单进程运行方式。
+
+## 七点六之一、v1.10.0 — 嵌入体验、本地运维与单副本部署
+
+> 实施计划：[neotask-v1.10-plan.md](./neotask-v1.10-plan.md)
+
+**状态**：规划确认（2026-12-14），待实施；不回流 1.9。
+
+**目标**：在不引入跨节点控制面的前提下，补齐智能体嵌入体验、本地运维可见性与单节点部署入口。
+
+### P0 只读全局视图
+
+- 新增 `neotask cluster status`：读取 Redis 节点心跳与进程摘要，输出文本表格 / JSON。
+- 复用 `neotask:node:*` / `neotask:nodes`，不新增 Redis 键族；心跳 hash 增加进程摘要字段。
+- 只读诊断，不做跨节点操作、清理或重放；与 2.0 跨节点 UI 明确区分。
+
+### P0 部署入口
+
+- Dockerfile + Compose：单机多进程 `neotask worker` 的容器化启动。
+- Helm `experimental` 单副本：`replicaCount=1`、`Recreate`、无 HPA/PDB；SQLite 强制 `workers=1`；不承诺 HA/多节点。
+
+### P0 本地运维与嵌入
+
+- 事件死信 UI：列表、筛选、批量 replay/purge；任务死信只读，不支持 replay。
+- 进度子步骤：`report_progress(..., step, total_steps)`；`progress` 仍是唯一权威值。
+- `purge_completed(before=...)`、`ttl` 语义收口、SQLite compact。
+- `neotask.current_task()`、`snapshot()`、`rate_limit_key` 别名、FastAPI/LangGraph 示例。
+
+### 非目标
+
+- 不做跨节点聚合 UI、分布式令牌桶、完整 DAG 或任务死信 replay。
+- 不做 HA Helm、多节点调度或全局租户配额。
+- 不新增 `wait_for_result_sync`；不新增第三套结果保留期配置。
+
+## 七点六之二、v1.11.0 — 单父任务依赖与执行策略
+
+**状态**：规划中，待 1.10 收尾后细化。用户明确 1.x 用户不应被要求升级 2.0/NeoFlow。
+
+**目标**：在 core 内提供**单父、同节点、线性**的任务依赖原语，并补齐执行策略。
+
+- `depends_on`：子任务先创建不入队，父任务 `SUCCESS` 后幂等释放；父失败/取消/缺失有稳定错误码；启动补偿；SQLite 事务 / Redis Lua；不承诺跨节点。
+- `submit_chain`：`depends_on` 的链式糖；结果显式注入；每段自己的 retry；不做整链重跑。
+- `retry_policy`、`explain_task()`、PENDING 限定的 `update_priority`。
+- 命名统一为 **Task Dependency**，不叫 DAG；多父扇入、条件边、动态路由、跨节点依赖仍归 2.0 / 伴随包。
 
 ## 七点七、伴随组件 neotask-sandbox 1.0 — 沙箱资源核心（可选）
 

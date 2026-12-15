@@ -1,6 +1,7 @@
-# NeoTask v1.10.0 实施计划（嵌入体验、本地运维与单副本部署）
+# NeoTask v1.10.0 实施计划（嵌入体验与本地运维）
 
-> 状态：C1 已实施（2026-12-15），其余待实施
+> 状态：C1/C2 已实施（2026-12-15），其余待实施
+> 范围调整：2026-12-15 取消官方 Docker/Compose/Helm 交付物；NeoTask 保持嵌入 SDK 定位，宿主应用自行容器化。
 > 版本归属：v1.10.0（minor）
 > 范围来源：用户 2026-12-14 确认；1.11 归属见本文第 8 节
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)、[neotask-multiprocess-deployment.md](./neotask-multiprocess-deployment.md)、[AGENTS.md](../AGENTS.md)
@@ -11,26 +12,28 @@
 - C1 已落地：`HeartbeatManager` 支持 `summary_provider`，心跳 hash 增补 `hostname/pid/summary/summary_updated_at`；摘要生成失败/超时不影响心跳。`TaskPool` 提供本地轻量摘要（workers/running/waiting/failed/retry/prefetched/storage/version）。
 - 新增只读 `neotask cluster status`：支持 `--stale-after`、`--json`、`--strict`、`--full`；复用 `neotask:node:*` / `neotask:nodes`，全局队列只读一次、不按节点求和。
 - 验证：完整 unit 套件（隔离 Redis）`1181 passed / 36 skipped`；C1 定向 integration + heartbeat `23 passed`；真实 Redis 手工验证心跳摘要写入与 CLI JSON 输出。
+- C2 已落地：新增 `/deadletters` 页面与 `/api/deadletters` 查询/stats/replay/purge 接口；事件死信支持 consumer/event type/reason 筛选、批量重放、按消费者清理；任务死信只读（仅 Redis），不提供重放/清理。任务死信查询能力补到 `TaskPool`。
+- C2 验证：完整 unit 套件（隔离 Redis）`1185 passed / 36 skipped`；C2 定向 web 套件 `97 passed`；真实 Edge headless + CDP 验证事件/任务页、筛选、空状态与无 console error。
 
 ## 0. 一句话范围
 
-在**不引入跨节点控制面**的前提下，补齐智能体嵌入体验、本地运维可见性与单节点部署入口；跨节点聚合 UI、分布式令牌桶和完整 DAG 仍归 2.0 或伴随包。
+在**不引入跨节点控制面**的前提下，补齐智能体嵌入体验与本地运维可见性；跨节点聚合 UI、分布式令牌桶和完整 DAG 仍归 2.0 或伴随包。NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart。
 
 ## 1. 目标与非目标
 
 ### 目标（P0）
 
 1. **只读全局视图**：新增 `neotask cluster status`，通过 Redis 节点心跳与进程摘要输出文本表格 / JSON。
-2. **部署入口**：Dockerfile + Compose + `experimental` 单副本 Helm Chart，覆盖单节点生产部署的常用路径。
-3. **本地运维**：事件死信 UI（列表、筛选、批量重放/清理）、进度子步骤、TTL 清理收口。
-4. **嵌入体验**：`neotask.current_task()`、`snapshot()`、`rate_limit_key` 别名、FastAPI / LangGraph 示例与同步等待文档。
+2. **本地运维**：事件死信 UI（列表、筛选、批量重放/清理）、进度子步骤、TTL 清理收口。
+3. **嵌入体验**：`neotask.current_task()`、`snapshot()`、`rate_limit_key` 别名、FastAPI / LangGraph 示例与同步等待文档。
 
 ### 非目标
 
 - 不做跨节点聚合 UI、跨节点任务操作或控制面。
 - 不做 Redis 分布式令牌桶；1.x 的 `GroupLimit` 仍是进程内语义。
 - 不实现完整 DAG、扇入扇出、条件边、动态路由或整链状态机。
-- 不做 HA Helm、多节点调度、全局租户配额。
+- 不发布官方 Docker 镜像、Compose 或 Helm Chart；宿主应用自行容器化，最多提供文档配方。
+- 不做多节点调度、HA 或全局租户配额。
 - 不支持任务死信 replay；仅提供只读视图与 purge。
 - 不新增 Redis 键族；不破坏 1.x 任务/事件线协议。
 - 不新增 `wait_for_result_sync`；同步等待已存在，只补文档与示例。
@@ -48,7 +51,7 @@
 | 任务上下文 | `TaskContext` / ContextVar 已存在但未注入、未导出 | 接入执行链路并导出 `current_task()` |
 | 快照 | `get_metrics()` 已包含计数、队列深度、worker 等 | 增加稳定展示子集 `snapshot()` |
 | 进度 | 只有 `progress + progress_message` | 增加可选 `step / total_steps` |
-| 部署 | 无 Dockerfile / Compose / Helm | 新增 `deploy/` 下的三种入口 |
+| 部署 | 不发布官方镜像/Chart | 不进入 1.10；宿主应用自行容器化，最多提供文档配方 |
 
 ## 3. 设计
 
@@ -145,130 +148,9 @@ GLOBAL  queue(p0/p1/p2/p3)=0/2/10/4  pending=12  running=12  waiting=1
 - 摘要生成失败不影响心跳；
 - 不产生任何 Redis 写操作（CLI 侧）。
 
-### 3.2 C2：Docker 与 Compose
+### 3.2 C2：事件死信 UI
 
-#### 3.2.1 文件布局
-
-```text
-deploy/
-  docker/
-    Dockerfile
-    docker-compose.yml
-    app/tasks.py          # 可运行的最小 executor 示例
-    README.md
-```
-
-#### 3.2.2 镜像
-
-- 多阶段构建：builder 安装 `neotask[redis,monitor]`，runtime 只保留运行产物；
-- 使用非 root 用户；
-- `ENTRYPOINT ["neotask"]`，默认不内置业务 executor；
-- 业务方通过派生镜像或挂载代码提供 `module:func`；
-- 不把 Redis URL、token 等敏感信息写入镜像。
-
-#### 3.2.3 Compose
-
-- Redis 服务 + 一个 `neotask worker` 服务；
-- 示例命令：
-
-```bash
-neotask worker \
-  --workers 3 \
-  --storage redis \
-  --redis-url redis://redis:6379/0 \
-  --executor app.tasks:handle \
-  --state-file /var/lib/neotask/state.json
-```
-
-- 使用 healthcheck 调用 `neotask worker status --state-file ...`；
-- 仅用于本地/单机演示，不宣称 HA。
-
-#### 3.2.4 验收
-
-- `docker build` 成功；
-- `docker compose up` 后任务可提交并执行；
-- 容器以非 root 运行；
-- healthcheck 正常；停止服务时 supervisor 能优雅退出。
-
-### 3.3 C3：Helm `experimental` 单副本
-
-#### 3.3.1 文件布局
-
-```text
-deploy/helm/neotask/
-  Chart.yaml
-  values.yaml
-  values.schema.json
-  README.md
-  templates/
-    _helpers.tpl
-    deployment.yaml
-    serviceaccount.yaml
-    pvc.yaml
-    NOTES.txt
-```
-
-- Chart 版本独立，建议从 `0.1.0` 起步，`appVersion` 跟随 NeoTask；
-- Chart 明确标注 `experimental`，不承诺 HA、多节点或跨节点能力。
-
-#### 3.3.2 硬约束
-
-| 约束 | 做法 |
-| :--- | :--- |
-| 单副本 | `replicaCount` 固定为 `1`；模板中 `fail` 掉 `>1` |
-| 避免升级重叠 | `strategy: Recreate`，不用 RollingUpdate |
-| 不扩缩容 | 不提供 HPA/PDB；README 明确不要 scale |
-| SQLite | `storage=sqlite` 时强制 `workers=1` 并启用 PVC |
-| Redis | 推荐外部 Redis；通过 `existingSecret` 注入 URL |
-| Executor | 用户代码必须在镜像内；Chart 只传 `--executor` |
-| Web UI | 第一版不启用，避免同 Pod 双 TaskPool |
-
-#### 3.3.3 建议 values
-
-```yaml
-image:
-  repository: your-registry/neotask-app
-  tag: "1.10.0"
-
-executor: "app.tasks:handle"
-workers: 3
-concurrency: 10
-
-storage: redis
-redis:
-  existingSecret: neotask-redis
-  urlKey: url
-
-stateFile: /var/lib/neotask/worker-state.json
-persistence:
-  enabled: false
-  size: 5Gi
-
-resources: {}
-nodeSelector: {}
-tolerations: []
-affinity: {}
-```
-
-#### 3.3.4 探针与生命周期
-
-- 容器命令：`neotask worker --workers N --storage redis ... --state-file ...`
-- liveness/readiness 使用 exec probe：
-  `neotask worker status --state-file /var/lib/neotask/worker-state.json`
-- `terminationGracePeriodSeconds` 大于 `--shutdown-timeout`；
-- 日志输出到 stdout；状态文件放 `emptyDir` 或 PVC。
-
-#### 3.3.5 验收
-
-- `helm lint`、`helm template` 通过；
-- `replicaCount>1` 时模板直接失败；
-- `storage=sqlite + workers>1` 时模板直接失败；
-- `helm install --dry-run` 可渲染；
-- README 明确“experimental、单副本、无 HA、不跨节点”。
-
-### 3.4 C4：事件死信 UI
-
-#### 3.4.1 后端接口
+#### 3.2.1 后端接口
 
 新增只读/受控写接口：
 
@@ -279,7 +161,7 @@ affinity: {}
 - `GET /api/deadletters?kind=task`：任务死信只读列表；
 - `POST /api/deadletters/purge` 支持 `kind=task`，但不提供 replay。
 
-#### 3.4.2 UI
+#### 3.2.2 UI
 
 - 新增“死信”视图：总数、按原因分布、按 event type/consumer 筛选；
 - 表格支持多选、批量 replay/purge；
@@ -287,23 +169,23 @@ affinity: {}
 - 小视口无横向溢出；操作按钮在不可用时明确 disabled；
 - 任务死信视图明确标注“只读；不支持重放”。
 
-#### 3.4.3 安全与审计
+#### 3.2.3 安全与审计
 
 - 写操作复用现有 UI token（如启用）与审计日志；
 - purge 必须二次确认；
 - 不提供跨节点操作；只作用于当前节点可见的存储；
 - 任务死信 replay 不进入本版本。
 
-#### 3.4.4 验收
+#### 3.2.4 验收
 
 - 事件死信列表/筛选/批量重放/批量 purge 可用；
 - 任务死信只读，不出现 replay 按钮；
 - 计数与实际存储一致；
 - 浏览器无 console error，窄视口可用。
 
-### 3.5 C5：进度子步骤
+### 3.3 C3：进度子步骤
 
-#### 3.5.1 API
+#### 3.3.1 API
 
 ```python
 await report_progress(0.5, "inference", step=2, total_steps=3)
@@ -315,7 +197,7 @@ report_progress_sync(0.5, "inference", step=2, total_steps=3)
 - `step/total_steps` 是展示元数据，不参与调度或完成判定；
 - 非法 step/total_steps 抛 `InvalidTaskFieldError`，不静默截断。
 
-#### 3.5.2 数据与事件
+#### 3.3.2 数据与事件
 
 - `Task` 增加可选字段：`progress_step`、`progress_total_steps`；
 - SQLite 通过 `_NEW_TASK_COLUMNS` 增列；Redis JSON 直接兼容；Memory 克隆字段；
@@ -323,22 +205,22 @@ report_progress_sync(0.5, "inference", step=2, total_steps=3)
 - 旧任务/旧消费者缺字段时按 0/None 处理；
 - 契约文档补充字段说明，保持 additive。
 
-#### 3.5.3 UI
+#### 3.3.3 UI
 
 - 有阶段信息时显示 `2/3 · inference`；
 - 无阶段信息时保持现有“百分比 + message”；
 - 进度条仍按 `progress` 展示。
 
-#### 3.5.4 验收
+#### 3.3.4 验收
 
 - async / sync / thread 执行器都能上报；
 - 三后端读写一致；
 - 旧库启动自动补列；
 - 进度事件默认节流行为不变。
 
-### 3.6 C6：TTL、`purge_completed` 与 SQLite compact
+### 3.4 C4：TTL、`purge_completed` 与 SQLite compact
 
-#### 3.6.1 API
+#### 3.4.1 API
 
 ```python
 pool.purge_completed(before=None, statuses=(SUCCESS, FAILED, CANCELLED))
@@ -353,13 +235,13 @@ await pool.purge_completed_async(...)
 - 同步清理缓存、checkpoint、Future；
 - 返回删除数量。
 
-#### 3.6.2 `ttl` 语义收口
+#### 3.4.2 `ttl` 语义收口
 
 - 当前 docstring 写“任务超时”，实现只用于终态保留；
 - 1.10 统一文档：`ttl` = 结果保留期；`terminal_retention_seconds` = 全局覆盖；
 - 不新增第三套 `result_ttl` 配置，避免语义分裂。
 
-#### 3.6.3 SQLite
+#### 3.4.3 SQLite
 
 - 优先增加终态过期索引；若 per-task `ttl` 无法走范围查询，增加 `terminal_expires_at` 列并在终态写入时计算；
 - `delete_expired_terminal` 改为 SQL 范围删除，避免每次扫描全部终态行；
@@ -368,22 +250,22 @@ await pool.purge_completed_async(...)
   - `VACUUM` 需独占锁，文档说明可能阻塞；
   - 不自动执行，不做后台 VACUUM。
 
-#### 3.6.4 Redis / Memory
+#### 3.4.4 Redis / Memory
 
 - Redis 继续使用终态过期 ZSET；
 - `purge_completed(before=...)` 作为管理操作，允许按状态扫描，文档标注成本；
 - Memory 直接过滤删除。
 
-#### 3.6.5 验收
+#### 3.4.5 验收
 
 - `before` 过滤、状态过滤、缓存/checkpoint 清理正确；
 - 运行中任务不受影响；
 - SQLite 老库自动补列/索引；
 - compact 不丢数据，锁冲突有明确错误提示。
 
-### 3.7 C7：`neotask.current_task()`
+### 3.5 C5：`neotask.current_task()`
 
-#### 3.7.1 上下文内容
+#### 3.5.1 上下文内容
 
 扩展 `TaskContext`：
 
@@ -395,13 +277,13 @@ await pool.purge_completed_async(...)
 - `retry_count`
 - 现有 `trace_id / span_id / parent_span_id / created_at`
 
-#### 3.7.2 注入方式
+#### 3.5.2 注入方式
 
 - 在 `_execute_with_progress` 中与 progress/failure/cost 一起 `set/reset`；
 - 任务结束、异常、取消都在 `finally` 中 reset；
 - 导出 `neotask.current_task()` 与 `TaskContext`。
 
-#### 3.7.3 执行器支持矩阵
+#### 3.5.3 执行器支持矩阵
 
 | 执行器 | 支持 |
 | :--- | :--- |
@@ -410,16 +292,16 @@ await pool.purge_completed_async(...)
 | process | ContextVar 不跨进程；文档要求显式传参，`current_task()` 返回 None |
 | 自定义 executor | 由实现决定；核心提供统一 set/reset 的位置 |
 
-#### 3.7.4 验收
+#### 3.5.4 验收
 
 - handler 内可读取 task_id/parent/metadata；
 - 任务结束后上下文不泄漏；
 - 嵌套提交/等待不会污染父任务上下文；
 - thread 执行器可读取；process 执行器行为在文档中明确。
 
-### 3.8 C8：`snapshot()` 与 `rate_limit_key`
+### 3.6 C6：`snapshot()` 与 `rate_limit_key`
 
-#### 3.8.1 `snapshot()`
+#### 3.6.1 `snapshot()`
 
 ```python
 pool.snapshot() -> dict
@@ -436,21 +318,21 @@ await pool.snapshot_async() -> dict
 
 只读 `get_metrics()`，不加载任务实体；不替代监控指标。
 
-#### 3.8.2 `rate_limit_key`
+#### 3.6.2 `rate_limit_key`
 
 - 作为 `group` 的别名：`submit(..., rate_limit_key="user:123")` 等价于 `group="user:123"`；
 - 同时传 `group` 与不同的 `rate_limit_key` 抛 `InvalidTaskFieldError`；
 - 文档明确：`GroupLimit` 是**进程内**语义，不是全局配额；
 - 不新增任务字段；存储仍落到 `group`。
 
-#### 3.8.3 验收
+#### 3.6.3 验收
 
 - snapshot 字段稳定、不包含任务实体；
 - alias 与 group 等价；冲突报错；
 - 未知 group 的 strict/default 行为不变；
 - 文档明确非分布式语义。
 
-### 3.9 C9：示例与文档
+### 3.7 C7：示例与文档
 
 - `examples/30_fastapi_embed.py`：FastAPI 同步线程 + async endpoint 两种等待方式；
 - `examples/31_agent_chain.py`：用现有 `wait_for_result` 串 A→B，作为 1.10 的临时方案；
@@ -487,8 +369,6 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 
 - Redis 两进程心跳 + cluster status；
 - 事件死信 UI API：列表、筛选、批量 replay/purge；
-- Docker 构建与 Compose 烟测；
-- Helm `lint` / `template` / `--set replicaCount=2` 失败 / SQLite+workers>1 失败；
 - Web UI 真实浏览器验证（窄视口、空状态、批量操作、无 console error）。
 
 ### 兼容与性能
@@ -503,8 +383,6 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 | 提交 | 范围 | FR / AC |
 | :--- | :--- | :--- |
 | `feat(ops): 增加心跳摘要与只读 cluster status` | heartbeat summary、CLI、测试 | FR：只读聚合 Redis 节点与进程摘要；AC：active/draining/stale/missing 正确，JSON/strict 可用，不写 Redis |
-| `feat(deploy): 增加 Docker 镜像与单机 Compose 示例` | `deploy/docker/**`、文档 | FR：单机多进程可容器化启动；AC：非 root、healthcheck、示例任务可执行 |
-| `feat(deploy): 增加 experimental 单副本 Helm Chart` | `deploy/helm/neotask/**` | FR：单副本 K8s 部署；AC：replica>1 失败、Recreate、Probe、Redis/SQLite 约束生效 |
 | `feat(web): 增加事件死信视图与批量重放` | web routes/static、测试 | FR：事件死信列表/筛选/批量 replay/purge；AC：任务死信只读、无 console error、审计/token |
 | `feat(task): 支持进度子步骤` | progress/task/storage/event/web | FR：step/total_steps 可选上报；AC：三后端一致、旧数据兼容、UI 展示阶段 |
 | `feat(storage): 增加 purge_completed 与 SQLite compact` | lifecycle/storage/CLI、测试 | FR：按 before/status 清理终态；AC：不动运行中任务、清理缓存/checkpoint、compact 不丢数据 |
@@ -512,18 +390,18 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 | `feat(api): 增加 snapshot 与 rate_limit_key 别名` | task_pool/task_scheduler/task_fields | FR：稳定展示快照与 group 别名；AC：schema 稳定、冲突报错、文档写明进程内语义 |
 | `docs(agent): 增加嵌入示例与文档` | examples/docs/README/AGENTS/ARCHITECTURE/skills | FR：FastAPI/LangGraph/同步等待/进度示例；AC：示例可运行，文档入口齐全 |
 
-建议顺序：C1 → C2 → C3 → C4 → C5 → C6 → C7 → C8 → C9。每个提交独立通过对应测试；最后跑 unit / integration / distributed / v.x / benchmark 分层门禁。
+建议顺序：C1 → C2 → C3 → C4 → C5 → C6 → C7。每个提交独立通过对应测试；最后跑 unit / integration / distributed / v.x / benchmark 分层门禁。
 
 ## 7. 风险与开放问题
 
 1. **心跳摘要开销**：只取本地轻量计数；provider 失败或超时不得影响心跳。
 2. **`cluster status` 的节点视图**：默认按进程显示；是否增加 `--group-by host` 留到实现评审。
-3. **Helm 单副本**：必须 `Recreate`；文档不得暗示 HA 或直接扩副本。
-4. **任务死信 replay**：本版本不做；UI 不要出现“重放”按钮，避免误导。
-5. **进度字段契约**：事件字段是 additive，但需同步执行契约和旧消费者说明。
-6. **SQLite compact**：`VACUUM` 需要独占锁；只做显式 CLI，不做后台任务。
-7. **`current_task` process 执行器**：ContextVar 不跨进程；只承诺 async/thread，process 需显式传参。
-8. **`rate_limit_key` 语义**：只是 group 别名；单机多进程仍是每进程桶，不是全局配额。
+3. **任务死信 replay**：本版本不做；UI 不要出现“重放”按钮，避免误导。
+4. **进度字段契约**：事件字段是 additive，但需同步执行契约和旧消费者说明。
+5. **SQLite compact**：`VACUUM` 需要独占锁；只做显式 CLI，不做后台任务。
+6. **`current_task` process 执行器**：ContextVar 不跨进程；只承诺 async/thread，process 需显式传参。
+7. **`rate_limit_key` 语义**：只是 group 别名；单机多进程仍是每进程桶，不是全局配额。
+8. **宿主应用容器化**：不发布官方镜像/Chart；如需文档配方，只描述用户自己的镜像与 `neotask worker` 启动方式。
 
 ## 8. 后续 v1.11.0 预留
 
@@ -543,9 +421,9 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 
 - `docs/neotask-roadmap.md`：版本表与 1.10/1.11 入口；
 - `docs/neotask-execution-contract.md`：进度可选字段、`ttl` 语义、后续 `parent_task_id` + `parent_trigger` 预留；
-- `README.md` / `README_zh.md`：`cluster status`、Docker/Compose/Helm、同步等待说明；
-- `AGENTS.md`：新增 CLI 命令与部署目录；
+- `README.md` / `README_zh.md`：`cluster status`、同步等待说明；
+- `AGENTS.md`：新增 CLI 命令；
 - `docs/ARCHITECTURE.md`：心跳摘要与 cluster status 数据流；
 - `.claude` / `.agents` skills 与 `CLAUDE.md`：命令与边界同步；
-- `deploy/docker/README.md`、`deploy/helm/neotask/README.md`：部署与限制；
+- `docs/agent-embedding.md`：FastAPI/LangGraph 与宿主应用容器化配方（不发布官方镜像/Chart）；
 - `examples/readme.txt`：新增示例编号。

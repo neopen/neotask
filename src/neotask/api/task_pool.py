@@ -52,7 +52,7 @@ from neotask.models.task_fields import normalize_submission_fields
 from neotask.monitor.health import SystemHealthChecker
 from neotask.monitor.metrics import MetricsCollector
 from neotask.monitor.reporter import ConsoleReporter, ReporterManager
-from neotask.queue.dead_letter import DeadLetterQueue
+from neotask.queue.dead_letter import DeadLetterEntry, DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.factory import StorageFactory
 from neotask.storage.memory import MemoryContextStore
@@ -1647,6 +1647,93 @@ class TaskPool:
     ) -> int:
         repository = self._require_event_repo()
         return int(await repository.purge_dead_letters(consumer))
+
+    async def count_dead_letters_async(
+            self, consumer: Optional[str] = None
+    ) -> int:
+        """统计事件死信数量（异步）。"""
+        repository = self._require_event_repo()
+        return int(await repository.count_dead_letters(consumer))
+
+    def _require_task_dead_letter(self) -> DeadLetterQueue:
+        if self._config.storage_type != StorageType.REDIS:
+            raise UnsupportedFeatureError(
+                "task dead letters", "requires redis storage"
+            )
+        if self._dead_letter is None:
+            raise UnsupportedFeatureError(
+                "task dead letters", "disabled in configuration"
+            )
+        return self._dead_letter
+
+    @staticmethod
+    def _task_dead_letter_view(entry: DeadLetterEntry) -> Dict[str, Any]:
+        original = entry.original_task or {}
+        return {
+            "task_id": entry.task_id,
+            "reason": entry.reason.value,
+            "failure_count": entry.failure_count,
+            "last_error": entry.last_error,
+            "created_at": entry.created_at,
+            "status": original.get("status"),
+            "priority": original.get("priority"),
+            "task_type": original.get("task_type") or "",
+        }
+
+    @staticmethod
+    def _parse_task_dead_letter_reason(
+            reason: Optional[str]
+    ) -> Optional[DeadLetterReason]:
+        if not reason:
+            return None
+        try:
+            return DeadLetterReason(reason)
+        except ValueError as exc:
+            raise ValueError(f"unknown dead letter reason: {reason}") from exc
+
+    async def list_task_dead_letters_async(
+            self,
+            limit: int = 100,
+            offset: int = 0,
+            reason: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """列出任务死信（异步，只读；仅 Redis）。"""
+        dead_letter = self._require_task_dead_letter()
+        entries = await dead_letter.list(
+            limit=limit,
+            offset=offset,
+            reason=self._parse_task_dead_letter_reason(reason),
+        )
+        return [self._task_dead_letter_view(entry) for entry in entries]
+
+    async def count_task_dead_letters_async(
+            self, reason: Optional[str] = None
+    ) -> int:
+        """统计任务死信数量（异步，只读；仅 Redis）。"""
+        dead_letter = self._require_task_dead_letter()
+        if not reason:
+            return int(await dead_letter.count())
+        entries = await dead_letter.list(
+            limit=1000,
+            reason=self._parse_task_dead_letter_reason(reason),
+        )
+        return len(entries)
+
+    async def task_dead_letter_stats_async(self) -> Dict[str, Any]:
+        """任务死信原因分布（异步，最多扫描最新 1000 条）。"""
+        dead_letter = self._require_task_dead_letter()
+        total = int(await dead_letter.count())
+        entries = await dead_letter.list(limit=1000)
+        counts: Dict[str, int] = {}
+        for entry in entries:
+            reason = entry.reason.value
+            counts[reason] = counts.get(reason, 0) + 1
+        return {
+            "total": total,
+            "by_reason": counts,
+            "scanned": len(entries),
+            "truncated": total > len(entries),
+        }
 
     def list_tasks(
             self,

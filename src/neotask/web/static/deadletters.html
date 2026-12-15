@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="data:,">
+    <title>NeoTask 死信</title>
+    <style>
+        __THEME_CSS__
+        * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+        body { margin: 0; min-height: 100vh; color: var(--text); background: var(--bg);
+            font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+        a { color: inherit; }
+        .shell { max-width: 1380px; margin: 0 auto; padding: 24px; }
+        .topbar { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-bottom: 18px; }
+        .brand { display: flex; align-items: center; gap: 12px; }
+        .logo { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px;
+            color: var(--on-action); background: var(--action); font-weight: 800; }
+        h1 { margin: 0; font-size: 19px; }
+        .sub { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+        .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+            min-height: 34px; padding: 7px 12px; border: 1px solid var(--border);
+            border-radius: 9px; color: var(--text); background: var(--surface); font: inherit;
+            font-size: 12px; font-weight: 600; cursor: pointer; text-decoration: none; }
+        .btn:hover { background: var(--hover); }
+        .btn.primary { color: var(--on-action); background: var(--action); border-color: var(--action); }
+        .btn.danger { color: var(--red); border-color: var(--red); background: var(--red-soft); }
+        .btn:disabled { opacity: .45; cursor: not-allowed; }
+        select, input { min-height: 34px; padding: 6px 9px; border: 1px solid var(--border);
+            border-radius: 9px; color: var(--text); background: var(--soft); font: inherit; font-size: 12px; }
+        input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+        .token-control { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px;
+            border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+        .token-control label { color: var(--muted); font-size: 11px; font-weight: 600; }
+        .token-control input { width: 132px; }
+        .tabs { display: flex; gap: 6px; margin-bottom: 14px; }
+        .tab { border: 1px solid var(--border); border-radius: 999px; padding: 7px 14px;
+            background: var(--surface); color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+        .tab.active { color: var(--primary); border-color: var(--primary); background: var(--primary-soft); font-weight: 700; }
+        .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+        .card { padding: 14px 16px; border: 1px solid var(--border); border-radius: 14px;
+            background: var(--surface); box-shadow: var(--shadow); }
+        .card-label { color: var(--muted); font-size: 11px; font-weight: 600; }
+        .card-value { margin-top: 6px; font-size: 24px; font-weight: 800; }
+        .card-note { margin-top: 4px; color: var(--faint); font-size: 11px; }
+        .reasons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+        .reason-chip { padding: 4px 8px; border-radius: 999px; background: var(--soft);
+            border: 1px solid var(--border); color: var(--muted); font-size: 11px; }
+        .panel { border: 1px solid var(--border); border-radius: 16px; background: var(--surface);
+            box-shadow: var(--shadow); overflow: hidden; }
+        .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 14px 16px;
+            border-bottom: 1px solid var(--border); }
+        .toolbar-spacer { flex: 1; }
+        .result-count { color: var(--muted); font-size: 11px; }
+        .error-banner { display: flex; align-items: center; gap: 10px; padding: 11px 14px; margin-bottom: 14px;
+            border: 1px solid var(--red); border-radius: 12px; color: var(--red); background: var(--red-soft); font-size: 12px; }
+        .notice { padding: 11px 14px; margin-bottom: 14px; border: 1px solid var(--amber);
+            border-radius: 12px; color: var(--amber); background: var(--amber-soft); font-size: 12px; }
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; font-size: 12px; }
+        th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+        th { color: var(--muted); background: var(--soft); font-size: 11px; font-weight: 700; white-space: nowrap; }
+        tbody tr:hover { background: var(--hover); }
+        .mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 11px; }
+        .muted { color: var(--muted); }
+        .reason { color: var(--red); font-weight: 600; }
+        .state { padding: 42px 18px; text-align: center; color: var(--muted); }
+        .state h3 { margin: 0 0 5px; color: var(--text); font-size: 14px; }
+        .state p { margin: 0; font-size: 12px; }
+        .pagination { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; }
+        .page-actions { display: flex; align-items: center; gap: 6px; }
+        .footer { margin-top: 16px; color: var(--faint); font-size: 11px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+        dialog { width: min(440px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--border);
+            border-radius: 14px; color: var(--text); background: var(--surface); box-shadow: var(--shadow); }
+        dialog::backdrop { background: rgba(0,0,0,.35); }
+        .dialog-body { padding: 18px; font-size: 13px; line-height: 1.6; }
+        .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 18px 18px; }
+        .toast { position: fixed; right: 20px; bottom: 20px; max-width: 360px; padding: 10px 14px;
+            border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+            box-shadow: var(--shadow); font-size: 12px; opacity: 0; transform: translateY(8px);
+            pointer-events: none; transition: .18s; z-index: 20; }
+        .toast.show { opacity: 1; transform: translateY(0); }
+        @media (max-width: 900px) {
+            .shell { padding: 16px; }
+            .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .node-hide { display: none; }
+            .topbar { align-items: flex-start; flex-direction: column; }
+            .tabs { overflow-x: auto; }
+        }
+        @media (max-width: 560px) {
+            .cards { grid-template-columns: 1fr; }
+            .token-control { width: 100%; }
+            .token-control input { flex: 1; width: auto; }
+        }
+    </style>
+</head>
+<body>
+<main class="shell">
+    <header class="topbar">
+        <div class="brand">
+            <div class="logo" aria-hidden="true">N</div>
+            <div>
+                <h1>NeoTask 死信</h1>
+                <p class="sub">事件死信可重放；任务死信只读 · 当前节点</p>
+            </div>
+        </div>
+        <div class="top-actions">
+            <div class="token-control" id="tokenControl" hidden>
+                <label for="tokenInput">令牌</label>
+                <input id="tokenInput" type="password" autocomplete="off" placeholder="X-NeoTask-Token">
+                <button class="btn" id="tokenSave" type="button">保存</button>
+            </div>
+            <a class="btn" href="/">返回任务台</a>
+        </div>
+    </header>
+
+    <div class="error-banner" id="errorBanner" hidden>
+        <span id="errorMessage">死信读取失败</span>
+        <button class="btn" id="retryButton" type="button">重试</button>
+    </div>
+
+    <div class="tabs" role="tablist" aria-label="死信类型">
+        <button class="tab active" data-kind="event" type="button" role="tab" aria-selected="true">事件死信</button>
+        <button class="tab" data-kind="task" type="button" role="tab" aria-selected="false">任务死信（只读）</button>
+    </div>
+
+    <section class="cards" aria-label="死信统计">
+        <article class="card">
+            <div class="card-label">死信总数</div>
+            <div class="card-value" id="statTotal">--</div>
+            <div class="card-note" id="statTotalNote">等待数据</div>
+        </article>
+        <article class="card">
+            <div class="card-label">已扫描</div>
+            <div class="card-value" id="statScanned">--</div>
+            <div class="card-note" id="statScannedNote">原因分布样本</div>
+        </article>
+        <article class="card">
+            <div class="card-label">扫描状态</div>
+            <div class="card-value" id="statCoverage">--</div>
+            <div class="card-note">最多扫描 5000 条</div>
+        </article>
+        <article class="card">
+            <div class="card-label">原因分布</div>
+            <div class="reasons" id="reasonList"><span class="reason-chip">暂无</span></div>
+        </article>
+    </section>
+
+    <section class="panel" aria-labelledby="listTitle">
+        <div class="toolbar">
+            <strong id="listTitle">死信明细</strong>
+            <div class="toolbar-spacer"></div>
+            <input id="consumerFilter" type="search" placeholder="消费者" aria-label="消费者过滤" autocomplete="off">
+            <input id="eventTypeFilter" type="search" placeholder="事件类型" aria-label="事件类型过滤" autocomplete="off">
+            <input id="reasonFilter" type="search" placeholder="失败原因" aria-label="失败原因过滤" autocomplete="off">
+            <button class="btn primary" id="refreshButton" type="button">刷新</button>
+        </div>
+        <div class="toolbar">
+            <span class="result-count" id="resultCount">等待数据</span>
+            <span class="result-count" id="selectedCount"></span>
+            <div class="toolbar-spacer"></div>
+            <button class="btn primary" id="replayButton" type="button" disabled>重放选中</button>
+            <button class="btn danger" id="purgeButton" type="button">清理消费者死信</button>
+            <select id="pageSize" aria-label="每页条数">
+                <option value="25" selected>25 条 / 页</option>
+                <option value="50">50 条 / 页</option>
+                <option value="100">100 条 / 页</option>
+            </select>
+        </div>
+        <div class="table-wrap">
+            <table aria-label="死信列表">
+                <thead id="tableHead"></thead>
+                <tbody id="tableBody"></tbody>
+            </table>
+        </div>
+        <div class="pagination">
+            <span class="result-count" id="pageInfo">第 0–0 条</span>
+            <div class="page-actions">
+                <button class="btn" id="prevPage" type="button" disabled>上一页</button>
+                <span class="result-count" id="pageNumber">0 / 0</span>
+                <button class="btn" id="nextPage" type="button" disabled>下一页</button>
+            </div>
+        </div>
+    </section>
+
+    <footer class="footer">
+        <span>重放与清理均记入审计日志；任务死信不提供重放。</span>
+        <span>NeoTask Embedded Observability</span>
+    </footer>
+</main>
+
+<dialog id="confirmDialog" aria-labelledby="confirmTitle">
+    <div class="dialog-body">
+        <h3 id="confirmTitle" style="margin:0 0 8px;font-size:15px">确认操作</h3>
+        <div id="confirmBody"></div>
+    </div>
+    <div class="dialog-actions">
+        <button class="btn" id="confirmCancel" type="button">取消</button>
+        <button class="btn primary" id="confirmOk" type="button">确认</button>
+    </div>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+    'use strict';
+    const webuiConfig = __WEBUI_CONFIG__;
+    const $ = (id) => document.getElementById(id);
+    const state = {
+        kind: 'event', consumer: '', eventType: '', reason: '',
+        limit: 25, offset: 0, total: 0, entries: [], selected: new Set(),
+        stats: null, loading: false, failed: false, timer: null,
+        controller: null, requestId: 0,
+    };
+    const tokenStore = {
+        read() { try { return sessionStorage.getItem('neotask-token') || ''; } catch (_) { return ''; } },
+        write(value) { try { value ? sessionStorage.setItem('neotask-token', value)
+            : sessionStorage.removeItem('neotask-token'); } catch (_) {} },
+    };
+
+    function applyTheme(theme) {
+        document.documentElement.dataset.theme = theme || 'light';
+    }
+    try { applyTheme(localStorage.getItem('neotask-theme')); } catch (_) { applyTheme('light'); }
+
+    function toast(message) {
+        const node = $('toast');
+        node.textContent = message;
+        node.classList.add('show');
+        clearTimeout(node._timer);
+        node._timer = setTimeout(() => node.classList.remove('show'), 2600);
+    }
+
+    function headers() {
+        const result = { 'Accept': 'application/json' };
+        const token = tokenStore.read();
+        if (token) result['X-NeoTask-Token'] = token;
+        return result;
+    }
+
+    async function api(path, options = {}) {
+        const response = await fetch(path, {
+            cache: 'no-store',
+            ...options,
+            headers: { ...headers(), ...(options.headers || {}) },
+        });
+        let payload = null;
+        try { payload = await response.json(); } catch (_) {}
+        if (!response.ok) {
+            const detail = payload && payload.detail;
+            throw new Error(typeof detail === 'string' ? detail
+                : detail && detail.error ? detail.error : `HTTP ${response.status}`);
+        }
+        return payload;
+    }
+
+    function query() {
+        const params = new URLSearchParams({
+            kind: state.kind, limit: String(state.limit), offset: String(state.offset),
+        });
+        if (state.consumer) params.set('consumer', state.consumer);
+        if (state.kind === 'event' && state.eventType) params.set('event_type', state.eventType);
+        if (state.reason) params.set('reason', state.reason);
+        return params.toString();
+    }
+
+    function cell(text, className) {
+        const td = document.createElement('td');
+        td.textContent = text == null || text === '' ? '-' : String(text);
+        if (className) td.className = className;
+        return td;
+    }
+
+    function formatTime(value) {
+        if (value == null) return '-';
+        const date = typeof value === 'number' ? new Date(value * 1000) : new Date(value);
+        return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
+    }
+
+    function setKind(kind) {
+        state.kind = kind;
+        state.offset = 0;
+        state.selected.clear();
+        state.entries = [];
+        document.querySelectorAll('.tab').forEach((tab) => {
+            const active = tab.dataset.kind === kind;
+            tab.classList.toggle('active', active);
+            tab.setAttribute('aria-selected', String(active));
+        });
+        const eventOnly = kind === 'event';
+        $('eventTypeFilter').hidden = !eventOnly;
+        $('replayButton').hidden = !eventOnly;
+        $('purgeButton').hidden = !eventOnly;
+        load();
+    }
+
+    function renderStats() {
+        const stats = state.stats || {};
+        const total = Number(stats.total || 0);
+        const scanned = Number(stats.scanned || 0);
+        $('statTotal').textContent = String(total);
+        $('statTotalNote').textContent = state.kind === 'event' ? '事件死信' : '任务死信（Redis）';
+        $('statScanned').textContent = String(scanned);
+        $('statScannedNote').textContent = stats.truncated ? '样本已截断' : '样本完整';
+        $('statCoverage').textContent = stats.truncated ? '截断' : '完整';
+        const reasonNode = $('reasonList');
+        reasonNode.textContent = '';
+        const reasons = Object.entries(stats.by_reason || {}).sort((a, b) => b[1] - a[1]);
+        if (!reasons.length) {
+            const chip = document.createElement('span');
+            chip.className = 'reason-chip'; chip.textContent = '暂无';
+            reasonNode.appendChild(chip);
+        } else {
+            reasons.slice(0, 6).forEach(([name, count]) => {
+                const chip = document.createElement('span');
+                chip.className = 'reason-chip';
+                chip.textContent = `${name} · ${count}`;
+                reasonNode.appendChild(chip);
+            });
+        }
+    }
+
+    function renderHead() {
+        const head = $('tableHead');
+        head.textContent = '';
+        const row = document.createElement('tr');
+        if (state.kind === 'event') {
+            const select = document.createElement('th');
+            const box = document.createElement('input');
+            box.type = 'checkbox'; box.id = 'selectAll'; box.setAttribute('aria-label', '选择当前页');
+            box.addEventListener('change', () => {
+                state.selected.clear();
+                if (box.checked) state.entries.forEach((item) => state.selected.add(item.event_id));
+                renderBody();
+            });
+            select.appendChild(box); row.appendChild(select);
+            ['事件 ID', '类型', '任务', '消费者', '原因', '尝试', '时间'].forEach((name) => {
+                const th = document.createElement('th'); th.textContent = name; row.appendChild(th);
+            });
+        } else {
+            ['任务 ID', '状态', '原因', '失败次数', '类型', '错误', '时间'].forEach((name) => {
+                const th = document.createElement('th'); th.textContent = name; row.appendChild(th);
+            });
+        }
+        head.appendChild(row);
+    }
+
+    function renderBody() {
+        const body = $('tableBody');
+        body.textContent = '';
+        if (state.loading && !state.entries.length) {
+            const row = document.createElement('tr');
+            const td = document.createElement('td'); td.colSpan = 8;
+            td.innerHTML = '<div class="state"><h3>正在读取死信</h3><p>请稍候</p></div>';
+            row.appendChild(td); body.appendChild(row); return;
+        }
+        if (state.failed) {
+            const row = document.createElement('tr');
+            const td = document.createElement('td'); td.colSpan = 8;
+            td.innerHTML = '<div class="state"><h3>读取失败</h3><p>请检查事件存储或稍后重试</p></div>';
+            row.appendChild(td); body.appendChild(row); return;
+        }
+        if (!state.entries.length) {
+            const row = document.createElement('tr');
+            const td = document.createElement('td'); td.colSpan = 8;
+            td.innerHTML = '<div class="state"><h3>当前筛选无死信</h3><p>调整消费者、类型或原因后重试</p></div>';
+            row.appendChild(td); body.appendChild(row); return;
+        }
+        for (const item of state.entries) {
+            const row = document.createElement('tr');
+            if (state.kind === 'event') {
+                const select = document.createElement('td');
+                const box = document.createElement('input');
+                box.type = 'checkbox'; box.checked = state.selected.has(item.event_id);
+                box.setAttribute('aria-label', `选择 ${item.event_id}`);
+                box.addEventListener('change', () => {
+                    box.checked ? state.selected.add(item.event_id) : state.selected.delete(item.event_id);
+                    updateSelection();
+                });
+                select.appendChild(box); row.appendChild(select);
+                row.appendChild(cell(item.event_id, 'mono'));
+                row.appendChild(cell(item.event_type, 'mono'));
+                row.appendChild(cell(item.task_id, 'mono'));
+                row.appendChild(cell(item.consumer));
+                row.appendChild(cell(item.reason, 'reason'));
+                row.appendChild(cell(item.attempts));
+                row.appendChild(cell(formatTime(item.created_at), 'muted'));
+            } else {
+                row.appendChild(cell(item.task_id, 'mono'));
+                row.appendChild(cell(item.status));
+                row.appendChild(cell(item.reason, 'reason'));
+                row.appendChild(cell(item.failure_count));
+                row.appendChild(cell(item.task_type, 'mono'));
+                row.appendChild(cell(item.last_error, 'muted'));
+                row.appendChild(cell(formatTime(item.created_at), 'muted'));
+            }
+            body.appendChild(row);
+        }
+        updateSelection();
+    }
+
+    function updateSelection() {
+        const selected = state.selected.size;
+        $('selectedCount').textContent = selected ? `已选 ${selected} 条` : '';
+        $('replayButton').disabled = state.kind !== 'event' || selected === 0 || state.loading;
+        const selectAll = $('selectAll');
+        if (selectAll) {
+            selectAll.checked = state.entries.length > 0 &&
+                state.entries.every((item) => state.selected.has(item.event_id));
+        }
+    }
+
+    function renderPagination() {
+        $('resultCount').textContent = `共 ${state.total} 条`;
+        const start = state.total === 0 ? 0 : state.offset + 1;
+        const end = Math.min(state.offset + state.entries.length, state.total);
+        $('pageInfo').textContent = `第 ${start}–${end} 条`;
+        const pages = Math.max(1, Math.ceil(state.total / state.limit));
+        const page = Math.floor(state.offset / state.limit) + 1;
+        $('pageNumber').textContent = `${page} / ${pages}`;
+        $('prevPage').disabled = state.offset === 0 || state.loading;
+        $('nextPage').disabled = state.offset + state.limit >= state.total || state.loading;
+    }
+
+    async function load() {
+        state.consumer = $('consumerFilter').value.trim();
+        state.eventType = $('eventTypeFilter').value.trim();
+        state.reason = $('reasonFilter').value.trim();
+        state.loading = true; state.failed = false;
+        $('errorBanner').hidden = true;
+        renderBody(); updateSelection();
+        if (state.controller) state.controller.abort();
+        const controller = new AbortController();
+        state.controller = controller;
+        const requestId = ++state.requestId;
+        try {
+            const statsPath = `/api/deadletters/stats?${new URLSearchParams({
+                kind: state.kind, ...(state.consumer ? { consumer: state.consumer } : {}),
+            })}`;
+            const [stats, page] = await Promise.all([
+                api(statsPath),
+                api(`/api/deadletters?${query()}`, { signal: controller.signal }),
+            ]);
+            if (requestId !== state.requestId) return;
+            state.stats = stats;
+            state.total = Number(page.total || 0);
+            state.entries = page.entries || [];
+            state.selected = new Set(
+                [...state.selected].filter((id) => state.entries.some((item) => item.event_id === id))
+            );
+            state.loading = false;
+            renderStats(); renderHead(); renderBody(); renderPagination();
+        } catch (err) {
+            if (err.name === 'AbortError') return;
+            if (requestId !== state.requestId) return;
+            state.loading = false; state.failed = true;
+            $('errorMessage').textContent = err.message || '死信读取失败';
+            $('errorBanner').hidden = false;
+            renderBody(); renderPagination();
+        }
+    }
+
+    function askConfirm(title, body, danger = false) {
+        return new Promise((resolve) => {
+            const dialog = $('confirmDialog');
+            $('confirmTitle').textContent = title;
+            $('confirmBody').textContent = body;
+            const ok = $('confirmOk'), cancel = $('confirmCancel');
+            ok.className = danger ? 'btn danger' : 'btn primary';
+            const close = (value) => {
+                ok.removeEventListener('click', onOk);
+                cancel.removeEventListener('click', onCancel);
+                dialog.removeEventListener('cancel', onCancel);
+                dialog.close();
+                resolve(value);
+            };
+            const onOk = () => close(true);
+            const onCancel = (event) => { if (event) event.preventDefault(); close(false); };
+            ok.addEventListener('click', onOk);
+            cancel.addEventListener('click', onCancel);
+            dialog.addEventListener('cancel', onCancel);
+            dialog.showModal();
+            ok.focus();
+        });
+    }
+
+    async function replaySelected() {
+        const ids = [...state.selected];
+        if (!ids.length) { toast('先选择要重放的死信'); return; }
+        if (!await askConfirm('重放事件死信', `将重放 ${ids.length} 条事件死信；失败的条目会保留。`)) return;
+        try {
+            const payload = { kind: 'event', event_ids: ids };
+            if (state.consumer) payload.consumer = state.consumer;
+            const result = await api('/api/deadletters/replay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            toast(`重放完成：成功 ${result.succeeded}，失败 ${result.failed}`);
+            state.selected.clear();
+            await load();
+        } catch (err) { toast(err.message || '重放失败'); }
+    }
+
+    async function purgeConsumer() {
+        const consumer = state.consumer;
+        const scope = consumer ? `消费者 ${consumer}` : '全部消费者';
+        const body = `将清理${scope}的事件死信，且不可恢复。${state.eventType || state.reason
+            ? '当前类型/原因筛选不会限制清理范围。' : ''}`;
+        if (!await askConfirm('清理事件死信', body, true)) return;
+        try {
+            const payload = { kind: 'event', confirm: true };
+            if (consumer) payload.consumer = consumer;
+            const result = await api('/api/deadletters/purge', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            toast(`已清理 ${result.removed} 条死信`);
+            state.selected.clear();
+            await load();
+        } catch (err) { toast(err.message || '清理失败'); }
+    }
+
+    function bind() {
+        document.querySelectorAll('.tab').forEach((tab) => {
+            tab.addEventListener('click', () => setKind(tab.dataset.kind));
+        });
+        $('refreshButton').addEventListener('click', load);
+        $('retryButton').addEventListener('click', load);
+        $('replayButton').addEventListener('click', replaySelected);
+        $('purgeButton').addEventListener('click', purgeConsumer);
+        $('prevPage').addEventListener('click', () => {
+            state.offset = Math.max(0, state.offset - state.limit); load();
+        });
+        $('nextPage').addEventListener('click', () => {
+            state.offset += state.limit; load();
+        });
+        $('pageSize').addEventListener('change', (event) => {
+            state.limit = Number(event.target.value); state.offset = 0; load();
+        });
+        ['consumerFilter', 'eventTypeFilter', 'reasonFilter'].forEach((id) => {
+            $(id).addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') { state.offset = 0; load(); }
+            });
+        });
+        if (webuiConfig && webuiConfig.token_required) {
+            $('tokenControl').hidden = false;
+            $('tokenInput').value = tokenStore.read();
+            $('tokenSave').addEventListener('click', () => {
+                tokenStore.write($('tokenInput').value.trim()); load();
+            });
+        }
+        state.timer = setInterval(() => {
+            if (!document.hidden && !$('confirmDialog').open) load();
+        }, 5000);
+    }
+
+    bind();
+    renderHead();
+    load();
+</script>
+</body>
+</html>

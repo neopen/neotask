@@ -1,6 +1,6 @@
 # NeoTask v1.10.0 实施计划（嵌入体验与本地运维）
 
-> 状态：C1–C6 已实施（2026-12-15），其余待实施
+> 状态：C1–C7 已实施（2026-12-15），待发布收尾
 > 范围调整：2026-12-15 取消官方 Docker/Compose/Helm 交付物；NeoTask 保持嵌入 SDK 定位，宿主应用自行容器化。
 > 版本归属：v1.10.0（minor）
 > 范围来源：用户 2026-12-14 确认；1.11 归属见本文第 8 节
@@ -22,6 +22,8 @@
 - C5 验证：完整 unit 套件（隔离 Redis）`1199 passed / 36 skipped`；async/thread 上下文、任务结束后 reset、不同任务上下文不串线均通过。
 - C6 已落地：新增 `TaskPool/TaskScheduler.snapshot()` 稳定展示契约（schema_version=1，只含聚合计数）；`rate_limit_key` 作为 `group` 别名接入 `submit/submit_many/submit_batch/create_pending_task` 及 TaskScheduler 对应入口，冲突时报 `InvalidTaskFieldError`。
 - C6 验证：完整 unit 套件（隔离 Redis）`1201 passed / 36 skipped`；snapshot 字段/无任务实体、alias 等价、group 冲突与非法 key 用例均通过。
+- C7 已落地：新增 `examples/30_fastapi_embed.py`、`31_agent_chain.py`、`32_progress_steps.py`；新增 `docs/agent-embedding.md`；README 中英、ARCHITECTURE 与示例索引补充 v1.10 嵌入/运维入口，并明确不发布官方 Docker/Compose/Helm。
+- C7 验证：31/32 示例实际运行通过；30 的 FastAPI 提交、async 等待、sync 等待与 snapshot 端点均返回 200；示例与文档通过 ruff 格式检查。
 
 ## 0. 一句话范围
 

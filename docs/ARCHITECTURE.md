@@ -246,7 +246,19 @@ graph LR
 
 跨节点等待：`LifecycleManager.wait_for_task` 采用“Future 通知 + 0.2s 时间片仓储回查”，远端节点写入的终态会被及时拾取，不会等满 `timeout`。
 
+### 智能体嵌入上下文与运维入口（v1.10）
 
+| 能力 | 说明 |
+| :--- | :--- |
+| `TaskContext` / `current_task()` | `WorkerPool` 在执行 handler 前后绑定/重置 ContextVar；async/thread 可见，process 不跨进程 |
+| 进度子步骤 | `report_progress(..., step, total_steps)` 写入任务记录并随 `task.progress` 事件发布 |
+| `snapshot()` | 只读聚合计数，供智能体/UI 展示；详细监控仍用 `get_metrics()` / Prometheus |
+| `rate_limit_key` | `group` 的 API 别名；沿用 `GroupLimit` 的进程内并发/速率限制 |
+| `neotask cluster status` | 只读聚合 Redis 节点心跳与进程摘要，不执行任何写操作 |
+| `/deadletters` | 事件死信筛选/批量重放/按消费者清理；任务死信只读 |
+
+NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；宿主应用自行容器化，配方见
+[agent-embedding.md](./agent-embedding.md)。
 
 ## 快速上手
 

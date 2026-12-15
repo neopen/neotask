@@ -35,6 +35,9 @@ NeoTask 示例索引（examples/）
 27_idempotency_and_query.py 幂等与查询    v1.7 幂等键、结构化字段/查询、结构化错误与 wait_all 视图
 28_custom_executor.py      执行扩展点    v1.8 注册自定义执行器、构造期选项与逐任务透传选项
 29_multiprocess.py         多进程部署    v1.9 control+workers、共享 Redis 队列/锁、聚合状态与优雅停机
+30_fastapi_embed.py         FastAPI 嵌入    v1.10 async 端点与同步线程端点、snapshot、current_task、阶段进度（需 .[ui]）
+31_agent_chain.py           智能体任务链    v1.10 wait_for_result 串联生成→审核→发布（best-effort，非持久 DAG）
+32_progress_steps.py        进度子步骤      v1.10 report_progress(step/total_steps) 与 task.progress 事件
 99_all_features.py       完整演示        即时+优先级+批量+事件+进度+统计+定时（约 7 秒）
 
 说明：

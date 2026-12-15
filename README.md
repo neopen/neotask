@@ -68,6 +68,7 @@
 - **Reliable Durable Events** *(v1.6, opt-in)* - Lifecycle events are written in the same transaction as state changes (Memory/SQLite/Redis); at-least-once consumers, per-consumer offsets, backoff retry, dead letters, capacity guards and backpressure
 - **Durable Progress Events** *(v1.6, opt-in)* - Persist throttled `task.progress` events with an independent retention window
 - **Event Inspection** *(v1.6)* - Read-only event APIs (`/api/events`, SSE stream), a `neotask events` CLI, and an `event_store` section in `get_metrics()`
+- **Agent Embedding** *(v1.10)* - `current_task()` execution context, display-oriented `snapshot()`, progress substeps, `rate_limit_key` alias, dead-letter UI, and read-only `cluster status`
 
 
 
@@ -396,6 +397,42 @@ pool.wait_for_result(task_id)
 Progress is also persisted on the task record (`get_task(task_id)["progress"]`) and
 set to `1.0` when the task succeeds. Reporting outside a task execution context is
 a safe no-op (returns `False`).
+
+### Agent Embedding (v1.10)
+
+Handlers can read the current task context and publish staged progress; hosts can use
+`snapshot()` for stable display data:
+
+```python
+from neotask import TaskPool, TaskPoolConfig, current_task, report_progress
+
+async def handler(data):
+    task = current_task()
+    await report_progress(0.5, "inference", step=2, total_steps=3)
+    return {"task_id": task.task_id, "text": data["prompt"]}
+
+async def main():
+    with TaskPool(handler, TaskPoolConfig.memory()) as pool:
+        task_id = pool.submit({"prompt": "hello"}, rate_limit_key="user:42")
+        result = await pool.wait_for_result_async(task_id, timeout=30)
+        print(result, pool.snapshot())
+```
+
+- `rate_limit_key` is an alias for `group` and remains **process-local**, not a Redis global quota;
+- use `*_async` in async endpoints and the sync `wait_for_result` in ordinary threads; do not call sync APIs from the pool loop;
+- `ProcessExecutor` does not propagate ContextVar across processes, so `current_task()` returns `None` there.
+
+See [docs/agent-embedding.md](docs/agent-embedding.md) for FastAPI/LangGraph recipes,
+sync/async boundaries, TTL/purge, dead-letter UI and user-owned containerization.
+Runnable examples: `examples/30_fastapi_embed.py`, `31_agent_chain.py`,
+`32_progress_steps.py`.
+
+Operations:
+
+```bash
+neotask cluster status --redis-url redis://127.0.0.1:6379/2
+neotask storage compact --sqlite-path data/tasks.db --vacuum
+```
 
 ### Reliable Durable Events (v1.6, opt-in)
 

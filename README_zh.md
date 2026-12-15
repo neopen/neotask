@@ -56,6 +56,7 @@
 - **可靠持久化事件** *(v1.6，默认关闭)* - 生命周期事件与状态变更同事务写入（Memory/SQLite/Redis）；至少一次投递、消费者位点、退避重试、死信、容量守卫与背压
 - **持久化进度事件** *(v1.6，默认关闭)* - 按节流间隔落库 `task.progress`，使用独立保留期
 - **事件巡检** *(v1.6)* - 只读事件接口（`/api/events`、SSE 流）、`neotask events` 命令，以及 `get_metrics()` 的 `event_store` 段
+- **智能体嵌入** *(v1.10)* - `current_task()` 执行上下文、`snapshot()` 展示快照、进度子步骤、`rate_limit_key` 别名、事件死信 UI 与只读 `cluster status`
 
 ------
 
@@ -381,6 +382,40 @@ pool.wait_for_result(task_id)
 
 进度会同时写回任务记录（`get_task(task_id)["progress"]`），任务成功时自动收敛为
 `1.0`。在任务执行上下文之外调用是安全的空操作（返回 `False`）。
+
+### 智能体嵌入（v1.10）
+
+handler 内可直接读取任务上下文、上报阶段进度；宿主侧可用 `snapshot()` 获取稳定展示数据：
+
+```python
+from neotask import TaskPool, TaskPoolConfig, current_task, report_progress
+
+async def handler(data):
+    task = current_task()
+    await report_progress(0.5, "inference", step=2, total_steps=3)
+    return {"task_id": task.task_id, "text": data["prompt"]}
+
+async def main():
+    with TaskPool(handler, TaskPoolConfig.memory()) as pool:
+        task_id = pool.submit({"prompt": "hello"}, rate_limit_key="user:42")
+        result = await pool.wait_for_result_async(task_id, timeout=30)
+        print(result, pool.snapshot())
+```
+
+- `rate_limit_key` 是 `group` 的别名，仍是**进程内**限流，不是 Redis 全局配额；
+- 异步端点用 `*_async`，普通线程用同步 `wait_for_result`；不要池内事件循环里调同步 API；
+- process 执行器不跨进程传播 ContextVar，`current_task()` 返回 `None`。
+
+FastAPI / LangGraph 适配、同步等待、TTL/purge、死信 UI 与容器化配方见
+[docs/agent-embedding.md](docs/agent-embedding.md)；可运行示例见
+`examples/30_fastapi_embed.py`、`31_agent_chain.py`、`32_progress_steps.py`。
+
+运维入口：
+
+```bash
+neotask cluster status --redis-url redis://127.0.0.1:6379/2
+neotask storage compact --sqlite-path data/tasks.db --vacuum
+```
 
 ### 可靠持久化事件（v1.6，默认关闭）
 

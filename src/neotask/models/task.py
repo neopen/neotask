@@ -124,6 +124,9 @@ class Task:
     priority: TaskPriority = TaskPriority.NORMAL
     progress: float = 0.0  # 任务进度 (0.0 - 1.0)
     progress_message: str = ""  # 进度消息
+    #: 可选阶段进度（从 1 开始）；None 表示未上报阶段
+    progress_step: Optional[int] = None
+    progress_total_steps: Optional[int] = None
     node_id: str = ""
     retry_count: int = 0
     ttl: int = 3600
@@ -179,6 +182,8 @@ class Task:
             "priority": self.priority.value,
             "progress": self.progress,
             "progress_message": self.progress_message or "",
+            "progress_step": self.progress_step,
+            "progress_total_steps": self.progress_total_steps,
             "node_id": self.node_id or "",
             "retry_count": self.retry_count,
             "ttl": self.ttl,
@@ -209,11 +214,21 @@ class Task:
             ),
         }
 
-    def update_progress(self, progress: float, message: str = "") -> None:
-        """更新任务进度"""
+    def update_progress(
+            self,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> None:
+        """更新任务进度；step/total_steps 未提供时保留原阶段信息。"""
         self.progress = min(1.0, max(0.0, progress))
         if message:
             self.progress_message = message
+        if step is not None:
+            self.progress_step = step
+        if total_steps is not None:
+            self.progress_total_steps = total_steps
 
     def clone(self) -> "Task":
         """返回状态一致的独立副本，供仓储隔离调用方与内部数据。
@@ -263,6 +278,14 @@ class Task:
             priority=TaskPriority(int(data.get("priority", 2))),
             progress=float(data.get("progress") or 0.0),
             progress_message=data.get("progress_message") or "",
+            progress_step=(
+                int(data["progress_step"])
+                if data.get("progress_step") is not None else None
+            ),
+            progress_total_steps=(
+                int(data["progress_total_steps"])
+                if data.get("progress_total_steps") is not None else None
+            ),
             node_id=data.get("node_id", ""),
             retry_count=int(data.get("retry_count", 0)),
             ttl=int(data.get("ttl", 3600)),
@@ -356,6 +379,8 @@ class Task:
         self.node_id = ""
         self.progress = 0.0
         self.progress_message = ""
+        self.progress_step = None
+        self.progress_total_steps = None
         self.queue_wait_ms = None
         self.duration_ms = None
         self.restore_pending = False

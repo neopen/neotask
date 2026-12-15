@@ -660,7 +660,9 @@ __THEME_CSS__
                 const progress = Math.max(0,Math.min(1,Number(task.progress)||0)); const progressCell = cell('', '进度');
                 const meta = document.createElement('div'); meta.className = 'progress-meta';
                 const value = document.createElement('span'); value.textContent = percent(progress);
-                const message = document.createElement('span'); message.textContent = task.progress_message || ''; message.title = task.progress_message || '';
+                const stage = task.progress_step && task.progress_total_steps ? `${task.progress_step}/${task.progress_total_steps}` : '';
+                const progressText = [stage, task.progress_message].filter(Boolean).join(' · ');
+                const message = document.createElement('span'); message.textContent = progressText; message.title = progressText;
                 meta.append(value,message); const track = document.createElement('div'); track.className = 'progress-track';
                 const fill = document.createElement('div'); fill.className = 'progress-fill'; fill.style.width = `${progress*100}%`; track.appendChild(fill);
                 progressCell.append(meta,track); row.appendChild(progressCell); row.appendChild(cell(formatTime(task.created_at),'创建时间','time'));
@@ -733,6 +735,8 @@ __THEME_CSS__
             grid.append(
                 detailItem('状态', labels[task.status] || task.status),
                 detailItem('优先级', priorityName(task.priority)),
+                detailItem('阶段进度', task.progress_step && task.progress_total_steps
+                    ? `${task.progress_step}/${task.progress_total_steps} · ${percent(Number(task.progress) || 0)}` : null),
                 detailItem('节点', task.node_id),
                 detailItem('自动重试次数', task.retry_count),
                 detailItem('Checkpoint 版本', task.checkpoint_version),

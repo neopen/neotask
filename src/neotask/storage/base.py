@@ -572,7 +572,14 @@ class TaskRepository(ABC):
                 offset += len(tasks)
         return summary
 
-    async def update_progress(self, task_id: str, progress: float, message: str = "") -> bool:
+    async def update_progress(
+            self,
+            task_id: str,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> bool:
         """Update task progress.
 
         默认实现基于 get + save，适用于所有后端；需要高频更新的实现可以覆盖为
@@ -584,14 +591,14 @@ class TaskRepository(ABC):
         task = await self.get(task_id)
         if not task:
             return False
-        task.update_progress(progress, message)
+        task.update_progress(progress, message, step, total_steps)
         await self.save(task)
         return True
 
 
     async def update_progress_batch(
             self,
-            updates: Dict[str, Tuple[float, str]],
+            updates: Dict[str, Tuple],
     ) -> int:
         """批量落库进度。
 
@@ -599,14 +606,20 @@ class TaskRepository(ABC):
         把同一批任务的多次进度写入合并成一次提交。
 
         Args:
-            updates: ``{task_id: (progress, message)}``
+            updates: ``{task_id: (progress, message[, step, total_steps])}``
 
         Returns:
             成功更新的数量
         """
         updated = 0
-        for task_id, (progress, message) in updates.items():
-            if await self.update_progress(task_id, progress, message):
+        for task_id, values in updates.items():
+            values = tuple(values)
+            progress, message = values[0], values[1]
+            step = values[2] if len(values) > 2 else None
+            total_steps = values[3] if len(values) > 3 else None
+            if await self.update_progress(
+                task_id, progress, message, step, total_steps
+            ):
                 updated += 1
         return updated
 

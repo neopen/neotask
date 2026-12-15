@@ -128,7 +128,7 @@ class TaskLifecycleManager:
         self._progress_flush_state: Dict[str, tuple] = {}
         # 写回缓存：待批量落库的进度，task_id -> (progress, message)
         self._progress_flush_batch_interval = progress_flush_batch_interval
-        self._pending_progress: Dict[str, Tuple[float, str]] = {}
+        self._pending_progress: Dict[str, Tuple] = {}
         self._progress_dirty: set = set()
         self._flusher_task: Optional[asyncio.Task] = None
         self._write_behind_enabled = False
@@ -654,11 +654,14 @@ class TaskLifecycleManager:
             self,
             task_id: str,
             progress: float,
-            message: str = ""
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
     ) -> bool:
         """更新任务进度并发布 ``task.progress`` 事件
 
         仅对未结束的任务生效；进度值会被收敛到 0.0 - 1.0。
+        ``step/total_steps`` 是可选的展示元数据，不参与完成判定。
 
         内存中的任务对象每次都更新，但落库按「时间间隔 / 增量阈值」节流，
         避免业务代码高频上报把 SQLite 写入放大。终态由 ``complete_task`` 等
@@ -671,7 +674,7 @@ class TaskLifecycleManager:
         if not task or task.status.is_terminal():
             return False
 
-        task.update_progress(progress, message)
+        task.update_progress(progress, message, step, total_steps)
 
         if self._cache_enabled:
             self._cache_put(task_id, task)
@@ -683,12 +686,16 @@ class TaskLifecycleManager:
                 self._pending_progress[task_id] = (
                     task.progress,
                     task.progress_message,
+                    task.progress_step,
+                    task.progress_total_steps,
                 )
         elif should_flush:
             await self._task_repo.update_progress(
                 task_id,
                 task.progress,
-                task.progress_message
+                task.progress_message,
+                step=task.progress_step,
+                total_steps=task.progress_total_steps,
             )
 
 
@@ -698,11 +705,17 @@ class TaskLifecycleManager:
             {
                 "progress": task.progress,
                 "message": task.progress_message,
+                "step": task.progress_step,
+                "total_steps": task.progress_total_steps,
                 "timestamp": time.time(),
             }
         )
         await self._persist_progress_event(
-            task_id, task.progress, task.progress_message
+            task_id,
+            task.progress,
+            task.progress_message,
+            task.progress_step,
+            task.progress_total_steps,
         )
         return True
 
@@ -711,6 +724,8 @@ class TaskLifecycleManager:
             task_id: str,
             progress: float,
             message: str,
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
     ) -> None:
         """按最小间隔独立追加持久化进度事件（P1）
 
@@ -737,6 +752,8 @@ class TaskLifecycleManager:
             {
                 "progress": progress,
                 "message": message,
+                "step": step,
+                "total_steps": total_steps,
                 "timestamp": time.time(),
             },
             node_id=self._event_node_id,

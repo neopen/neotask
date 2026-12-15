@@ -1,6 +1,6 @@
 # NeoTask v1.10.0 实施计划（嵌入体验与本地运维）
 
-> 状态：C1/C2 已实施（2026-12-15），其余待实施
+> 状态：C1/C2/C3 已实施（2026-12-15），其余待实施
 > 范围调整：2026-12-15 取消官方 Docker/Compose/Helm 交付物；NeoTask 保持嵌入 SDK 定位，宿主应用自行容器化。
 > 版本归属：v1.10.0（minor）
 > 范围来源：用户 2026-12-14 确认；1.11 归属见本文第 8 节
@@ -14,6 +14,8 @@
 - 验证：完整 unit 套件（隔离 Redis）`1181 passed / 36 skipped`；C1 定向 integration + heartbeat `23 passed`；真实 Redis 手工验证心跳摘要写入与 CLI JSON 输出。
 - C2 已落地：新增 `/deadletters` 页面与 `/api/deadletters` 查询/stats/replay/purge 接口；事件死信支持 consumer/event type/reason 筛选、批量重放、按消费者清理；任务死信只读（仅 Redis），不提供重放/清理。任务死信查询能力补到 `TaskPool`。
 - C2 验证：完整 unit 套件（隔离 Redis）`1185 passed / 36 skipped`；C2 定向 web 套件 `97 passed`；真实 Edge headless + CDP 验证事件/任务页、筛选、空状态与无 console error。
+- C3 已落地：`report_progress[_sync](..., step, total_steps)`；`Task` 新增 `progress_step / progress_total_steps`，SQLite 自动补列、Redis JSON 与 Memory 一致；`task.progress` 事件负载增加可选 `step / total_steps`；任务列表与详情展示阶段进度。旧两参数 executor 回调保持兼容。
+- C3 验证：完整 unit 套件（隔离 Redis）`1191 passed / 36 skipped`；三后端进度落库用例通过；Edge headless 渲染确认任务列表显示 `2/3 · inference`。
 
 ## 0. 一句话范围
 

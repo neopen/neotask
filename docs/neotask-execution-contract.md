@@ -155,6 +155,8 @@ failed  → pending   （手动重试）
 | `priority` | int | 用户声明优先级，`0` 最高 → `3` 最低；默认 `2`。v1.9 起系统内部重排队使用保留优先级带，但不写入该字段（任务声明值不变） |
 | `progress` | float | `0.0` – `1.0` |
 | `progress_message` | string | 最近一次进度消息，无则 `""` |
+| `progress_step` | int \| null | 可选阶段序号（v1.10，从 1 开始）；未上报为 `null` |
+| `progress_total_steps` | int \| null | 可选阶段总数（v1.10）；未上报为 `null` |
 | `node_id` | string | 执行节点标识，未分配为 `""` |
 | `retry_count` | int | 已重试次数 |
 | `ttl` | int | 任务超时秒数，默认 `3600` |
@@ -309,7 +311,7 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 | `task.signal_received` | `{signal, payload}`；`payload` 为 `signal` 调用传入的任意 JSON 值（v1.3） |
 | `task.signal_reverted` | `{old_status: "pending"}`；唤醒后重新入队失败、任务回退到 `waiting` 时发布（v1.3） |
 | `task.retry` | 自动重试：`{error, retry_count, max_retries, old_status}`；手动重试：`{retry_count, manual: true, old_status}` |
-| `task.progress` | `{progress, message, timestamp}` |
+| `task.progress` | `{progress, message, step, total_steps, timestamp}`；`step` / `total_steps` 为 v1.10 可选字段，未上报为 `null` |
 | `task.status_changed` | `{old_status, new_status}` |
 | `task.deleted` | `null` |
 | `task.reclaimed` | 失败回收：`{reason, action: "failed"}`；重新入队：`{reason, retry_count, action: "requeued"}` |

@@ -58,7 +58,8 @@ _HAS_DELETE_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
 _TASK_COLUMNS = {
     "data", "status", "priority", "node_id", "retry_count", "ttl",
     "created_at", "started_at", "completed_at", "result", "error",
-    "progress", "progress_message", "failure_reason",
+    "progress", "progress_message", "progress_step", "progress_total_steps",
+    "failure_reason",
     "checkpoint_version", "parent_task_id", "estimated_cost",
     "cost_tracking", "queue_wait_ms", "duration_ms", "restore_pending",
     "task_group", "task_type", "batch_id", "tags", "metadata",
@@ -93,6 +94,9 @@ _NEW_TASK_COLUMNS = (
     ("lock_fence", "INTEGER"),
     # v1.8.0：执行器透传选项（不透明 JSON，核心不解释）
     ("executor_options", "TEXT"),
+    # v1.10.0：可选阶段进度；旧数据为 NULL
+    ("progress_step", "INTEGER"),
+    ("progress_total_steps", "INTEGER"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -363,6 +367,8 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "error": row["error"],
         "progress": row.get("progress", 0.0),
         "progress_message": row.get("progress_message", ""),
+        "progress_step": row.get("progress_step"),
+        "progress_total_steps": row.get("progress_total_steps"),
         "failure_reason": row.get("failure_reason"),
         "task_group": row.get("task_group"),
         "checkpoint_version": row.get("checkpoint_version", 0),
@@ -729,6 +735,8 @@ class SQLiteTaskRepository(TaskRepository):
                 json.dumps(dict(task.executor_options or {}), ensure_ascii=False, default=str)
                 if task.executor_options else None
             ),
+            getattr(task, 'progress_step', None),
+            getattr(task, 'progress_total_steps', None),
         )
 
     @staticmethod
@@ -776,8 +784,8 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence, executor_options)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 max_retries, retry_delay, error_info, lock_fence, executor_options, progress_step, progress_total_steps)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             await self._insert_task_index_rows(self._conn, task)
@@ -792,8 +800,8 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence, executor_options)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 max_retries, retry_delay, error_info, lock_fence, executor_options, progress_step, progress_total_steps)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             await cursor.close()
@@ -818,8 +826,8 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence, executor_options)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 max_retries, retry_delay, error_info, lock_fence, executor_options, progress_step, progress_total_steps)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             inserted = cursor.rowcount > 0
@@ -837,8 +845,8 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence, executor_options)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 max_retries, retry_delay, error_info, lock_fence, executor_options, progress_step, progress_total_steps)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, self._task_values(task))
             inserted = cursor.rowcount > 0
@@ -885,8 +893,8 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence, executor_options)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 max_retries, retry_delay, error_info, lock_fence, executor_options, progress_step, progress_total_steps)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 self._task_values(task),
@@ -955,9 +963,10 @@ class SQLiteTaskRepository(TaskRepository):
                      parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
                      duration_ms, signal_timeout_at, restore_pending, task_group,
                      task_type, batch_id, tags, metadata, max_retries,
-                     retry_delay, error_info, lock_fence, executor_options)
+                     retry_delay, error_info, lock_fence, executor_options,
+                     progress_step, progress_total_steps)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     self._task_values(task),
                 )
@@ -1099,8 +1108,8 @@ class SQLiteTaskRepository(TaskRepository):
                      failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                      cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                      restore_pending, task_group, task_type, batch_id, tags, metadata,
-                     max_retries, retry_delay, error_info, lock_fence, executor_options)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                     max_retries, retry_delay, error_info, lock_fence, executor_options, progress_step, progress_total_steps)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                             ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, values)
                 inserted = cursor.rowcount > 0
@@ -1212,16 +1221,21 @@ class SQLiteTaskRepository(TaskRepository):
             self,
             task_id: str,
             progress: float,
-            message: str = ""
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
     ) -> bool:
         """单条 UPDATE 更新进度，仅对未结束任务生效"""
         await self._ensure_init()
         cursor = await self._conn.execute(
-            "UPDATE tasks SET progress = ?, progress_message = ? "
+            "UPDATE tasks SET progress = ?, progress_message = ?, "
+            "progress_step = ?, progress_total_steps = ? "
             "WHERE task_id = ? AND status NOT IN (?, ?, ?)",
             (
                 progress,
                 message,
+                step,
+                total_steps,
                 task_id,
                 TaskStatus.SUCCESS.value,
                 TaskStatus.FAILED.value,
@@ -1233,26 +1247,32 @@ class SQLiteTaskRepository(TaskRepository):
 
     async def update_progress_batch(
             self,
-            updates: Dict[str, Tuple[float, str]],
+            updates: Dict[str, Tuple],
     ) -> int:
         """单事务批量更新进度，减少提交次数"""
         if not updates:
             return 0
         await self._ensure_init()
 
-        params = [
-            (
+        params = []
+        for task_id, values in updates.items():
+            values = tuple(values)
+            progress, message = values[0], values[1]
+            step = values[2] if len(values) > 2 else None
+            total_steps = values[3] if len(values) > 3 else None
+            params.append((
                 progress,
                 message,
+                step,
+                total_steps,
                 task_id,
                 TaskStatus.SUCCESS.value,
                 TaskStatus.FAILED.value,
                 TaskStatus.CANCELLED.value,
-            )
-            for task_id, (progress, message) in updates.items()
-        ]
+            ))
         cursor = await self._conn.executemany(
-            "UPDATE tasks SET progress = ?, progress_message = ? "
+            "UPDATE tasks SET progress = ?, progress_message = ?, "
+            "progress_step = ?, progress_total_steps = ? "
             "WHERE task_id = ? AND status NOT IN (?, ?, ?)",
             params
         )
@@ -1505,8 +1525,8 @@ class SQLiteTaskRepository(TaskRepository):
                  failure_reason, checkpoint_version, parent_task_id, estimated_cost,
                  cost_tracking, queue_wait_ms, duration_ms, signal_timeout_at,
                  restore_pending, task_group, task_type, batch_id, tags, metadata,
-                 max_retries, retry_delay, error_info, lock_fence, executor_options)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 max_retries, retry_delay, error_info, lock_fence, executor_options, progress_step, progress_total_steps)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 self._task_values(task),

@@ -1876,7 +1876,14 @@ class RedisTaskRepository(TaskRepository):
         outcomes = await write_pipe.execute()
         return sum(int(outcome) == 1 for outcome in outcomes)
 
-    async def update_progress(self, task_id: str, progress: float, message: str = "") -> bool:
+    async def update_progress(
+            self,
+            task_id: str,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> bool:
         """单条更新进度：GET + SET，避免走基类 get+save 的重复读取"""
         client = await self._get_client()
         key = self._task_key(task_id)
@@ -1892,7 +1899,12 @@ class RedisTaskRepository(TaskRepository):
         if task_dict.get("status") in _TERMINAL_STATUS_VALUES:
             return False
 
-        changes = {"progress": progress, "progress_message": message}
+        changes = {
+            "progress": progress,
+            "progress_message": message,
+            "progress_step": step,
+            "progress_total_steps": total_steps,
+        }
         outcome = await self._queue_field_update(
             client, None, task_id, task_dict, changes, guard_terminal=True
         )
@@ -1900,7 +1912,7 @@ class RedisTaskRepository(TaskRepository):
 
     async def update_progress_batch(
             self,
-            updates: Dict[str, Tuple[float, str]],
+            updates: Dict[str, Tuple],
     ) -> int:
         """批量更新进度：一次 pipeline 读 + 一次 pipeline 写
 
@@ -1929,13 +1941,21 @@ class RedisTaskRepository(TaskRepository):
                 task_dict = json.loads(raw)
             except (ValueError, TypeError):
                 continue
-            progress, message = updates[task_id]
+            values = tuple(updates[task_id])
+            progress, message = values[0], values[1]
+            step = values[2] if len(values) > 2 else None
+            total_steps = values[3] if len(values) > 3 else None
             self._queue_field_update(
                 client,
                 write_pipe,
                 task_id,
                 task_dict,
-                {"progress": progress, "progress_message": message},
+                {
+                    "progress": progress,
+                    "progress_message": message,
+                    "progress_step": step,
+                    "progress_total_steps": total_steps,
+                },
                 guard_terminal=True,
             )
 

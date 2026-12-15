@@ -22,6 +22,7 @@ _HELP = """NeoTask CLI
   neotask diagnose [参数...]      导出脱敏诊断信息包（JSON）
   neotask worker [参数...]        单机多进程受管启动（workers > 1 仅 Redis）
   neotask worker status --state-file FILE  查看多进程聚合指标
+  neotask cluster status --redis-url URL   只读查看节点心跳与进程摘要
   neotask backup|restore|migrate  存储逻辑归档、恢复与迁移（sqlite/redis）
   neotask --benchmark [参数...]   运行轻量性能自测（用自己的 executor 验证吞吐/延迟）
   neotask benchmark [参数...]     同上（子命令写法）
@@ -99,6 +100,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from neotask.cli.commands.worker import main as worker_main
 
         return worker_main(args[1:])
+
+    if args[0] in ("cluster", "--cluster"):
+        from neotask.cli.commands.cluster import main as cluster_main
+
+        return cluster_main(args[1:])
 
     if args[0] in ("backup", "restore", "migrate", "storage"):
         from neotask.cli.commands.storage import main as storage_main

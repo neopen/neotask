@@ -336,7 +336,8 @@ class TaskPool:
                     redis_url=self._config.redis_url,  # 直接传 URL
                     task_repo=self._task_repo,
                     config=heartbeat_config,
-                    queue_scheduler=self._queue_scheduler
+                    queue_scheduler=self._queue_scheduler,
+                    summary_provider=self._heartbeat_summary_async,
                 )
 
             # 3. 死信队列，供回收器和 Worker 池投递最终失败的任务
@@ -2397,6 +2398,36 @@ class TaskPool:
             "lock_metrics": self._lock_metrics_snapshot(),
             "internal_requeues": self._queue_scheduler.internal_requeues_snapshot(),
             "event_store": await self._event_metrics_snapshot(),
+        }
+
+    async def _heartbeat_summary_async(self) -> Dict[str, Any]:
+        """心跳摘要：只取本地轻量计数，避免拖慢心跳。"""
+        counters = self._counter_snapshot()
+        prefetched = 0
+        if self._worker_pool.is_prefetch_enabled():
+            try:
+                stats = await self._worker_pool.get_prefetcher_stats()
+                if stats:
+                    prefetched = int(stats.get("local_queue_size", 0) or 0)
+            except Exception as exc:
+                debug(f"Heartbeat summary prefetch stats unavailable: {exc}")
+
+        storage_type = self._config.storage_type
+        from neotask import __version__ as version
+
+        return {
+            "workers": self._worker_pool.active_count(),
+            "worker_concurrency": self._config.worker_concurrency,
+            "running": counters["running_count"],
+            "waiting": counters["waiting_count"],
+            "failed": counters["failed_count"],
+            "retry_queue": self._worker_pool.pending_retry_count(),
+            "prefetched": prefetched,
+            "storage": (
+                storage_type.value
+                if hasattr(storage_type, "value") else str(storage_type)
+            ),
+            "version": version,
         }
 
     def _lock_metrics_snapshot(self) -> Dict[str, Any]:

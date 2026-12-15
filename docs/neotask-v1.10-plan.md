@@ -1,10 +1,16 @@
 # NeoTask v1.10.0 实施计划（嵌入体验、本地运维与单副本部署）
 
-> 状态：规划确认（2026-12-14），待实施
+> 状态：C1 已实施（2026-12-15），其余待实施
 > 版本归属：v1.10.0（minor）
 > 范围来源：用户 2026-12-14 确认；1.11 归属见本文第 8 节
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)、[neotask-multiprocess-deployment.md](./neotask-multiprocess-deployment.md)、[AGENTS.md](../AGENTS.md)
-> 前置版本：v1.9.0 的 C1–C8 已实现未提交；先完成 1.9 收尾，新增能力不回流 1.9。
+> 前置版本：v1.9.0 已发布（2026-12-14；tag、PyPI 与 GitHub Release 已核实）；新增能力不回流 1.9。
+
+## 实施进度（2026-12-15）
+
+- C1 已落地：`HeartbeatManager` 支持 `summary_provider`，心跳 hash 增补 `hostname/pid/summary/summary_updated_at`；摘要生成失败/超时不影响心跳。`TaskPool` 提供本地轻量摘要（workers/running/waiting/failed/retry/prefetched/storage/version）。
+- 新增只读 `neotask cluster status`：支持 `--stale-after`、`--json`、`--strict`、`--full`；复用 `neotask:node:*` / `neotask:nodes`，全局队列只读一次、不按节点求和。
+- 验证：完整 unit 套件（隔离 Redis）`1181 passed / 36 skipped`；C1 定向 integration + heartbeat `23 passed`；真实 Redis 手工验证心跳摘要写入与 CLI JSON 输出。
 
 ## 0. 一句话范围
 
@@ -74,7 +80,7 @@ summary_updated_at   时间戳
   "worker_concurrency": 3,
   "running": 7,
   "waiting": 1,
-  "failed_total": 1,
+  "failed": 1,
   "retry_queue": 0,
   "prefetched": 0,
   "storage": "redis",
@@ -111,7 +117,7 @@ neotask cluster status --redis-url ... --json
 输出示例：
 
 ```text
-NODE                 HOST     STATUS   AGE   WORKERS  RUNNING  FAILED*  SUMMARY_AGE
+NODE                 HOST     STATUS   AGE   WORKERS  RUNNING  FAILED  SUMMARY_AGE
 host-a-1234          host-a   active   2s    3        7        1       2s
 host-a-1235          host-a   active   3s    3        5        0       3s
 host-b-5678          host-b   stale    41s   3        -        -       41s
@@ -119,7 +125,7 @@ host-b-5678          host-b   stale    41s   3        -        -       41s
 GLOBAL  queue(p0/p1/p2/p3)=0/2/10/4  pending=12  running=12  waiting=1
 ```
 
-`FAILED*` 表示进程启动以来的失败计数，不是全局失败数。
+`FAILED` 是进程内计数，可能随重试/清理变化，不是全局失败数。
 
 #### 3.1.4 语义
 

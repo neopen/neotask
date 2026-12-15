@@ -46,6 +46,7 @@ neotask diagnose --storage sqlite --sqlite-path data/tasks.db --output bundle.js
 neotask backup --from sqlite --sqlite-path data/tasks.db --output archive.json
 neotask migrate --from sqlite --from-sqlite-path data/tasks.db --to redis --to-redis-url redis://127.0.0.1:6379/2 --apply
 neotask worker --workers 3 --storage redis --redis-url redis://127.0.0.1:6379/2 --executor app.tasks:handle
+neotask cluster status --redis-url redis://127.0.0.1:6379/2
 ```
 
 Ops CLI implementation lives in `src/neotask/cli/commands/`; `scripts/storage_*.py` are repository compatibility wrappers. `examples/` only contains numbered examples.

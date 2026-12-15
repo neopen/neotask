@@ -1,6 +1,6 @@
 # NeoTask v1.10.0 实施计划（嵌入体验与本地运维）
 
-> 状态：C1–C4 已实施（2026-12-15），其余待实施
+> 状态：C1–C5 已实施（2026-12-15），其余待实施
 > 范围调整：2026-12-15 取消官方 Docker/Compose/Helm 交付物；NeoTask 保持嵌入 SDK 定位，宿主应用自行容器化。
 > 版本归属：v1.10.0（minor）
 > 范围来源：用户 2026-12-14 确认；1.11 归属见本文第 8 节
@@ -18,6 +18,8 @@
 - C3 验证：完整 unit 套件（隔离 Redis）`1191 passed / 36 skipped`；三后端进度落库用例通过；Edge headless 渲染确认任务列表显示 `2/3 · inference`。
 - C4 已落地：`TaskPool/TaskScheduler.purge_completed(before, statuses)`；`before=None` 走保留期清理，提供时间时按完成/创建时间清理；SQLite 新增终态时间索引与范围删除；新增 `neotask storage compact --sqlite-path ... [--vacuum]`；`ttl` 文档统一为结果保留期。
 - C4 验证：完整 unit 套件（隔离 Redis）`1197 passed / 36 skipped`；Memory/SQLite/Redis 清理用例、状态过滤、`before` 时间与 SQLite compact integrity 均通过。
+- C5 已落地：`TaskContext` 扩展 parent/task_type/group/metadata/retry 字段；`WorkerPool` 执行 handler 前后 set/reset；导出 `neotask.current_task()`；async/thread 执行器可见，process 执行器明确返回 `None`。
+- C5 验证：完整 unit 套件（隔离 Redis）`1199 passed / 36 skipped`；async/thread 上下文、任务结束后 reset、不同任务上下文不串线均通过。
 
 ## 0. 一句话范围
 

@@ -28,6 +28,11 @@ from neotask.core.checkpoint import (
     reset_checkpoint_context,
     set_checkpoint_context,
 )
+from neotask.core.context import (
+    TaskContext,
+    reset_current_context,
+    set_current_context,
+)
 from neotask.core.cost import (
     CostRecorder,
     reset_cost_recorder,
@@ -984,6 +989,7 @@ class WorkerPool:
         async def signal_reload() -> Optional[Task]:
             return await self._lifecycle.get_task(task_id, refresh=True)
 
+        task_context_token = set_current_context(TaskContext.from_task(task))
         loop = asyncio.get_running_loop()
         reporter = ProgressReporter(progress_callback)
         token = set_progress_reporter(reporter)
@@ -1024,6 +1030,7 @@ class WorkerPool:
             reset_cost_recorder(cost_token)
             reset_failure_recorder(failure_token)
             reset_progress_reporter(token)
+            reset_current_context(task_context_token)
 
     async def _update_task_progress(
             self,

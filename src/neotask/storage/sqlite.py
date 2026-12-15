@@ -504,6 +504,11 @@ class SQLiteTaskRepository(TaskRepository):
             CREATE INDEX IF NOT EXISTS idx_tasks_created_at
             ON tasks(created_at)
         """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tasks_terminal_completed
+            ON tasks(completed_at)
+            WHERE status IN ('success', 'failed', 'cancelled')
+        """)
         # 父子查询路径：get_children() 按 parent_task_id 过滤
         await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_tasks_parent
@@ -1342,6 +1347,38 @@ class SQLiteTaskRepository(TaskRepository):
         await self._delete_task_index_rows(self._conn, task_ids)
         await self._conn.commit()
         return deleted
+
+    async def delete_terminal_before(
+            self,
+            before_timestamp: float,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> List[str]:
+        """按完成/创建时间范围删除终态任务（走终态时间索引）。"""
+        selected = tuple(statuses or (
+            TaskStatus.SUCCESS,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        ))
+        if not selected:
+            return []
+        await self._ensure_init()
+        placeholders = ", ".join("?" for _ in selected)
+        before_iso = datetime.fromtimestamp(
+            before_timestamp, timezone.utc
+        ).isoformat()
+        cursor = await self._conn.execute(
+            f"SELECT task_id FROM tasks WHERE status IN ({placeholders}) "
+            "AND julianday(COALESCE(completed_at, created_at)) < julianday(?)",
+            (*[status.value for status in selected], before_iso),
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        task_ids = [row[0] for row in rows]
+        if task_ids:
+            await self.delete_batch(task_ids)
+        return task_ids
 
     async def list_by_status(self, status: TaskStatus, limit: int = 100, offset: int = 0) -> List[Task]:
         if limit <= 0:

@@ -582,7 +582,7 @@ class TaskScheduler:
             delay_seconds: 延迟秒数
             task_id: 任务ID（可选，自动生成）
             priority: 优先级
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
             group: 业务分组
             task_type: 业务类型（v1.7）
             batch_id: 业务批次 ID（v1.7）
@@ -694,7 +694,7 @@ class TaskScheduler:
             execute_at: 执行时间点
             task_id: 任务ID（可选，自动生成）
             priority: 优先级
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
 
         Returns:
             任务ID
@@ -1099,7 +1099,7 @@ class TaskScheduler:
             task_id: 任务ID（可选）
             priority: 优先级
             delay: 延迟执行时间（秒）
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
             parent_task_id: 父任务ID（可选，仅建立关联）
             resume_from_checkpoint: 是否从该 task_id 遗留的 checkpoint 续跑
             group: 业务分组（可选）
@@ -1470,6 +1470,22 @@ class TaskScheduler:
     async def cleanup_expired_waiting_async(self) -> int:
         """立即处理已超时的等待任务（异步）"""
         return await self._pool.cleanup_expired_waiting_async()
+
+    def purge_completed(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（同步），语义同 ``TaskPool.purge_completed``。"""
+        return self._pool.purge_completed(before, statuses)
+
+    async def purge_completed_async(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（异步）。"""
+        return await self._pool.purge_completed_async(before, statuses)
 
     def report_failure(self, task_id: str, reason: str, detail: str = "") -> bool:
         """按业务原因终结任务

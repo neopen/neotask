@@ -16,7 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import (
     Any,
     Callable,
@@ -1160,7 +1160,7 @@ class TaskPool:
         Args:
             tasks: 任务数据列表
             priority: 优先级
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
 
         Returns:
             实际提交成功的 task_id 列表
@@ -2222,6 +2222,79 @@ class TaskPool:
         return self._require_context_store().delete(key)
 
     # ========== 终态清理 API ==========
+
+    @staticmethod
+    def _coerce_before(before: Union[datetime, float, str, None]) -> Optional[float]:
+        if before is None:
+            return None
+        if isinstance(before, datetime):
+            value = before
+        elif isinstance(before, (int, float)) and not isinstance(before, bool):
+            return float(before)
+        elif isinstance(before, str):
+            text = before.strip()
+            try:
+                value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(
+                    "before must be a datetime, epoch seconds, or ISO 8601 string"
+                ) from exc
+        else:
+            raise ValueError(
+                "before must be a datetime, epoch seconds, or ISO 8601 string"
+            )
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.timestamp()
+
+    @staticmethod
+    def _normalize_terminal_statuses(
+            statuses: Optional[Iterable[Union[TaskStatus, str]]],
+    ) -> Optional[tuple]:
+        if statuses is None:
+            return None
+        selected = []
+        for raw in statuses:
+            status = TaskStatus.from_value(raw)
+            if not status.is_terminal():
+                raise ValueError(f"status must be terminal, got: {raw!r}")
+            if status not in selected:
+                selected.append(status)
+        if not selected:
+            raise ValueError("statuses cannot be empty")
+        return tuple(selected)
+
+    def purge_completed(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（同步）
+
+        ``before=None`` 时按任务 ttl / 全局限流清理；提供 ``before`` 时删除
+        完成时间（或创建时间）早于该时刻的终态任务。``statuses`` 可限定
+        ``success/failed/cancelled`` 子集。
+        """
+        self._ensure_running()
+        return self._run_coroutine(
+            self.purge_completed_async(before, statuses)
+        )
+
+    async def purge_completed_async(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（异步）。语义同 :meth:`purge_completed`。"""
+        self._ensure_running()
+        before_timestamp = self._coerce_before(before)
+        selected = self._normalize_terminal_statuses(statuses)
+        if before_timestamp is None:
+            retention = self._config.terminal_retention_seconds or None
+            return await self._lifecycle.cleanup_terminal(retention, selected)
+        return await self._lifecycle.purge_terminal_before(
+            before_timestamp, selected
+        )
 
     def cleanup_terminal_tasks(self) -> int:
         """立即清理已过保留期的终态任务（同步）

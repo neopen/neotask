@@ -1554,14 +1554,27 @@ class RedisTaskRepository(TaskRepository):
     async def delete_expired_terminal(
             self,
             max_age_seconds: Optional[int] = None,
+            statuses: Optional[Sequence[TaskStatus]] = None,
     ) -> List[str]:
         """按终态过期索引清理，避免全量读取任务实体。
 
-        统一保留时长（``max_age_seconds > 0``）无法直接复用按 ttl 计算的
-        score，退化为基类分页扫描。
+        统一保留时长（``max_age_seconds > 0``）或状态子集无法直接复用按
+        ttl 计算的 score，退化为基类分页扫描。
         """
         if max_age_seconds and max_age_seconds > 0:
-            return await super().delete_expired_terminal(max_age_seconds)
+            return await super().delete_expired_terminal(
+                max_age_seconds, statuses
+            )
+        all_terminal = (
+            TaskStatus.SUCCESS,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        )
+        selected = tuple(statuses or all_terminal)
+        if set(selected) != set(all_terminal):
+            return await super().delete_expired_terminal(
+                max_age_seconds, statuses
+            )
 
         client = await self._get_client()
         candidates = await client.zrangebyscore(self._expiry_key, "-inf", time.time())

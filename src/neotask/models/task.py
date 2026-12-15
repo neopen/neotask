@@ -129,7 +129,7 @@ class Task:
     progress_total_steps: Optional[int] = None
     node_id: str = ""
     retry_count: int = 0
-    ttl: int = 3600
+    ttl: int = 3600  # 结果保留期（秒，终态后按完成时间计算）
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None

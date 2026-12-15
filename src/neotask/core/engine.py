@@ -561,7 +561,7 @@ class TaskEngine:
             task_id: 任务ID（可选）
             priority: 优先级（0-3，数字越小优先级越高，默认 NORMAL=2）
             delay: 延迟执行时间（秒）
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
             group: 业务分组（可选），用于进程内分组并发/速率限制
             task_type: 业务类型（v1.7）
             batch_id: 业务批次 ID（v1.7）

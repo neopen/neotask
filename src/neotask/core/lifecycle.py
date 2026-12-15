@@ -19,7 +19,18 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,
@@ -2325,18 +2336,11 @@ class TaskLifecycleManager:
         stats.cancelled = counts.get(TaskStatus.CANCELLED, 0)
         return stats
 
-    async def cleanup_terminal(self, max_age_seconds: Optional[int] = None) -> int:
-        """删除已过保留期的终态任务并同步本地缓存与等待器
-
-        Args:
-            max_age_seconds: None/0 时按任务自身 ttl；大于 0 时使用统一保留时长
-
-        Returns:
-            清理的任务数量
-        """
-        deleted_ids = await self._task_repo.delete_expired_terminal(max_age_seconds)
+    async def _finalize_terminal_delete(self, deleted_ids: List[str]) -> int:
+        """删除任务后同步 checkpoint、缓存、进度状态与 Future。"""
+        if not deleted_ids:
+            return 0
         await self._delete_checkpoints(deleted_ids)
-
         for task_id in deleted_ids:
             if self._cache_enabled:
                 with self._lock:
@@ -2344,11 +2348,38 @@ class TaskLifecycleManager:
                     self._terminal_cache_set.discard(task_id)
             self._clear_progress_flush(task_id)
             await self._future_manager.remove(task_id)
-
-        if deleted_ids:
-            info(f"Cleaned {len(deleted_ids)} expired tasks")
-
+        info(f"Cleaned {len(deleted_ids)} terminal tasks")
         return len(deleted_ids)
+
+    async def cleanup_terminal(
+            self,
+            max_age_seconds: Optional[int] = None,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> int:
+        """删除已过保留期的终态任务并同步本地缓存与等待器
+
+        Args:
+            max_age_seconds: None/0 时按任务自身 ttl；大于 0 时使用统一保留时长
+            statuses: 可选终态子集；缺省为 SUCCESS/FAILED/CANCELLED
+
+        Returns:
+            清理的任务数量
+        """
+        deleted_ids = await self._task_repo.delete_expired_terminal(
+            max_age_seconds, statuses
+        )
+        return await self._finalize_terminal_delete(deleted_ids)
+
+    async def purge_terminal_before(
+            self,
+            before_timestamp: float,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> int:
+        """删除完成/创建时间早于指定时刻的终态任务。"""
+        deleted_ids = await self._task_repo.delete_terminal_before(
+            before_timestamp, statuses
+        )
+        return await self._finalize_terminal_delete(deleted_ids)
 
     async def cleanup_expired(self) -> int:
         """清理超过任务自身 ttl 的终态任务（兼容旧接口）"""

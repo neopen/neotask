@@ -24,6 +24,7 @@ _HELP = """NeoTask CLI
   neotask worker status --state-file FILE  查看多进程聚合指标
   neotask cluster status --redis-url URL   只读查看节点心跳与进程摘要
   neotask backup|restore|migrate  存储逻辑归档、恢复与迁移（sqlite/redis）
+  neotask storage compact --sqlite-path FILE   SQLite 空间整理（可加 --vacuum）
   neotask --benchmark [参数...]   运行轻量性能自测（用自己的 executor 验证吞吐/延迟）
   neotask benchmark [参数...]     同上（子命令写法）
   neotask --version               显示版本号

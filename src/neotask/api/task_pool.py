@@ -48,7 +48,10 @@ from neotask.lock.factory import LockFactory
 from neotask.models.config import LockConfig, StorageConfig, StorageType, TaskPoolConfig
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
-from neotask.models.task_fields import normalize_submission_fields
+from neotask.models.task_fields import (
+    normalize_submission_fields,
+    resolve_group_alias,
+)
 from neotask.monitor.health import SystemHealthChecker
 from neotask.monitor.metrics import MetricsCollector
 from neotask.monitor.reporter import ConsoleReporter, ReporterManager
@@ -1057,6 +1060,7 @@ class TaskPool:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交任务（同步）
 
@@ -1068,6 +1072,7 @@ class TaskPool:
         与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）。
         v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         result = self._run_coroutine(
@@ -1116,8 +1121,10 @@ class TaskPool:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交任务（异步）；参数语义同 :meth:`submit`。"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         result = await self._dispatcher.dispatch(
@@ -1151,6 +1158,7 @@ class TaskPool:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1165,6 +1173,7 @@ class TaskPool:
         Returns:
             实际提交成功的 task_id 列表
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
@@ -1177,8 +1186,10 @@ class TaskPool:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步）"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return await self._dispatcher.dispatch_many(tasks, priority, ttl, group)
@@ -1197,12 +1208,14 @@ class TaskPool:
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
         供外部调度组件（如时间轮）自行决定入队时机：任务先落库为 PENDING，
         到期后再调用 :meth:`enqueue_task` 推进队列。
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
@@ -1228,8 +1241,10 @@ class TaskPool:
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         fields = normalize_submission_fields(
@@ -1290,6 +1305,7 @@ class TaskPool:
             ttl: int = 3600,
             partial_on_error: bool = False,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（同步）
 
@@ -1298,6 +1314,7 @@ class TaskPool:
         成功，返回包含 ``succeeded`` / ``failed`` 的
         :class:`BatchSubmitResult`。
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
@@ -1314,8 +1331,10 @@ class TaskPool:
             ttl: int = 3600,
             partial_on_error: bool = False,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（异步，默认全有或全无）"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return await self._dispatcher.dispatch_batch_atomic(
@@ -2558,6 +2577,49 @@ class TaskPool:
             "lock_metrics": self._lock_metrics_snapshot(),
             "internal_requeues": self._queue_scheduler.internal_requeues_snapshot(),
             "event_store": await self._event_metrics_snapshot(),
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        """面向展示的稳定运行时快照（同步）。
+
+        只返回聚合计数，不加载任务实体；底层复用 ``get_metrics``。
+        """
+        self._ensure_running()
+        return self._run_coroutine(self.snapshot_async())
+
+    async def snapshot_async(self) -> Dict[str, Any]:
+        """面向展示的稳定运行时快照（异步）。"""
+        self._ensure_running()
+        metrics = await self.get_metrics_async()
+        total_workers = int(metrics.get("worker_concurrency") or 0)
+        active_workers = int(metrics.get("active_workers") or 0)
+        utilization = (
+            active_workers / total_workers if total_workers > 0 else 0.0
+        )
+        return {
+            "schema_version": 1,
+            "node_id": metrics.get("node_id"),
+            "generated_at": metrics.get("timestamp"),
+            "storage": metrics.get("storage_backend"),
+            "pending": int(metrics.get("pending") or 0),
+            "running": int(metrics.get("running") or 0),
+            "waiting": int(metrics.get("waiting") or 0),
+            "failed": int(metrics.get("failed") or 0),
+            "queue_by_priority": dict(
+                metrics.get("queue_depth_by_priority") or {}
+            ),
+            "workers": {
+                "active": active_workers,
+                "total": total_workers,
+                "utilization": round(utilization, 4),
+            },
+            "retry_queue": int(metrics.get("retry_queue_size") or 0),
+            "oldest_pending_age_seconds": metrics.get(
+                "oldest_pending_age_seconds"
+            ),
+            "health": {
+                "storage": metrics.get("storage_healthy"),
+            },
         }
 
     async def _heartbeat_summary_async(self) -> Dict[str, Any]:

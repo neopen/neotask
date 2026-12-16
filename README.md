@@ -92,92 +92,108 @@
 
 ```mermaid
 flowchart TB
-    subgraph HOST["Host / Agent Process"]
-        AGENT["Agent / Workflow Host"]
-        HTTP["FastAPI / HTTP Entry"]
-        CONSOLE["Web Console / CLI"]
+    subgraph ACCESS["Access & Public API"]
+        direction LR
+        APP(["Agent / Business App<br/>sync / async calls"])
+        API["HTTP / CLI / Web console<br/>submit · query · operate"]
+        POOL[["TaskPool<br/>immediate · batch · wait"]]
+        TS[["TaskScheduler<br/>delay · interval · cron"]]
+        ENGINE[["TaskEngine<br/>async-only entry"]]
     end
 
-    subgraph SDK["NeoTask 1.x SDK"]
-        TP["TaskPool<br/>immediate submit / wait"]
-        TS["TaskScheduler<br/>delay / interval / cron"]
-        TE["TaskEngine<br/>async-only entry"]
-        TD["TaskDispatcher"]
-        GATE["GroupGate<br/>group_limits / rate_limit_key"]
-        LM["LifecycleManager<br/>state machine / TTL cleanup"]
-        QS["QueueScheduler<br/>priority + delayed queue"]
-        WP["WorkerPool<br/>prefetch / supervisor / backoff"]
-        PS["ProcessSupervisor<br/>neotask worker"]
-        EX["Executors<br/>async / thread / process / custom"]
-        CTX["Execution Context<br/>current_task / progress / checkpoint / cost / signal"]
+    subgraph CORE["Execution Core"]
+        direction LR
+        DISPATCH["TaskDispatcher<br/>normalize · idempotent · enqueue"]
+        LIFE["LifecycleManager<br/>state machine · cache · result view · TTL"]
+        QUEUE["QueueScheduler<br/>priority queue + delayed queue"]
+        WORKER["WorkerPool<br/>concurrency · group gate · retry"]
+        PREFETCH["TaskPrefetcher<br/>batch prefetch · backpressure"]
+        EXEC["Executors<br/>async / thread / process / custom"]
+    end
+
+    subgraph CTX["Execution Context"]
+        direction LR
+        TASKCTX["TaskContext<br/>current_task · metadata · trace"]
+        PROGRESS["ProgressReporter<br/>progress · message · step/total_steps"]
+        STATE["Checkpoint · Cost · Signal<br/>checkpoint · cost · human-in-the-loop"]
     end
 
     subgraph REL["Reliability & Events"]
-        EB["EventBus<br/>lifecycle + progress"]
-        DE["DurableEventDispatcher<br/>offsets / retry / dead letters"]
-        DLQ["Event dead-letter store"]
-        LK["Task locks<br/>WatchDog / fencing"]
-        REC["Heartbeat / Reclaimer / Retry"]
+        direction LR
+        BUS["EventBus<br/>lifecycle + progress events"]
+        DURABLE["DurableDispatcher<br/>sequence · offsets · at-least-once"]
+        DLQ["Retry & Dead Letters<br/>retry · dead letters · replay"]
+        LOCK["LockManager<br/>Memory/Redis · fencing · WatchDog"]
+        HEART["Heartbeat & Reclaimer<br/>node heartbeat · orphan reclaim"]
     end
 
-    subgraph OPS["Local Operations"]
-        MET["get_metrics() / snapshot() / Prometheus"]
-        WEB["Web UI<br/>tasks + /deadletters"]
-        CLI["neotask cluster status<br/>diagnose / storage compact"]
+    subgraph OPS["Observability & Ops"]
+        direction LR
+        METRICS["metrics<br/>counters · queue depth · health"]
+        SNAPSHOT["snapshot<br/>display contract · worker utilization"]
+        CONSOLE["Web console<br/>tasks · /deadletters"]
+        CLI["CLI<br/>cluster status · diagnose · compact"]
     end
 
-    subgraph STORE["Storage Layer"]
-        MEM["Memory"]
-        SQL["SQLite<br/>tasks / queue / events / checkpoints"]
-        RED["Redis<br/>shared queue / locks / heartbeat"]
+    subgraph DATA["Storage"]
+        direction LR
+        MEM[("Memory<br/>in-process")]
+        SQL[("SQLite<br/>single-node persistence")]
+        REDIS[("Redis<br/>shared queue / locks / heartbeat")]
     end
 
-    subgraph EXT["Optional / Out of Core"]
-        NF["NeoFlow 2.0<br/>DAG control plane"]:::external
-        SBX["neotask-sandbox<br/>companion 1.x"]:::external
-    end
+    NEOFLOW["NeoFlow 2.0<br/>DAG decomposition · dispatch · state progression"]:::external
 
-    AGENT --> TP
-    AGENT --> TS
-    HTTP --> TP
-    CONSOLE --> WEB
-    CONSOLE --> CLI
-    TS --> TP
-    TP --> TD
-    TS --> TD
-    TE --> TD
-    TD --> GATE
-    TD --> LM
-    TD --> QS
-    GATE --> WP
-    QS --> WP
-    WP --> EX
-    WP --> CTX
-    PS -. "spawns" .-> TP
-    PS -. "spawns" .-> TS
-    LM --> EB
-    LM -. "same transaction" .-> DE
-    DE --> DLQ
-    WP --> LK
-    WP --> REC
-    TP --> MET
-    TP --> WEB
-    CLI --> RED
-    LM --> MEM
-    LM --> SQL
-    LM --> RED
-    QS --> MEM
-    QS --> SQL
-    QS --> RED
-    DE --> MEM
-    DE --> SQL
-    DE --> RED
-    LK --> RED
-    REC --> RED
-    EX -. "executor entry-point" .-> SBX
-    TP -. "execution-plane integration" .-> NF
+    APP --> POOL
+    API --> POOL
+    TS --> POOL
+    ENGINE --> DISPATCH
+    POOL --> DISPATCH
+    DISPATCH --> LIFE
+    DISPATCH --> QUEUE
+    QUEUE --> WORKER
+    PREFETCH --> WORKER
+    WORKER --> EXEC
+    EXEC --> TASKCTX
+    TASKCTX --> PROGRESS
+    TASKCTX --> STATE
+    LIFE --> BUS
+    LIFE --> DURABLE
+    DURABLE --> DLQ
+    WORKER --> LOCK
+    WORKER --> HEART
+    LIFE --> DATA
+    QUEUE --> DATA
+    DURABLE --> DATA
+    POOL --> METRICS
+    POOL --> SNAPSHOT
+    POOL --> CONSOLE
+    POOL --> CLI
+    POOL -. "execution-plane integration" .-> NEOFLOW
 
-    classDef external fill:#f6f6f6,stroke:#999,stroke-dasharray: 5 3;
+    classDef entry fill:#EEF2FF,stroke:#6366F1,color:#1E1B4B,stroke-width:1.4px
+    classDef api fill:#E0F2FE,stroke:#0284C7,color:#0C4A6E,stroke-width:1.4px
+    classDef core fill:#ECFDF5,stroke:#059669,color:#064E3B,stroke-width:1.4px
+    classDef context fill:#FFF7ED,stroke:#EA580C,color:#7C2D12,stroke-width:1.4px
+    classDef reliability fill:#FEF2F2,stroke:#DC2626,color:#7F1D1D,stroke-width:1.4px
+    classDef ops fill:#F5F3FF,stroke:#7C3AED,color:#4C1D95,stroke-width:1.4px
+    classDef storage fill:#F8FAFC,stroke:#475569,color:#0F172A,stroke-width:1.4px
+    classDef external fill:#FFFFFF,stroke:#94A3B8,color:#475569,stroke-dasharray:5 3
+
+    class APP,API entry
+    class POOL,TS,ENGINE api
+    class DISPATCH,LIFE,QUEUE,WORKER,PREFETCH,EXEC core
+    class TASKCTX,PROGRESS,STATE context
+    class BUS,DURABLE,DLQ,LOCK,HEART reliability
+    class METRICS,SNAPSHOT,CONSOLE,CLI ops
+    class MEM,SQL,REDIS storage
+
+    style ACCESS fill:#F8FAFF,stroke:#C7D2FE,stroke-width:1px
+    style CORE fill:#F0FDF4,stroke:#A7F3D0,stroke-width:1px
+    style CTX fill:#FFFBF5,stroke:#FED7AA,stroke-width:1px
+    style REL fill:#FFF7F7,stroke:#FECACA,stroke-width:1px
+    style OPS fill:#FAF8FF,stroke:#DDD6FE,stroke-width:1px
+    style DATA fill:#F8FAFC,stroke:#CBD5E1,stroke-width:1px
 ```
 
 > Solid arrows are in-process/required paths; dashed arrows are optional, delegated or external boundaries.

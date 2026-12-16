@@ -75,92 +75,108 @@
 
 ```mermaid
 flowchart TB
-    subgraph HOST["宿主 / 智能体进程"]
-        AGENT["Agent / 工作流宿主"]
-        HTTP["FastAPI / HTTP 入口"]
-        CONSOLE["Web 操作台 / CLI"]
+    subgraph ACCESS["接入层与公共 API"]
+        direction LR
+        APP(["智能体 / 业务应用<br/>sync / async 调用"])
+        API["HTTP / CLI / Web 操作台<br/>提交 · 查询 · 运维"]
+        POOL[["TaskPool<br/>即时 · 批量 · 等待"]]
+        TS[["TaskScheduler<br/>延时 · 周期 · Cron"]]
+        ENGINE[["TaskEngine<br/>纯异步入口"]]
     end
 
-    subgraph SDK["NeoTask 1.x SDK"]
-        TP["TaskPool<br/>即时提交 / 等待"]
-        TS["TaskScheduler<br/>延时 / 周期 / Cron"]
-        TE["TaskEngine<br/>纯异步入口"]
-        TD["TaskDispatcher"]
-        GATE["GroupGate<br/>group_limits / rate_limit_key"]
-        LM["LifecycleManager<br/>状态机 / TTL 清理"]
-        QS["QueueScheduler<br/>优先级 + 延迟队列"]
-        WP["WorkerPool<br/>预取 / supervisor / 退避"]
-        PS["ProcessSupervisor<br/>neotask worker"]
-        EX["执行器<br/>async / thread / process / custom"]
-        CTX["执行上下文<br/>current_task / progress / checkpoint / cost / signal"]
+    subgraph CORE["核心执行"]
+        direction LR
+        DISPATCH["TaskDispatcher<br/>字段归一化 · 幂等 · 入队"]
+        LIFE["LifecycleManager<br/>状态机 · 缓存 · 结果视图 · TTL"]
+        QUEUE["QueueScheduler<br/>优先队列 + 延迟队列"]
+        WORKER["WorkerPool<br/>并发 · 分组准入 · 重试"]
+        PREFETCH["TaskPrefetcher<br/>批量预取 · 背压退避"]
+        EXEC["执行器<br/>async / thread / process / custom"]
+    end
+
+    subgraph CTX["执行上下文"]
+        direction LR
+        TASKCTX["TaskContext<br/>current_task · metadata · trace"]
+        PROGRESS["ProgressReporter<br/>progress · message · step/total_steps"]
+        STATE["Checkpoint · Cost · Signal<br/>断点 · 成本 · 人工介入"]
     end
 
     subgraph REL["可靠性与事件"]
-        EB["EventBus<br/>生命周期 + 进度"]
-        DE["DurableEventDispatcher<br/>位点 / 重试 / 死信"]
-        DLQ["事件死信存储"]
-        LK["任务锁<br/>WatchDog / fencing"]
-        REC["心跳 / 回收 / 重试"]
+        direction LR
+        BUS["EventBus<br/>生命周期 + 进度事件"]
+        DURABLE["DurableDispatcher<br/>sequence · offsets · at-least-once"]
+        DLQ["重试与死信<br/>retry · dead letters · replay"]
+        LOCK["LockManager<br/>Memory/Redis · fencing · WatchDog"]
+        HEART["Heartbeat & Reclaimer<br/>节点心跳 · 孤儿回收"]
     end
 
-    subgraph OPS["本地运维"]
-        MET["get_metrics() / snapshot() / Prometheus"]
-        WEB["Web 操作台<br/>任务 + /deadletters"]
-        CLI["neotask cluster status<br/>diagnose / storage compact"]
+    subgraph OPS["可观测与运维"]
+        direction LR
+        METRICS["metrics<br/>计数 · 队列 · 健康"]
+        SNAPSHOT["snapshot<br/>展示契约 · worker 利用率"]
+        CONSOLE["Web 操作台<br/>任务 · /deadletters"]
+        CLI["CLI<br/>cluster status · diagnose · compact"]
     end
 
-    subgraph STORE["存储层"]
-        MEM["Memory"]
-        SQL["SQLite<br/>任务 / 队列 / 事件 / checkpoint"]
-        RED["Redis<br/>共享队列 / 锁 / 心跳"]
+    subgraph DATA["存储层"]
+        direction LR
+        MEM[("Memory<br/>进程内")]
+        SQL[("SQLite<br/>单机持久化")]
+        REDIS[("Redis<br/>共享队列 / 锁 / 心跳")]
     end
 
-    subgraph EXT["可选 / 核心之外"]
-        NF["NeoFlow 2.0<br/>DAG 控制面"]:::external
-        SBX["neotask-sandbox<br/>伴随组件 1.x"]:::external
-    end
+    NEOFLOW["NeoFlow 2.0<br/>DAG 拆解 · 下发 · 状态推进"]:::external
 
-    AGENT --> TP
-    AGENT --> TS
-    HTTP --> TP
-    CONSOLE --> WEB
-    CONSOLE --> CLI
-    TS --> TP
-    TP --> TD
-    TS --> TD
-    TE --> TD
-    TD --> GATE
-    TD --> LM
-    TD --> QS
-    GATE --> WP
-    QS --> WP
-    WP --> EX
-    WP --> CTX
-    PS -. "拉起" .-> TP
-    PS -. "拉起" .-> TS
-    LM --> EB
-    LM -. "同事务写入" .-> DE
-    DE --> DLQ
-    WP --> LK
-    WP --> REC
-    TP --> MET
-    TP --> WEB
-    CLI --> RED
-    LM --> MEM
-    LM --> SQL
-    LM --> RED
-    QS --> MEM
-    QS --> SQL
-    QS --> RED
-    DE --> MEM
-    DE --> SQL
-    DE --> RED
-    LK --> RED
-    REC --> RED
-    EX -. "执行器扩展点" .-> SBX
-    TP -. "执行面接入" .-> NF
+    APP --> POOL
+    API --> POOL
+    TS --> POOL
+    ENGINE --> DISPATCH
+    POOL --> DISPATCH
+    DISPATCH --> LIFE
+    DISPATCH --> QUEUE
+    QUEUE --> WORKER
+    PREFETCH --> WORKER
+    WORKER --> EXEC
+    EXEC --> TASKCTX
+    TASKCTX --> PROGRESS
+    TASKCTX --> STATE
+    LIFE --> BUS
+    LIFE --> DURABLE
+    DURABLE --> DLQ
+    WORKER --> LOCK
+    WORKER --> HEART
+    LIFE --> DATA
+    QUEUE --> DATA
+    DURABLE --> DATA
+    POOL --> METRICS
+    POOL --> SNAPSHOT
+    POOL --> CONSOLE
+    POOL --> CLI
+    POOL -. "执行面接入" .-> NEOFLOW
 
-    classDef external fill:#f6f6f6,stroke:#999,stroke-dasharray: 5 3;
+    classDef entry fill:#EEF2FF,stroke:#6366F1,color:#1E1B4B,stroke-width:1.4px
+    classDef api fill:#E0F2FE,stroke:#0284C7,color:#0C4A6E,stroke-width:1.4px
+    classDef core fill:#ECFDF5,stroke:#059669,color:#064E3B,stroke-width:1.4px
+    classDef context fill:#FFF7ED,stroke:#EA580C,color:#7C2D12,stroke-width:1.4px
+    classDef reliability fill:#FEF2F2,stroke:#DC2626,color:#7F1D1D,stroke-width:1.4px
+    classDef ops fill:#F5F3FF,stroke:#7C3AED,color:#4C1D95,stroke-width:1.4px
+    classDef storage fill:#F8FAFC,stroke:#475569,color:#0F172A,stroke-width:1.4px
+    classDef external fill:#FFFFFF,stroke:#94A3B8,color:#475569,stroke-dasharray:5 3
+
+    class APP,API entry
+    class POOL,TS,ENGINE api
+    class DISPATCH,LIFE,QUEUE,WORKER,PREFETCH,EXEC core
+    class TASKCTX,PROGRESS,STATE context
+    class BUS,DURABLE,DLQ,LOCK,HEART reliability
+    class METRICS,SNAPSHOT,CONSOLE,CLI ops
+    class MEM,SQL,REDIS storage
+
+    style ACCESS fill:#F8FAFF,stroke:#C7D2FE,stroke-width:1px
+    style CORE fill:#F0FDF4,stroke:#A7F3D0,stroke-width:1px
+    style CTX fill:#FFFBF5,stroke:#FED7AA,stroke-width:1px
+    style REL fill:#FFF7F7,stroke:#FECACA,stroke-width:1px
+    style OPS fill:#FAF8FF,stroke:#DDD6FE,stroke-width:1px
+    style DATA fill:#F8FAFC,stroke:#CBD5E1,stroke-width:1px
 ```
 
 > 实线表示进程内/必需路径，虚线表示可选、委托或外部边界。存储层统一承载任务、队列、持久化事件与 checkpoint；`snapshot()` 与本地运维入口只是同一运行态的只读视图。

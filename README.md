@@ -30,9 +30,7 @@
 
 
 
----
-
-## 💡 Why NeoTask?
+## Why NeoTask?
 
 **NeoTask** is designed to solve async queueing, priority management, and reliable task execution for modern distributed systems and AI pipelines.
 
@@ -167,7 +165,9 @@ graph TB
 
 **Development Roadmap**
 
-> **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (e.g. NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event). v2.0 (NeoFlow execution-plane integration) is **deferred**; built-in DAG, dynamic routing and a plugin system remain out of scope. The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry and read-only durable-event views, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md).
+> **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (e.g. NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event).
+>
+> v2.0 (NeoFlow execution-plane integration) : built-in DAG, dynamic routing and a plugin system remain out of scope. The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry and read-only durable-event views, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md).
 
 ```mermaid
 timeline
@@ -422,10 +422,8 @@ async def main():
 - use `*_async` in async endpoints and the sync `wait_for_result` in ordinary threads; do not call sync APIs from the pool loop;
 - `ProcessExecutor` does not propagate ContextVar across processes, so `current_task()` returns `None` there.
 
-See [docs/agent-embedding.md](docs/agent-embedding.md) for FastAPI/LangGraph recipes,
-sync/async boundaries, TTL/purge, dead-letter UI and user-owned containerization.
-Runnable examples: `examples/30_fastapi_embed.py`, `31_agent_chain.py`,
-`32_progress_steps.py`.
+See [docs/agent-embedding.md](docs/agent-embedding.md) for FastAPI/LangGraph recipes, sync/async boundaries, TTL/purge, dead-letter UI and user-owned containerization.
+Runnable examples: `examples/30_fastapi_embed.py`, `31_agent_chain.py`, `32_progress_steps.py`.
 
 Operations:
 
@@ -436,9 +434,7 @@ neotask storage compact --sqlite-path data/tasks.db --vacuum
 
 ### Reliable Durable Events (v1.6, opt-in)
 
-Enable the event store to persist lifecycle events in the same transaction as state
-changes. Consumers resume from persisted offsets; failed deliveries are retried with
-backoff and finally parked in per-consumer dead letters instead of being dropped:
+Enable the event store to persist lifecycle events in the same transaction as state changes. Consumers resume from persisted offsets; failed deliveries are retried with backoff and finally parked in per-consumer dead letters instead of being dropped:
 
 ```python
 from neotask import EventStoreConfig, TaskPool, TaskPoolConfig
@@ -469,21 +465,15 @@ Inspect events without starting the pool, or read them through the operations pa
 neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
 ```
 
-Events outlive task rows and are pruned by their own retention policy; capacity
-rejections raise `EventStoreFullError` instead of silently dropping events, and dead
-letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See
+Events outlive task rows and are pruned by their own retention policy; capacity rejections raise `EventStoreFullError` instead of silently dropping events, and dead letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See
 [docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md).
 
-v1.9 adds reserved system-internal priority, event/lock/dead-letter operations surfaces,
-diagnostics, logical backup/migration (`neotask backup|restore|migrate`), and single-host multi-process deployment.
-See [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) and
-[docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md).
+v1.9 adds reserved system-internal priority, event/lock/dead-letter operations surfaces, diagnostics, logical backup/migration (`neotask backup|restore|migrate`), and single-host multi-process deployment.
+See [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) and [docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md).
 
 ### Quick Performance Check
 
-Official benchmarks only describe one machine with one set of parameters. The fastest
-way to answer "will this perform well for my workload?" is to run your own executor
-locally:
+Official benchmarks only describe one machine with one set of parameters. The fastest way to answer "will this perform well for my workload?" is to run your own executor locally:
 
 ```bash
 # Sanity check with the built-in 5ms demo executor
@@ -496,13 +486,10 @@ python -m neotask.benchmark --executor my_tasks:handle --tasks 500 --concurrency
 python -m neotask.benchmark --executor my_tasks:handle --json
 ```
 
-You can also use the unified entry point `neotask --benchmark` (available after
-installation, same parameters) or `python -m neotask --benchmark`. The report lists
-the task count, concurrency, warmup, timeout, prefetch, storage, executor mode, and
+You can also use the unified entry point `neotask --benchmark` (available after installation, same parameters) or `python -m neotask --benchmark`. The report lists the task count, concurrency, warmup, timeout, prefetch, storage, executor mode, and
 task data template used for this run.
 
-You can also call it from code (`run_benchmark_async` in async code, `run_benchmark`
-in plain scripts):
+You can also call it from code (`run_benchmark_async` in async code, `run_benchmark` in plain scripts):
 
 ```python
 from neotask.benchmark import run_benchmark_async
@@ -563,9 +550,7 @@ Detailed API documentation can be found [here](https://task.helpenx.com/en/docs/
 
 ### Batch submission semantics
 
-`submit_batch` is **all-or-nothing** by default: if any task fails to serialize,
-persist, or enqueue, the whole batch is rolled back and `BatchSubmitError` is
-raised with the failing index and root cause.
+`submit_batch` is **all-or-nothing** by default: if any task fails to serialize, persist, or enqueue, the whole batch is rolled back and `BatchSubmitError` is raised with the failing index and root cause.
 
 Pass `partial_on_error=True` to tolerate partial failures:
 

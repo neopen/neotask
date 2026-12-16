@@ -1,6 +1,7 @@
 # NeoTask v1.10.0 实施计划（嵌入体验与本地运维）
 
-> 状态：C1–C7 已实施（2026-12-15），待发布收尾
+> 状态：C1–C7 已实施，全量测试通过（2026-12-15），待打包/发布
+> 测试报告：[neotask-v1.10-test-report-2026-12-15.md](./neotask-v1.10-test-report-2026-12-15.md)
 > 范围调整：2026-12-15 取消官方 Docker/Compose/Helm 交付物；NeoTask 保持嵌入 SDK 定位，宿主应用自行容器化。
 > 版本归属：v1.10.0（minor）
 > 范围来源：用户 2026-12-14 确认；1.11 归属见本文第 8 节
@@ -24,6 +25,7 @@
 - C6 验证：完整 unit 套件（隔离 Redis）`1201 passed / 36 skipped`；snapshot 字段/无任务实体、alias 等价、group 冲突与非法 key 用例均通过。
 - C7 已落地：新增 `examples/30_fastapi_embed.py`、`31_agent_chain.py`、`32_progress_steps.py`；新增 `docs/agent-embedding.md`；README 中英、ARCHITECTURE 与示例索引补充 v1.10 嵌入/运维入口，并明确不发布官方 Docker/Compose/Helm。
 - C7 验证：31/32 示例实际运行通过；30 的 FastAPI 提交、async 等待、sync 等待与 snapshot 端点均返回 200；示例与文档通过 ruff 格式检查。
+- wheel 实装验收（`E:\neotask-demo`）：`integration_110.py` 16/16；既有 demo 51/51；1.0.7 集成 22/22；多进程 120/120 无重复；旧库升级 drill OK。
 
 ## 0. 一句话范围
 

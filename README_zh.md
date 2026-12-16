@@ -29,9 +29,6 @@
 
 
 
-
----
-
 ## 特性
 
 - **无外部服务依赖** - 纯 Python 实现，无需 Redis/PostgreSQL
@@ -151,7 +148,9 @@ graph TB
 
 **发展路线图**
 
-**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情、signal / cancel / retry 与持久化事件只读视图，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
+**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。
+
+v2.0（NeoFlow 执行面接入）：内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情、signal / cancel / retry 与持久化事件只读视图，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
 
 ```mermaid
 timeline
@@ -456,8 +455,7 @@ neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
 详见 [docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md)。
 
 v1.9 新增系统内部保留优先级、事件/锁/死信运维入口、诊断信息包、逻辑备份/迁移（`neotask backup|restore|migrate`）与
-单机多进程部署。参见 [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) 与
-[docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md)。
+单机多进程部署。参见 [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) 与 [docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md)。
 
 ### 轻量性能自测
 
@@ -475,9 +473,7 @@ python -m neotask.benchmark --executor my_tasks:handle --tasks 500 --concurrency
 python -m neotask.benchmark --executor my_tasks:handle --json
 ```
 
-也可以用统一 CLI 入口 `neotask --benchmark`（安装后可用，参数与上面完全一致），
-或 `python -m neotask --benchmark`。报告中会列出本次使用的任务数、并发度、预热、
-超时、预取、存储、执行器方式与任务数据模板。
+也可以用统一 CLI 入口 `neotask --benchmark`（安装后可用，参数与上面完全一致），或 `python -m neotask --benchmark`。报告中会列出本次使用的任务数、并发度、预热、超时、预取、存储、执行器方式与任务数据模板。
 
 代码中也可以直接调用（异步用 `run_benchmark_async`，同步脚本用 `run_benchmark`）：
 
@@ -497,10 +493,6 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 - 同步执行器会自动放到线程池运行（报告中显示 `thread`），避免阻塞 Worker 事件循环。
 - 结果只反映当前机器与当前参数；横向对比请保持 `--tasks` / `--concurrency` /
   `--payload` 一致，并加 `--warmup` 预热掉首次空闲退避。
-
-
-
-## API 参考
 
 
 

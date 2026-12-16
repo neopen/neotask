@@ -1,6 +1,6 @@
 # NeoTask v1.11.0 实施计划（单父任务依赖与执行策略）
 
-> 状态：C1–C4 已实施（2026-12-16），C5 待开发
+> 状态：C1–C5 已实施（2026-12-16），C6 待开发
 > 版本归属：v1.11.0（minor）
 > 前置版本：v1.10.0 已发布（2026-12-16；tag、PyPI wheel/sdist 与 GitHub Release 已核实）
 > 范围来源：用户 2026-12-16 确认“先细化计划再开发”；1.11 范围沿用 roadmap 七点六之二
@@ -31,6 +31,12 @@
   开关在释放时注入 `__parent_result__`，与 `restore_pending` 同一次 CAS 写入；
   不可序列化结果以 `PARENT_RESULT_INVALID` 终结子任务。幂等键只作用于首段，
   命中时沿父索引恢复整链 task_id；并发同键为 best-effort。TaskScheduler 同步转发。
+- C5 已落地（2026-12-16）：`RetryPolicy(max_retries, delay, backoff, max_delay)`
+  与 `compute_retry_delay`（fixed / linear / exponential，封顶适用于所有模式，无 jitter）；
+  `submit / submit_async / create_pending_task / submit_chain 段 / TaskScheduler.submit /
+  Engine.submit` 接入 `retry_policy`（映射或对象）；与显式 `max_retries` / `retry_delay`
+  冲突报错；`retry_backoff` / `retry_max_delay` 仅非默认值进入幂等摘要；worker 与
+  reclaimer 重试统一走退避计算。延迟/周期入口暂不接入 `retry_policy`。
 
 ## 1. 目标与非目标
 
@@ -225,6 +231,9 @@ RetryPolicy(max_retries=5, delay=2.0, backoff="exponential", max_delay=30.0)
 - 任务字段只新增 `retry_backoff / retry_max_delay`；`max_retries / retry_delay` 复用现有字段。
 - 默认 `backoff=""`（等价 linear），1.10 及以前行为不变。
 - 不引入 jitter；文档写明这是有意的确定性取舍。
+- `retry_policy` 接入即时 `submit / submit_async`、`create_pending_task`、
+  `submit_chain` 段与 `TaskScheduler.submit` / `TaskEngine.submit`；延迟、周期入口
+  v1.11 暂不提供 `retry_policy` 参数。
 
 ### 3.6 C6：`explain_task()`
 

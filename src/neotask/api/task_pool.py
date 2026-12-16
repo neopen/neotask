@@ -54,6 +54,7 @@ from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.lock.factory import LockFactory
 from neotask.models.config import LockConfig, StorageConfig, StorageType, TaskPoolConfig
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
+from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
     normalize_submission_fields,
@@ -1077,6 +1078,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """提交任务（同步）
 
@@ -1119,6 +1121,7 @@ class TaskPool:
                 executor_options=executor_options,
                 parent_trigger=parent_trigger,
                 depends_on=depends_on,
+                retry_policy=retry_policy,
             )
         )
         return result.task_id if hasattr(result, 'task_id') else result
@@ -1145,6 +1148,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """提交任务（异步）；参数语义同 :meth:`submit`。"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1174,6 +1178,7 @@ class TaskPool:
             executor_options=executor_options,
             parent_trigger=parent_trigger,
             depends_on=depends_on,
+            retry_policy=retry_policy,
         )
         return result.task_id if hasattr(result, 'task_id') else result
 
@@ -1221,7 +1226,7 @@ class TaskPool:
 
     _CHAIN_STEP_FIELDS = (
         "data", "priority", "ttl", "max_retries", "retry_delay",
-        "tags", "metadata", "executor_options",
+        "retry_policy", "tags", "metadata", "executor_options",
     )
 
     def submit_chain(
@@ -1319,6 +1324,7 @@ class TaskPool:
                 "ttl": step.get("ttl", ttl_default),
                 "max_retries": step.get("max_retries"),
                 "retry_delay": step.get("retry_delay"),
+                "retry_policy": step.get("retry_policy"),
                 "tags": step.get("tags"),
                 "metadata": step.get("metadata"),
                 "executor_options": step.get("executor_options"),
@@ -1373,6 +1379,7 @@ class TaskPool:
             parent_task_id: Optional[str] = None,
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
@@ -1391,6 +1398,7 @@ class TaskPool:
                 parent_task_id=parent_task_id,
                 parent_trigger=parent_trigger,
                 depends_on=depends_on,
+                retry_policy=retry_policy,
             )
         )
 
@@ -1412,6 +1420,7 @@ class TaskPool:
             parent_task_id: Optional[str] = None,
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1432,6 +1441,7 @@ class TaskPool:
             metadata=metadata,
             max_retries=max_retries,
             retry_delay=retry_delay,
+            retry_policy=retry_policy,
         )
         task = await self._lifecycle.create_task(
             data=data,

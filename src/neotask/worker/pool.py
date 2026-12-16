@@ -59,6 +59,7 @@ from neotask.event.bus import EventBus
 from neotask.executor.base import TaskExecutor
 from neotask.lock.watchdog import LeaseState, LockLease, LockLostError
 from neotask.models.config import GroupLimit
+from neotask.models.retry import compute_retry_delay
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
@@ -1130,7 +1131,12 @@ class WorkerPool:
                 return
 
             # 重新入队（带延迟）；系统动作可指定保留档位，其余沿用用户优先级
-            delay = retry_delay * new_retry_count
+            delay = compute_retry_delay(
+                retry_delay,
+                task.retry_backoff,
+                new_retry_count,
+                task.retry_max_delay,
+            )
             if requeue_priority is None:
                 requeued = await self._queue.push(
                     task_id, task.priority.value, delay=delay

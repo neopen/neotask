@@ -565,6 +565,7 @@ class TaskEngine:
             parent_task_id: Optional[str] = None,
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
+            retry_policy: Optional[Any] = None,
     ) -> str:
         """提交任务
 
@@ -587,6 +588,7 @@ class TaskEngine:
             parent_task_id: 父任务 ID；``parent_trigger="success"`` 时作为依赖父
             parent_trigger: 父触发方式（``none`` / ``success``，v1.11）
             depends_on: ``parent_task_id`` + ``parent_trigger="success"`` 的语法糖
+            retry_policy: 单任务重试策略（v1.11，``RetryPolicy`` 或映射）
 
         Returns:
             task_id
@@ -601,6 +603,7 @@ class TaskEngine:
             parent_task_id=parent_task_id,
             parent_trigger=parent_trigger,
             depends_on=depends_on,
+            retry_policy=retry_policy,
             group=group,
             task_type=task_type,
             batch_id=batch_id,

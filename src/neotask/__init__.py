@@ -140,6 +140,7 @@ from neotask.models.idempotency import (
     IdempotencyRecord,
 )
 from neotask.models.query import TaskQuery
+from neotask.models.retry import RetryPolicy
 
 # 模型
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
@@ -312,6 +313,7 @@ __all__ = [
     "BatchSubmitResult",
     "BatchSubmitError",
     "TaskQuery",
+    "RetryPolicy",
     "TaskErrorCode",
     "IdempotencyRecord",
     "IDEMPOTENCY_KEY_MAX_LENGTH",

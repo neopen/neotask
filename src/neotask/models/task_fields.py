@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 from neotask.common.error_codes import TaskErrorCode
 from neotask.common.exceptions import InvalidTaskFieldError
 from neotask.models.idempotency import IDEMPOTENCY_KEY_MAX_LENGTH
+from neotask.models.retry import RetryPolicy
 
 TASK_TYPE_MAX_LENGTH = 64
 BATCH_ID_MAX_LENGTH = 128
@@ -174,6 +175,24 @@ def normalize_retry_policy(
     return max_retries, retry_delay
 
 
+def _coerce_retry_policy(retry_policy: Any) -> Optional[RetryPolicy]:
+    if retry_policy is None:
+        return None
+    if isinstance(retry_policy, RetryPolicy):
+        return retry_policy
+    if not isinstance(retry_policy, Mapping):
+        raise InvalidTaskFieldError(
+            "retry_policy", "must be a RetryPolicy or a mapping"
+        )
+    allowed = {"max_retries", "delay", "backoff", "max_delay"}
+    unknown = sorted(set(retry_policy) - allowed)
+    if unknown:
+        raise InvalidTaskFieldError(
+            "retry_policy", f"unsupported keys: {unknown}"
+        )
+    return RetryPolicy(**retry_policy)
+
+
 def normalize_executor_options(
     options: Optional[Mapping[str, Any]],
 ) -> Optional[Dict[str, Any]]:
@@ -210,9 +229,38 @@ def normalize_submission_fields(
     max_retries: Optional[int] = None,
     retry_delay: Optional[float] = None,
     executor_options: Optional[Mapping[str, Any]] = None,
+    retry_policy: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """一次性归一化 v1.7 / v1.8 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
+    """一次性归一化 v1.7 / v1.8 / v1.11 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
     normalized_retries, normalized_delay = normalize_retry_policy(max_retries, retry_delay)
+    policy = _coerce_retry_policy(retry_policy)
+    retry_backoff = ""
+    retry_max_delay = None
+    if policy is not None:
+        if (
+            normalized_retries is not None
+            and policy.max_retries is not None
+            and normalized_retries != policy.max_retries
+        ):
+            raise InvalidTaskFieldError(
+                "max_retries", "conflicts with retry_policy"
+            )
+        if (
+            normalized_delay is not None
+            and policy.delay is not None
+            and normalized_delay != policy.delay
+        ):
+            raise InvalidTaskFieldError(
+                "retry_delay", "conflicts with retry_policy"
+            )
+        if normalized_retries is None:
+            normalized_retries = policy.max_retries
+        if normalized_delay is None:
+            normalized_delay = policy.delay
+        # 线性退避是既有默认行为，落库保持空串以兼容 1.10 幂等摘要
+        if policy.backoff != "linear":
+            retry_backoff = policy.backoff
+        retry_max_delay = policy.max_delay
     return {
         "task_type": _normalize_text("task_type", task_type, TASK_TYPE_MAX_LENGTH),
         "batch_id": _normalize_text("batch_id", batch_id, BATCH_ID_MAX_LENGTH),
@@ -220,6 +268,8 @@ def normalize_submission_fields(
         "metadata": normalize_metadata(metadata),
         "max_retries": normalized_retries,
         "retry_delay": normalized_delay,
+        "retry_backoff": retry_backoff,
+        "retry_max_delay": retry_max_delay,
         "executor_options": normalize_executor_options(executor_options),
     }
 

@@ -84,7 +84,8 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
   `task_type`、`batch_id`、`tags`（去重并排序）、`metadata`（键排序）、`max_retries`、
   `retry_delay`、`resume_from_checkpoint`，以及显式 `task_id`（未指定为 `null`）。
   v1.11 起 `parent_trigger` 仅在非默认值（`success`）时进入摘要；`none` 提交的摘要与
-  1.10 及以前保持一致，升级后旧幂等记录仍可命中。
+  1.10 及以前保持一致，升级后旧幂等记录仍可命中。`retry_backoff`（非空）与
+  `retry_max_delay`（非 `null`）同样仅在非默认值时进入摘要，默认 linear 摘要不变。
   摘要带版本前缀，未来调整算法时以 `v2:` 区分，不与旧摘要静默互通。
 - 同键同摘要：不创建任务、不产生事件、不重新执行，直接返回原 `task_id`。原任务可能
   已结束或已被清理，调用方用 `get_task()` 判断当前状态；原任务执行失败不影响该语义。
@@ -176,7 +177,7 @@ failed  → pending   （手动重试）
 | `max_retries` | int \| null | 单任务重试次数覆盖（v1.7）；`null` 表示继承全局配置 |
 | `retry_delay` | float \| null | 单任务重试间隔覆盖（v1.7，秒）；`null` 表示继承全局配置 |
 | `retry_backoff` | string | 重试退避方式（v1.11）：`""`（linear）/ `fixed` / `exponential` |
-| `retry_max_delay` | float \| null | 指数退避上限（v1.11，秒）；`null` 表示不封顶 |
+| `retry_max_delay` | float \| null | 重试延迟上限（v1.11，秒，适用于所有退避模式）；`null` 表示不封顶 |
 | `error_info` | object \| null | 结构化错误（v1.7），无错误为 `null`；结构见第 9 节 |
 | `checkpoint_version` | int | 最近 checkpoint 版本，`0` 表示没有 |
 | `parent_task_id` | string | 父任务 ID，无则为 `""`；`parent_trigger="success"` 时为依赖父 |
@@ -201,6 +202,15 @@ v1.11 依赖字段：`parent_trigger` 只接受 `none` / `success`；`success` �
 `parent_trigger="success"` 的语法糖，冲突参数抛 `InvalidTaskFieldError`。父任务未终态
 时子任务只落库不入队（`restore_pending=false`），父成功后再释放；父失败/取消/缺失
 按第 13 节错误码处理。
+
+v1.11 重试策略：`retry_policy` 接受 `RetryPolicy` 或映射
+`{max_retries, delay, backoff, max_delay}`；`backoff` 仅接受 `fixed / linear /
+exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延迟分别为
+`delay`、`delay * attempt`、`delay * 2^(attempt-1)`，`max_delay` 对所有模式封顶；
+不引入 jitter。`retry_policy` 与显式 `max_retries` / `retry_delay` 同时给出且不一致时抛
+`InvalidTaskFieldError`。默认 `linear` 落库为 `retry_backoff=""` 以保持 1.10 行为与摘要
+兼容。v1.11 中 `retry_policy` 接入即时提交、`create_pending_task`、`submit_chain` 段与
+`TaskScheduler.submit` / `TaskEngine.submit`，延迟与周期入口不提供该参数。
 
 内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
 锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验

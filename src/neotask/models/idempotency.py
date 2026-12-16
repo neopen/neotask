@@ -59,6 +59,8 @@ def build_submit_payload(
     task_id: Optional[str] = None,
     executor_options: Optional[Mapping[str, Any]] = None,
     parent_trigger: Optional[str] = None,
+    retry_backoff: Optional[str] = None,
+    retry_max_delay: Optional[float] = None,
 ) -> Dict[str, Any]:
     """幂等摘要的规范载荷（契约第 4.1 节）。
 
@@ -86,6 +88,10 @@ def build_submit_payload(
     # 升级后旧幂等记录仍可命中。
     if parent_trigger and parent_trigger != "none":
         payload["parent_trigger"] = parent_trigger
+    if retry_backoff:
+        payload["retry_backoff"] = retry_backoff
+    if retry_max_delay is not None:
+        payload["retry_max_delay"] = float(retry_max_delay)
     return payload
 
 

@@ -36,6 +36,7 @@ from neotask.models.idempotency import (
     build_request_digest,
     build_submit_payload,
 )
+from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
     normalize_submission_fields,
@@ -117,6 +118,7 @@ class TaskDispatcher:
         idempotency_key: Optional[str] = None,
         idempotency_ttl: int = 86400,
         executor_options: Optional[Mapping[str, Any]] = None,
+        retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """分发任务
 
@@ -139,6 +141,7 @@ class TaskDispatcher:
             metadata: 业务元数据（v1.7，JSON 对象，序列化 ≤16 KiB）
             max_retries: 单任务重试次数覆盖（v1.7）
             retry_delay: 单任务重试间隔覆盖（v1.7，秒）
+            retry_policy: 单任务重试策略（v1.11，``RetryPolicy`` 或映射）
             idempotency_key: 幂等键（v1.7，1..255 字符）；命中同参数提交时
                 直接返回原任务 ID，不重复创建
             idempotency_ttl: 幂等记录存活时间（秒，默认 86400）
@@ -161,6 +164,7 @@ class TaskDispatcher:
             max_retries=max_retries,
             retry_delay=retry_delay,
             executor_options=executor_options,
+            retry_policy=retry_policy,
         )
         idempotency_key = validate_idempotency_key(idempotency_key)
 
@@ -357,6 +361,8 @@ class TaskDispatcher:
             resume_from_checkpoint=resume_from_checkpoint,
             task_id=task_id,
             executor_options=fields["executor_options"],
+            retry_backoff=fields["retry_backoff"],
+            retry_max_delay=fields["retry_max_delay"],
         ))
         expires_at = time.time() + max(0, int(idempotency_ttl))
 
@@ -464,6 +470,8 @@ class TaskDispatcher:
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
                 retry_delay=task.retry_delay,
+                retry_backoff=task.retry_backoff,
+                retry_max_delay=task.retry_max_delay,
                 executor_options=(
                     dict(task.executor_options)
                     if task.executor_options else None
@@ -487,6 +495,8 @@ class TaskDispatcher:
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
                 retry_delay=task.retry_delay,
+                retry_backoff=task.retry_backoff,
+                retry_max_delay=task.retry_max_delay,
                 executor_options=(
                     dict(task.executor_options)
                     if task.executor_options else None

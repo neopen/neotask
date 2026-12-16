@@ -32,6 +32,7 @@ from neotask.common.exceptions import InvalidTaskFieldError, UnknownGroupError
 from neotask.common.logger import debug, warning
 from neotask.event.bus import EventBus
 from neotask.models.config import SchedulerConfig, StorageType
+from neotask.models.retry import RetryPolicy
 from neotask.models.schedule import PeriodicTask
 from neotask.models.task import TaskPriority, TaskStatus
 from neotask.models.task_fields import resolve_group_alias
@@ -1142,6 +1143,7 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """提交即时任务
 
@@ -1169,6 +1171,7 @@ class TaskScheduler:
             resume_from_checkpoint=resume_from_checkpoint,
             group=group, rate_limit_key=rate_limit_key,
             parent_trigger=parent_trigger, depends_on=depends_on,
+            retry_policy=retry_policy,
         )
 
     async def submit_async(
@@ -1184,6 +1187,7 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """提交即时任务（异步版本）"""
         return await self._pool.submit_async(
@@ -1192,6 +1196,7 @@ class TaskScheduler:
             resume_from_checkpoint=resume_from_checkpoint,
             group=group, rate_limit_key=rate_limit_key,
             parent_trigger=parent_trigger, depends_on=depends_on,
+            retry_policy=retry_policy,
         )
 
     def submit_chain(

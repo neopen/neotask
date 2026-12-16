@@ -23,9 +23,9 @@
 
 
 
-> - 🚀 **Lightweight & Async**: Pure Python task queue manager designed for time-consuming jobs (AI generation, video processing, data scraping, etc.)  
-> - 📦 **No External Services**: No extra deployment required (no Redis/PostgreSQL needed). and distributed multi-node environment requires Redis support  
-> - ⏰ **Flexible Scheduling**: Native support for scheduled, periodic (cron-like), and delayed tasks  
+> - 🚀 **Lightweight & Async**: Pure Python task queue manager designed for time-consuming jobs (AI generation, video processing, data scraping, etc.)
+> - 📦 **No External Services**: No extra deployment required (no Redis/PostgreSQL needed). and distributed multi-node environment requires Redis support
+> - ⏰ **Flexible Scheduling**: Native support for scheduled, periodic (cron-like), and delayed tasks
 > - ⚡ **Quick Integration**: `pip install neotask` + few lines of configuration
 
 
@@ -91,83 +91,104 @@
 ## Architecture & Evolution
 
 ```mermaid
-graph TB
-    subgraph User["User Application Layer"]
-        APP[User Code]
+flowchart TB
+    subgraph HOST["Host / Agent Process"]
+        AGENT["Agent / Workflow Host"]
+        HTTP["FastAPI / HTTP Entry"]
+        CONSOLE["Web Console / CLI"]
     end
 
-    subgraph NeoTask["NeoTask Core"]
-        TP[TaskPool<br/>Immediate Task Entry]
-        TS[TaskScheduler<br/>Scheduled Task Entry]
-
-        subgraph Core["Shared Core Components"]
-            LM[LifecycleManager<br/>Task Lifecycle Management<br/>incl. parent/child fields, custom failure reason]
-            QS[QueueScheduler<br/>Priority + Delayed Queue]
-            WP[WorkerPool<br/>Worker Pool / Concurrency Control]
-            FM[FutureManager<br/>Async Wait / Result Callback]
-        end
-
-        subgraph Delivered["v1.1 Local Capability Components (Delivered)"]
-            CK[CheckpointRepository<br/>Checkpoint & Resume]
-            CT[CostRecorder<br/>Cost & Duration Reporting]
-            CS["MemoryContextStore<br/>Local Context (Memory only)"]
-        end
-
-        subgraph Internal["Internal Components"]
-            EB[EventBus<br/>Event Bus]
-            MC[MetricsCollector<br/>In-memory Metrics Aggregation]
-            LF[LockFactory<br/>Distributed Lock]
-        end
-
-        EX[TaskExecutor<br/>User Business Logic]
+    subgraph SDK["NeoTask 1.x SDK"]
+        TP["TaskPool<br/>immediate submit / wait"]
+        TS["TaskScheduler<br/>delay / interval / cron"]
+        TE["TaskEngine<br/>async-only entry"]
+        TD["TaskDispatcher"]
+        GATE["GroupGate<br/>group_limits / rate_limit_key"]
+        LM["LifecycleManager<br/>state machine / TTL cleanup"]
+        QS["QueueScheduler<br/>priority + delayed queue"]
+        WP["WorkerPool<br/>prefetch / supervisor / backoff"]
+        PS["ProcessSupervisor<br/>neotask worker"]
+        EX["Executors<br/>async / thread / process / custom"]
+        CTX["Execution Context<br/>current_task / progress / checkpoint / cost / signal"]
     end
 
-    subgraph Storage["Storage Layer"]
-        MEM[MemoryStorage]
-        SQLITE[(SQLiteStorage)]
-        REDIS[(RedisStorage)]
+    subgraph REL["Reliability & Events"]
+        EB["EventBus<br/>lifecycle + progress"]
+        DE["DurableEventDispatcher<br/>offsets / retry / dead letters"]
+        DLQ["Event dead-letter store"]
+        LK["Task locks<br/>WatchDog / fencing"]
+        REC["Heartbeat / Reclaimer / Retry"]
     end
 
-    APP -->|Immediate Task| TP
-    APP -->|Scheduled Task| TS
-    TS -->|Delegates| TP
-    TP --> LM
-    TP --> QS
-    TP --> WP
-    TP --> FM
+    subgraph OPS["Local Operations"]
+        MET["get_metrics() / snapshot() / Prometheus"]
+        WEB["Web UI<br/>tasks + /deadletters"]
+        CLI["neotask cluster status<br/>diagnose / storage compact"]
+    end
 
+    subgraph STORE["Storage Layer"]
+        MEM["Memory"]
+        SQL["SQLite<br/>tasks / queue / events / checkpoints"]
+        RED["Redis<br/>shared queue / locks / heartbeat"]
+    end
+
+    subgraph EXT["Optional / Out of Core"]
+        NF["NeoFlow 2.0<br/>DAG control plane"]:::external
+        SBX["neotask-sandbox<br/>companion 1.x"]:::external
+    end
+
+    AGENT --> TP
+    AGENT --> TS
+    HTTP --> TP
+    CONSOLE --> WEB
+    CONSOLE --> CLI
+    TS --> TP
+    TP --> TD
+    TS --> TD
+    TE --> TD
+    TD --> GATE
+    TD --> LM
+    TD --> QS
+    GATE --> WP
+    QS --> WP
     WP --> EX
-    WP --> EB
-    WP --> MC
-    WP --> LF
-    WP -.->|v1.1 delivered| CK
-    WP -.->|v1.1 delivered| CT
-    WP -.->|v1.1 delivered| CS
-
+    WP --> CTX
+    PS -. "spawns" .-> TP
+    PS -. "spawns" .-> TS
+    LM --> EB
+    LM -. "same transaction" .-> DE
+    DE --> DLQ
+    WP --> LK
+    WP --> REC
+    TP --> MET
+    TP --> WEB
+    CLI --> RED
     LM --> MEM
-    LM --> SQLITE
-    LM --> REDIS
-
+    LM --> SQL
+    LM --> RED
     QS --> MEM
-    QS --> SQLITE
-    QS --> REDIS
+    QS --> SQL
+    QS --> RED
+    DE --> MEM
+    DE --> SQL
+    DE --> RED
+    LK --> RED
+    REC --> RED
+    EX -. "executor entry-point" .-> SBX
+    TP -. "execution-plane integration" .-> NF
 
-    CK -.-> MEM
-    CK -.-> SQLITE
-    CK -.-> REDIS
-
-    CS -.->|in-memory only, not persisted| MEM
-
-    MC -.->|in-memory only, not persisted| MEM
-
-    LF --> REDIS
+    classDef external fill:#f6f6f6,stroke:#999,stroke-dasharray: 5 3;
 ```
+
+> Solid arrows are in-process/required paths; dashed arrows are optional, delegated or external boundaries.
+> The storage layer persists tasks, queues, durable events and checkpoints; `snapshot()` and the local operations
+> surfaces are read-only views over the same runtime state.
 
 **Development Roadmap**
 
-> **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (e.g. NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event).
->
-> v2.0 (NeoFlow execution-plane integration) : built-in DAG, dynamic routing and a plugin system remain out of scope. The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry and read-only durable-event views, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md).
+**Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event). v2.0 (NeoFlow execution-plane integration) : built-in DAG, dynamic routing and a plugin system remain out of scope.
+
+> The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry and read-only durable-event views, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [API reference](https://task.helpenx.com/en/docs/latest/api-reference/).
 
 ```mermaid
 timeline
@@ -274,7 +295,8 @@ timeline
                      : Public Execution API
 ```
 
-The optional companion `neotask-sandbox` has an independent version line, starts on demand, and does not consume a core minor.
+> The optional companion `neotask-sandbox` has an independent version line, starts on demand, and does not consume a core minor.
+>
 
 ------
 
@@ -372,8 +394,7 @@ result = pool.wait_for_result(task_id)
 
 ### Reporting Task Progress
 
-Call `report_progress()` inside an async executor (or `report_progress_sync()` in a
-thread executor) to publish progress updates; subscribe with `pool.on_progress()`:
+Call `report_progress()` inside an async executor (or `report_progress_sync()` in athread executor) to publish progress updates; subscribe with `pool.on_progress()`:
 
 ```python
 from neotask import TaskPool, report_progress
@@ -394,14 +415,11 @@ task_id = pool.submit({})
 pool.wait_for_result(task_id)
 ```
 
-Progress is also persisted on the task record (`get_task(task_id)["progress"]`) and
-set to `1.0` when the task succeeds. Reporting outside a task execution context is
-a safe no-op (returns `False`).
+Progress is also persisted on the task record (`get_task(task_id)["progress"]`) and set to `1.0` when the task succeeds. Reporting outside a task execution context is a safe no-op (returns `False`).
 
 ### Agent Embedding (v1.10)
 
-Handlers can read the current task context and publish staged progress; hosts can use
-`snapshot()` for stable display data:
+Handlers can read the current task context and publish staged progress; hosts can use `snapshot()` for stable display data:
 
 ```python
 from neotask import TaskPool, TaskPoolConfig, current_task, report_progress
@@ -422,7 +440,7 @@ async def main():
 - use `*_async` in async endpoints and the sync `wait_for_result` in ordinary threads; do not call sync APIs from the pool loop;
 - `ProcessExecutor` does not propagate ContextVar across processes, so `current_task()` returns `None` there.
 
-See [docs/agent-embedding.md](docs/agent-embedding.md) for FastAPI/LangGraph recipes, sync/async boundaries, TTL/purge, dead-letter UI and user-owned containerization.
+See [Agent embedding guide](https://task.helpenx.com/en/docs/latest/agent-embedding/) for FastAPI/LangGraph recipes, sync/async boundaries, TTL/purge, dead-letter UI and user-owned containerization.
 Runnable examples: `examples/30_fastapi_embed.py`, `31_agent_chain.py`, `32_progress_steps.py`.
 
 Operations:
@@ -431,6 +449,8 @@ Operations:
 neotask cluster status --redis-url redis://127.0.0.1:6379/2
 neotask storage compact --sqlite-path data/tasks.db --vacuum
 ```
+
+See [operations and diagnostics](https://task.helpenx.com/en/docs/latest/operations/) for cluster status fields, dead-letter views, compact, worker status and diagnostics bundles.
 
 ### Reliable Durable Events (v1.6, opt-in)
 
@@ -466,10 +486,10 @@ neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
 ```
 
 Events outlive task rows and are pruned by their own retention policy; capacity rejections raise `EventStoreFullError` instead of silently dropping events, and dead letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See
-[docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md).
+[Reliable durable events](https://task.helpenx.com/en/docs/latest/event-store/).
 
 v1.9 adds reserved system-internal priority, event/lock/dead-letter operations surfaces, diagnostics, logical backup/migration (`neotask backup|restore|migrate`), and single-host multi-process deployment.
-See [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) and [docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md).
+See [Roadmap](https://task.helpenx.com/en/docs/latest/roadmap/) and [Single-host multiprocess deployment](https://task.helpenx.com/en/docs/latest/deployment/).
 
 ### Quick Performance Check
 
@@ -757,7 +777,8 @@ Thanks to all contributors and the open source community for their support.
 ## Contact
 
 - GitHub：https://github.com/neopen/neotask
-- Email：neopen.dev@gmail.com
+- Website：https://task.helpenx.com/en/
 - Docs：https://task.helpenx.com/en/docs/latest/
+- Email：neopen.dev@gmail.com
 - Blog: https://pengline.cn/
 - HelpenX: https://helpenx.com/

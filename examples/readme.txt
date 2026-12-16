@@ -38,11 +38,15 @@ NeoTask 示例索引（examples/）
 30_fastapi_embed.py         FastAPI 嵌入    v1.10 async 端点与同步线程端点、snapshot、current_task、阶段进度（需 .[ui]）
 31_agent_chain.py           智能体任务链    v1.10 wait_for_result 串联生成→审核→发布（best-effort，非持久 DAG）
 32_progress_steps.py        进度子步骤      v1.10 report_progress(step/total_steps) 与 task.progress 事件
+33_dependency_chain.py      依赖与任务链    v1.11 depends_on、submit_chain、父结果注入与 explain_task 阻塞说明
+34_retry_policy.py          重试策略        v1.11 RetryPolicy 指数退避封顶、冲突校验与 explain_task 重试说明
 99_all_features.py       完整演示        即时+优先级+批量+事件+进度+统计+定时（约 7 秒）
 
 说明：
 - 示例默认使用 memory 存储；需要持久化时参考 11_sqlite_persistence.py。
 - 周期/Cron 任务在 memory 模式下重启会丢失，生产环境请使用 sqlite 或 redis。
 - 延时任务按截止时间提升、入队事件即时唤醒 Worker，触发开销通常在几十毫秒内（精度对比见 15_low_jitter_delay.py）。
+- 任务依赖是单父、同存储的线性原语（见 33_dependency_chain.py）：子任务阻塞期间仍为 PENDING，
+  用 explain_task() 查看 blocked/父状态；不是 DAG，多父扇入与跨节点依赖归 2.0 / 伴随包。
 - 存储迁移/备份/恢复使用 neotask backup / restore / migrate（随包发布）；仓库内 scripts/storage_*.py
   为兼容入口。memory → SQLite/Redis 需在源进程内调用 scripts/migrate_memory_*.py 的函数。

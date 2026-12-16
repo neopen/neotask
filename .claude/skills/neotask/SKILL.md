@@ -9,7 +9,7 @@ description: 轻量级 Python 异步任务队列管理器 — 帮助用户编写
 
 NeoTask 是一个纯 Python 实现的轻量级异步任务队列调度系统。无需部署 Redis/PostgreSQL 等外部服务（基础依赖仅 aiosqlite、croniter），最低支持 Python 3.10。适用于 AI 生成任务、文件处理、定时报表、延迟通知等场景。
 
-**版本**: 1.0.5 | **作者**: neopen | **许可证**: Apache-2.0
+**版本**: 1.11.0 | **作者**: neopen | **许可证**: Apache-2.0
 
 ## 核心入口
 
@@ -162,6 +162,50 @@ pool.pause()           # 暂停处理新任务
 pool.resume()          # 恢复处理
 pool.clear_queue()     # 清空队列
 ```
+
+### 任务依赖与执行策略（v1.11）
+
+```python
+from neotask import RetryPolicy, TaskPool, TaskPoolConfig
+
+async def stage(data):
+    previous = data.get("__parent_result__")
+    return {"stage": data["stage"], "previous": previous}
+
+with TaskPool(stage, TaskPoolConfig.memory()) as pool:
+    # 单父依赖：父成功后才释放子任务；阻塞期间子任务为 PENDING 且未入队
+    parent_id = pool.submit({"stage": "fetch"})
+    child_id = pool.submit({"stage": "transform"}, depends_on=parent_id)
+
+    # 链式提交 + 父结果注入 + 每段独立重试策略
+    task_ids = pool.submit_chain(
+        [
+            {"data": {"stage": "draft"}},
+            {
+                "data": {"stage": "review"},
+                "retry_policy": RetryPolicy(
+                    max_retries=3, delay=1.0, backoff="exponential", max_delay=10.0
+                ),
+            },
+            {"data": {"stage": "publish"}},
+        ],
+        inject_parent_result=True,
+        idempotency_key="agent-run-42",
+    )
+
+    # 解释任务：稳定 schema v1（不含 data/result）
+    info = pool.explain_task(task_ids[1])
+    # {schema_version, task_id, status, priority, node_id, queue, dependency,
+    #  retry, last_error, suggestions}
+
+    # 仅 PENDING、用户优先级 0–3；best-effort 重排队列，不抢占 RUNNING
+    pool.update_priority(task_ids[0], 1)
+```
+
+- `depends_on=parent_id` 等价于 `parent_task_id=parent_id, parent_trigger="success"`；父失败/取消/缺失以 `PARENT_FAILED / PARENT_CANCELLED / PARENT_MISSING` 传播，父结果通过保留键 `data["__parent_result__"]` 注入（业务不要占用 `__inject_parent_result__` / `__parent_result__`）。
+- `RetryPolicy(max_retries, delay, backoff, max_delay)`：`fixed` = delay，`linear` = delay * attempt（默认，兼容旧行为），`exponential` = delay * 2^(attempt-1)，全部受 `max_delay` 封顶；无 jitter；与显式 `max_retries`/`retry_delay` 冲突抛 `InvalidTaskFieldError`。
+- 单父、线性、同存储：单机多进程 Redis 可用，不保证跨主机；Memory 仅进程内，SQLite 单写入者；不是 DAG。延迟/周期入口不接受依赖与 `retry_policy`，周期任务实例不可作为依赖父。
+- 阻塞子任务仍计入 `PENDING`，用 `explain_task(task_id)["dependency"]["blocked"]` 判断。
 
 ### 统计与监控
 
@@ -571,6 +615,7 @@ server.stop()
 - 内存模式最大并发：1000
 - 超时范围：1-3600 秒
 - 优先级范围：0-3（0 最高，3 最低；v1.9 系统保留带不对用户开放）
+- 任务依赖：单父、线性、同存储；不提供多父扇入 / 条件边 / 跨节点 DAG
 - 最大延迟：30 天
 
 ## 向用户询问

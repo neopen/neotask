@@ -804,6 +804,8 @@ terminal commit → outbox → publish → target ack → mark acked
 - [ ] 忽略不认识的字段；只在 `schema_version` 提升时调整解析。
 - [ ] 区分「业务失败（`failure_reason` 非空）」与「系统异常重试中」；`waiting_timeout` 是等待超时，不是业务失败。
 - [ ] 把 `waiting` 视为非终态：未识别时跳过，不重新入队、不回收、不按成功/失败统计。
+- [ ] 阻塞的依赖子任务仍是 `PENDING` 且不在队列中；以 `explain_task()["dependency"]["blocked"]` 或父状态判断，不要假设新增状态。
+- [ ] 重试策略读取任务字段 `retry_backoff / retry_max_delay`（空退避等价 linear，无 jitter）；`update_priority` 仅针对 `PENDING` 且为 best-effort 重排。
 - [ ] 不依赖 Blackboard 传递跨服务数据（它只在单进程内有效）。
 - [ ] 恢复任务时尊重 `task.data["__checkpoint__"]`、`task.data["__signal__"]` 与 `task.data["__parent_result__"]` 等保留键。
 - [ ] 时间解析同时兼容带时区的 ISO 8601 与 epoch 秒两种形态。

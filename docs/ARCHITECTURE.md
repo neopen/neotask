@@ -260,6 +260,21 @@ graph LR
 NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；宿主应用自行容器化，配方见
 [agent-embedding.md](./agent-embedding.md)。
 
+### 任务依赖与执行策略（v1.11）
+
+| 阶段 | 组件 | 行为 |
+| :--- | :--- | :--- |
+| 提交校验 | `TaskDispatcher` / `task_fields.resolve_parent_trigger` | `depends_on=parent_id` 等价 `parent_task_id + parent_trigger="success"`；父不存在抛 `PARENT_NOT_FOUND`，父已失败/取消抛 `PARENT_NOT_SUCCESS`，父成功则正常入队 |
+| 阻塞创建 | `TaskDispatcher` → `LifecycleManager.create_task` | 父未终态时子任务以 `PENDING` + `restore_pending=False` 落库且**不入队**；不新增状态，启动恢复不会误入队 |
+| 成功释放 | `LifecycleManager.complete_task` → `DependencyManager.release_children` | 先 `prepare_dependency_release`（CAS 置 `restore_pending=True`，可选注入 `data["__parent_result__"]`），再 `enqueue_pending_task`；快路径失败由启动 `reconcile()` 补处理 |
+| 失败传播 | `fail_task` / `cancel_task` → `propagate_children` | 父 `FAILED` → 子 `PARENT_FAILED`；父 `CANCELLED` → 子 `PARENT_CANCELLED`；父缺失 → `PARENT_MISSING`；`retryable=False`，沿父子关系级联 |
+| 启动补偿与清理保护 | `DependencyManager.reconcile` / `_dependency_cleanup_gate` | 启动时处理父已成功未释放、父已失败未传播与父缺失；终态清理前先 reconcile，仍有未收口阻塞子任务时跳过删除父任务 |
+| 链式提交 | `TaskPool.submit_chain` | 首段可依赖外部父，后续段依次 `depends_on` 前一段；`inject_parent_result=True` 通过保留键 `__inject_parent_result__` 在释放时注入父结果；不可序列化以 `PARENT_RESULT_INVALID` 终结子任务；幂等键只作用于首段，命中沿父索引恢复整链 |
+| 重试策略 | `models/retry.py:RetryPolicy` / `compute_retry_delay` | `fixed / linear / exponential`，`max_delay` 所有模式封顶，无 jitter；默认 linear 兼容 1.10；worker 与 reclaimer 统一使用 |
+| 解释与重排 | `core/explain.py` / `QueueScheduler.queue_state` / `QueueRepository.reprioritize` | `explain_task` 基于 queue/dependency/retry/last_error 生成确定性建议；`update_priority` 先 CAS 更新 `PENDING` 字段，再更新即时/延迟队列优先级（失败不回滚） |
+
+边界：单父、线性、同存储；单机多进程（共享 Redis）释放与传播通过存储自然生效，不保证跨主机；Memory 仅进程内，SQLite 单写入者。阻塞子任务在统计中仍计入 `PENDING`，业务/运维应结合 `explain_task()["dependency"]["blocked"]` 或 Web 详情判断。延迟、周期与批量入口不接受依赖或 `retry_policy`；完整 DAG / 多父扇入 / 跨节点依赖归 2.0 / NeoFlow。
+
 ## 快速上手
 
 ### 安装
@@ -442,6 +457,9 @@ result = pool.wait_for_result(task_id)
 | `cancel(task_id)`                                           | 取消任务                   |
 | `delete(task_id)`                                           | 删除任务                   |
 | `retry(task_id, delay=0)`                                   | 重试失败的任务             |
+| `submit_chain(steps, parent_task_id=None, inject_parent_result=False)` | 顺序提交单父依赖链（v1.11） |
+| `explain_task(task_id)`                                     | 只读任务解释 schema v1（v1.11） |
+| `update_priority(task_id, priority)`                        | 修改 PENDING 任务优先级 0–3（v1.11） |
 | `signal(task_id, payload=None)`                             | 唤醒 waiting 任务（先到先得） |
 | `signal_async(task_id, payload=None)`                       | 异步唤醒 waiting 任务      |
 | `cleanup_expired_waiting()`                                 | 立即处理等待超时任务       |
@@ -478,6 +496,7 @@ result = pool.wait_for_result(task_id)
 | `get_result(task_id)`                                        | 获取任务结果        |
 | `cancel(task_id)`                                            | 取消任务            |
 | `signal(task_id, payload=None)`                              | 唤醒 waiting 任务   |
+| `explain_task(task_id)` / `update_priority(task_id, priority)` | 委托 TaskPool 的任务解释与优先级调整（v1.11） |
 | `list_tasks(status=None, limit=100, offset=0)`               | 按状态列出任务      |
 | `get_stats()`                                                | 获取实时统计        |
 | `get_metrics()`                                              | 获取轻量监控快照    |
@@ -626,7 +645,7 @@ config = SchedulerConfig(
 ## 版本与展望
 
 
-### 当前能力（v1.4.0）
+### 当前能力（截至 v1.11.0）
 
 - ✅ 即时任务队列（优先级、并发控制、批量提交）
 - ✅ 内存/SQLite/Redis 存储；周期任务持久化与跨重启恢复
@@ -642,6 +661,7 @@ config = SchedulerConfig(
 - ✅ Prometheus 导出器 `MetricsExporter` 与 `neotask[metrics]` extra（v1.4）
 - ✅ 停机 / 崩溃恢复行为矩阵与“未入队 pending”指标（v1.4）
 - ✅ 可选 Web UI（`pip install neotask[ui]`）
+- ✅ 单父任务依赖与链式提交、重试策略、任务解释与 PENDING 优先级调整（v1.11）
 
 ### 发展路线图
 

@@ -19,6 +19,8 @@ pip install "neotask[redis]"     # Redis 队列/锁/多进程
 - [examples/30_fastapi_embed.py](../examples/30_fastapi_embed.py)
 - [examples/31_agent_chain.py](../examples/31_agent_chain.py)
 - [examples/32_progress_steps.py](../examples/32_progress_steps.py)
+- [examples/33_dependency_chain.py](../examples/33_dependency_chain.py)（v1.11）
+- [examples/34_retry_policy.py](../examples/34_retry_policy.py)（v1.11）
 
 ## 2. 同步与异步等待
 
@@ -189,7 +191,39 @@ async def agent_node(state: dict) -> dict:
 ```
 
 LangGraph 不是 NeoTask 的依赖；这里只给适配 recipe，不新增安装要求。需要持久任务链时，
-1.11 将提供单父 `parent_trigger` 依赖；完整 DAG 请使用 NeoFlow 2.0 或伴随包。
+使用 1.11 的单父 `depends_on` / `submit_chain`（见下）；完整 DAG 请使用 NeoFlow 2.0
+或伴随包。
+
+### 持久任务链（v1.11）
+
+```python
+from neotask import RetryPolicy, TaskPool, TaskPoolConfig
+
+async def stage(data):
+    previous = data.get("__parent_result__")
+    return {"stage": data["stage"], "previous": previous}
+
+with TaskPool(stage, TaskPoolConfig.sqlite("agents.db")) as pool:
+    task_ids = pool.submit_chain(
+        [
+            {"data": {"stage": "draft", "prompt": "..."}},
+            {
+                "data": {"stage": "review"},
+                "retry_policy": RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=10),
+            },
+            {"data": {"stage": "publish"}},
+        ],
+        inject_parent_result=True,
+        idempotency_key="agent-run-42",
+    )
+    result = await pool.wait_for_result_async(task_ids[-1], timeout=120)
+    print(pool.explain_task(task_ids[-1]))
+```
+
+链式结果通过保留键 `data["__parent_result__"]` 传给下一段；子任务在父成功前保持 `PENDING`
+且不入队（`explain_task()` 中 `dependency.blocked=true`）。这是单父、线性、同存储依赖：
+单机多进程共享 Redis 可用，不保证跨主机；Memory 仅进程内，SQLite 单写入者；不是 DAG，
+多父扇入与动态路由仍归 2.0 / 伴随包。
 
 ## 11. 宿主应用容器化配方
 

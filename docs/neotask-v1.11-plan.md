@@ -1,6 +1,6 @@
 # NeoTask v1.11.0 实施计划（单父任务依赖与执行策略）
 
-> 状态：C1–C7 已实施（2026-12-16），C8 待开发
+> 状态：C1–C8 已完成（2026-12-16），待全量测试与发布验证
 > 版本归属：v1.11.0（minor）
 > 前置版本：v1.10.0 已发布（2026-12-16；tag、PyPI wheel/sdist 与 GitHub Release 已核实）
 > 范围来源：用户 2026-12-16 确认“先细化计划再开发”；1.11 范围沿用 roadmap 七点六之二
@@ -48,6 +48,10 @@
   Redis Lua 即时队列 ZADD / 延迟队列 HSET 优先级哈希；延迟队列（含 Memory 内部
   延迟队列）同步更新提升优先级；队列失败不回滚字段；阻塞/未入队仅更新字段；
   TaskScheduler 同步转发。契约见第 7.4 节。
+- C8 已完成（2026-12-16）：新增示例 `examples/33_dependency_chain.py`、
+  `examples/34_retry_policy.py` 与索引；README 中英文补充 v1.11 能力/示例/单节点边界；
+  AGENTS/CLAUDE/ARCHITECTURE/agent-embedding/skills 同步依赖数据流、重试策略、解释与
+  优先级说明；执行契约检查清单与路线图状态更新。
 
 ## 1. 目标与非目标
 

@@ -11,6 +11,8 @@ Helps Claude write, explain, and debug code that uses the `neotask` library. Cov
 - Configuration patterns and storage backend selection
 - Event callbacks and monitoring setup
 - Error handling and retry strategies
+- Single-parent task dependencies, chained submission, retry policies (`RetryPolicy`),
+  task explanations (`explain_task`) and `PENDING`-only priority updates (v1.11)
 
 ## When this skill triggers
 

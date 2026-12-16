@@ -231,8 +231,7 @@ class TestReleaseSafety:
         assert child.restore_pending is True
         assert await pool._queue_scheduler.size() == 1
 
-    async def test_reconcile_skips_failed_parent(self, pool):
-        """C2 只释放成功父；失败传播留给 C3，不能误放行"""
+    async def test_reconcile_propagates_failed_parent(self, pool):
         parent_id = pool.submit({"step": "parent"})
         child_id = pool.create_pending_task(
             {"step": "child"}, depends_on=parent_id
@@ -243,11 +242,12 @@ class TestReleaseSafety:
         parent.completed_at = datetime.now(timezone.utc)
         await pool._lifecycle._task_repo.save(parent)
 
-        released = await pool._dependency_manager.reconcile()
+        handled = await pool._dependency_manager.reconcile()
 
-        assert released == 0
+        assert handled == 1
         child = await pool._lifecycle.get_task(child_id, refresh=True)
-        assert child.restore_pending is False
+        assert child.status == TaskStatus.FAILED
+        assert child.error_info["code"] == "PARENT_FAILED"
         assert await pool._queue_scheduler.size() == 1  # 只有父任务
 
     async def test_release_skips_cancelled_child(self, pool):

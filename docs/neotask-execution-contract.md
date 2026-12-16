@@ -317,7 +317,7 @@ v1.11 依赖字段：`parent_trigger` 只接受 `none` / `success`；`success` �
 | `task.started` | `{node_id}` |
 | `task.completed` | 执行结果对象；上报过成本时为 `{result, cost}` |
 | `task.failed` | `{error, error_info, old_status, reason, cost}`；`reason` 为业务失败原因或 `null`，`cost` 为成本或 `null`，`error_info` 为结构化错误（v1.7）或 `null` |
-| `task.cancelled` | `{old_status}` |
+| `task.cancelled` | `{old_status, error_info?}`；v1.11 起依赖传播取消附带 `error_info`（`PARENT_CANCELLED`），普通取消省略该键 |
 | `task.waiting` | `{old_status, signal, timeout_at}`；`timeout_at` 为等待到期时刻（epoch 秒）或 `null`（v1.3） |
 | `task.signal_received` | `{signal, payload}`；`payload` 为 `signal` 调用传入的任意 JSON 值（v1.3） |
 | `task.signal_reverted` | `{old_status: "pending"}`；唤醒后重新入队失败、任务回退到 `waiting` 时发布（v1.3） |

@@ -1952,13 +1952,7 @@ class TaskLifecycleManager:
 
         await self._emit_event(EventType.COMPLETED, task_id, event_data)
 
-        if self._dependency_manager is not None:
-            try:
-                await self._dependency_manager.release_children(task_id)
-            except Exception as exc:  # 释放失败不回滚父任务终态
-                warning(
-                    f"Failed to release dependent tasks for {task_id}: {exc}"
-                )
+        await self._notify_dependents(task_id, TaskStatus.SUCCESS)
 
         if is_debug_enabled():
             debug(f"Task {task_id} completed successfully")
@@ -2074,11 +2068,28 @@ class TaskLifecycleManager:
             event_data,
         )
 
+        await self._notify_dependents(task_id, TaskStatus.FAILED)
         return True
 
+    async def _notify_dependents(
+            self, task_id: str, status: TaskStatus
+    ) -> None:
+        """父终态后释放或传播依赖；失败不回滚父任务终态。"""
+        if self._dependency_manager is None:
+            return
+        try:
+            await self._dependency_manager.on_parent_terminal(task_id, status)
+        except Exception as exc:
+            warning(
+                f"Failed to handle dependent tasks for {task_id}: {exc}"
+            )
 
-    async def cancel_task(self, task_id: str) -> bool:
-        """取消任务"""
+    async def cancel_task(
+            self,
+            task_id: str,
+            error_info: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """取消任务；``error_info`` 用于依赖传播等系统取消原因。"""
         task = await self.get_task(task_id)
         if not task:
             return False
@@ -2095,13 +2106,19 @@ class TaskLifecycleManager:
         expected = await self._running_origin(task_id, old_status)
         shadow = self._shadow_task(task, deepcopy_data=False)
         shadow.cancel()
-        event_data = {"old_status": old_status.value}
+        fields = [
+            "status", "node_id", "started_at", "queue_wait_ms",
+            "completed_at", "duration_ms",
+        ]
+        if error_info is not None:
+            shadow.error_info = dict(error_info)
+            fields.append("error_info")
+        event_data: Dict[str, Any] = {"old_status": old_status.value}
+        if error_info is not None:
+            event_data["error_info"] = dict(error_info)
         if not await self._task_repo.save_fields_if_status(
                 shadow,
-                (
-                    "status", "node_id", "started_at", "queue_wait_ms",
-                    "completed_at", "duration_ms",
-                ),
+                tuple(fields),
                 expected,
                 events=self._event_drafts(
                     EventType.CANCELLED, task_id, event_data
@@ -2128,6 +2145,7 @@ class TaskLifecycleManager:
             event_data,
         )
 
+        await self._notify_dependents(task_id, TaskStatus.CANCELLED)
         return True
 
     async def reset_for_retry(self, task_id: str) -> bool:
@@ -2426,6 +2444,8 @@ class TaskLifecycleManager:
         Returns:
             清理的任务数量
         """
+        if not await self._dependency_cleanup_gate():
+            return 0
         deleted_ids = await self._task_repo.delete_expired_terminal(
             max_age_seconds, statuses
         )
@@ -2437,10 +2457,31 @@ class TaskLifecycleManager:
             statuses: Optional[Sequence[TaskStatus]] = None,
     ) -> int:
         """删除完成/创建时间早于指定时刻的终态任务。"""
+        if not await self._dependency_cleanup_gate():
+            return 0
         deleted_ids = await self._task_repo.delete_terminal_before(
             before_timestamp, statuses
         )
         return await self._finalize_terminal_delete(deleted_ids)
+
+    async def _dependency_cleanup_gate(self) -> bool:
+        """清理终态任务前处理依赖残留；无法收口时跳过本轮清理。"""
+        if self._dependency_manager is None:
+            return True
+        try:
+            await self._dependency_manager.reconcile()
+            if await self._dependency_manager.has_unresolved_blocked_children():
+                warning(
+                    "Terminal cleanup skipped: unresolved dependent "
+                    "children remain"
+                )
+                return False
+        except Exception as exc:
+            warning(
+                f"Terminal cleanup skipped: dependency reconcile failed: {exc}"
+            )
+            return False
+        return True
 
     async def cleanup_expired(self) -> int:
         """清理超过任务自身 ttl 的终态任务（兼容旧接口）"""

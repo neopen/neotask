@@ -1,6 +1,6 @@
 # NeoTask v1.11.0 实施计划（单父任务依赖与执行策略）
 
-> 状态：C1–C2 已实施（2026-12-16），C3 待开发
+> 状态：C1–C3 已实施（2026-12-16），C4 待开发
 > 版本归属：v1.11.0（minor）
 > 前置版本：v1.10.0 已发布（2026-12-16；tag、PyPI wheel/sdist 与 GitHub Release 已核实）
 > 范围来源：用户 2026-12-16 确认“先细化计划再开发”；1.11 范围沿用 roadmap 七点六之二
@@ -21,6 +21,11 @@
   启动 `reconcile()`、手动 `enqueue/retry` 不绕过依赖；阻塞 + 幂等放开，三后端
   `submit_with_idempotency(enqueue=False)` 原子落库+记录（Redis Lua 增加入队开关）；
   覆盖重复释放、取消跳过、崩溃标记后恢复、三后端端到端与 Redis 事件版脚本回归。
+- C3 已落地（2026-12-16）：父失败/取消传播（`PARENT_FAILED` / `PARENT_CANCELLED`，
+  含 `error_info` 且不重试）、父记录缺失 `PARENT_MISSING`；`reconcile` 处理终态/缺失
+  父；终态清理前先 reconcile，仍有未收口阻塞子任务时跳过本轮清理；级联传播沿父子
+  关系逐级进行；`task.cancelled` 仅在系统传播取消时附带可选 `error_info`（additive）。
+  覆盖级联、幂等、成功父不被取消、清理保护与清理前传播用例。
 
 ## 1. 目标与非目标
 
@@ -180,7 +185,8 @@ pool.submit(data, parent_task_id="TSK...", parent_trigger="success")
 
 #### 3.3.3 终态清理保护
 
-- `purge_completed` / 周期 TTL 清理删除父任务前，先执行一次幂等 `on_parent_terminal`；仍存在未处理的阻塞子任务时跳过删除并告警。
+- `purge_completed` / 周期 TTL 清理删除父任务前，先执行一次幂等 `reconcile()`；
+  仍存在「父已终态/缺失但子仍阻塞」的残留时跳过本轮清理并告警。
 - 父 `SUCCESS` 且子已释放 → 允许删除；父结果不再需要（结果注入已在释放时完成）。
 - 父 `FAILED/CANCELLED` 且传播完成 → 允许删除。
 - 避免「父被清理 → 补偿把子任务误判 `PARENT_MISSING`」。

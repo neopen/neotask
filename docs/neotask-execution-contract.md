@@ -299,6 +299,24 @@ exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延
 - 三后端语义一致；旧 SQLite 库启动时自动补列并为新增索引回填，Redis 为新增索引
   提供一次性回填标记。
 
+### 7.3 任务解释 `explain_task()`（v1.11）
+
+`explain_task[_async](task_id)` 返回只读诊断对象（`schema_version: 1`）：任务不存在
+返回 `null`；不包含任务 `data` 与执行 `result`。字段只允许 additive 扩展：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `schema_version` | int | 固定为 `1`；不兼容调整需提升版本 |
+| `task_id` | string | 任务 ID |
+| `status` | string | 见第 5 节 |
+| `priority` | int | 用户优先级 0–3 |
+| `node_id` | string | 执行节点，未分配为 `""` |
+| `queue` | object | `{queued, delayed}`：分别表示位于即时队列、延迟队列；均 `false` 表示未排队（运行中/终态/阻塞/尚未入队） |
+| `dependency` | object | `{parent_task_id, parent_trigger, parent_status, blocked}`；`parent_task_id` / `parent_status` 无则为 `null`；`blocked=true` 表示 `PENDING` 且等待父成功释放（`parent_trigger="success"` 且未入队） |
+| `retry` | object | `{retry_count, max_retries, retry_delay, backoff, max_delay, next_delay}`；`max_retries` / `retry_delay` 为生效值（任务覆盖或池配置），`backoff` 空值输出 `linear`，`next_delay` 为下一次重试延迟（已无重试预算为 `null`，不引入 jitter） |
+| `last_error` | object | `{code, retryable}`，取自 `error_info`；无结构化错误时 `code=null, retryable=false` |
+| `suggestions` | array[string] | 确定性规则文案（依赖阻塞/父状态、延迟与排队、等待信号、运行中、错误码、重试耗尽/不可重试等），不做概率诊断 |
+
 ---
 
 ## 8. 事件契约

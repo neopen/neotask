@@ -43,6 +43,7 @@ from neotask.core.dependency import (
     DependencyManager,
 )
 from neotask.core.dispatcher import TaskDispatcher
+from neotask.core.explain import build_task_explanation
 from neotask.core.heartbeat import HeartbeatConfig, HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
@@ -1675,6 +1676,37 @@ class TaskPool:
         """获取完整任务信息（异步）"""
         task = await self._lifecycle.get_task(task_id)
         return task.to_dict() if task else None
+
+    def explain_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """解释任务当前状态（同步）
+
+        稳定 schema（``schema_version: 1``）：状态、队列位置、依赖阻塞、
+        重试配置与下次延迟、最后错误码与确定性建议；不包含 ``data`` / ``result``。
+        任务不存在返回 ``None``。
+        """
+        return self._run_coroutine(self.explain_task_async(task_id))
+
+    async def explain_task_async(
+            self, task_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """解释任务当前状态（异步）；参数语义同 :meth:`explain_task`。"""
+        task = await self._lifecycle.get_task(task_id, refresh=True)
+        if task is None:
+            return None
+        queue_state = await self._queue_scheduler.queue_state(task_id)
+        parent_status = None
+        if task.parent_task_id:
+            parent = await self._lifecycle.get_task(
+                task.parent_task_id, refresh=True
+            )
+            parent_status = parent.status.value if parent is not None else None
+        return build_task_explanation(
+            task,
+            queue_state=queue_state,
+            parent_status=parent_status,
+            default_max_retries=self._config.max_retries,
+            default_retry_delay=self._config.retry_delay,
+        )
 
     def task_exists(self, task_id: str) -> bool:
         """检查任务是否存在（同步）"""

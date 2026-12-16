@@ -1097,6 +1097,10 @@ class QueueRepository(ABC):
     async def contains(self, task_id: str) -> bool:
         return False
 
+    async def is_delayed(self, task_id: str) -> bool:
+        """任务是否位于延迟队列；不支持持久化延迟的后端返回 False。"""
+        return False
+
     async def snapshot(self) -> List[Tuple[str, int, float]]:
         """返回队列快照 ``(task_id, priority, remaining_delay)``。
 

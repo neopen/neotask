@@ -218,6 +218,7 @@ __THEME_CSS__
         .detail-item span { font-size: 12px; word-break: break-word; }
         .detail-section { margin-top: 18px; }
         .detail-section h4 { margin: 0 0 8px; color: var(--muted); font-size: 11px; }
+        .detail-suggestions { margin: 10px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.6; }
         .row-select { width: 14px; height: 14px; accent-color: var(--primary); cursor: pointer; }
         .row-select:disabled { cursor: not-allowed; opacity: .35; }
         .batch-hint { color: var(--muted); font-size: 11px; white-space: nowrap; }
@@ -748,6 +749,36 @@ __THEME_CSS__
                 detailItem('执行耗时', missing(task.duration_ms) ? null : `${number(task.duration_ms)} ms`)
             );
             body.appendChild(grid);
+
+            const explain = task.explain;
+            if (explain) {
+                const dependency = explain.dependency || {};
+                const queue = explain.queue || {};
+                const retryInfo = explain.retry || {};
+                const explainSection = document.createElement('div');
+                explainSection.className = 'detail-section';
+                const explainHead = document.createElement('h4'); explainHead.textContent = '依赖与诊断';
+                explainSection.appendChild(explainHead);
+                const explainGrid = document.createElement('div'); explainGrid.className = 'detail-grid';
+                explainGrid.append(
+                    detailItem('父任务', dependency.parent_task_id ? detailButton(dependency.parent_task_id, 'detail-link') : '--'),
+                    detailItem('父触发方式', dependency.parent_trigger || 'none'),
+                    detailItem('父任务状态', dependency.parent_status || '--'),
+                    detailItem('依赖阻塞', dependency.blocked ? '是' : '否'),
+                    detailItem('队列状态', queue.delayed ? '延迟队列' : (queue.queued ? '已入队' : '未在队列')),
+                    detailItem('下次重试延迟', retryInfo.next_delay == null ? '--' : `${number(retryInfo.next_delay)} s`)
+                );
+                explainSection.appendChild(explainGrid);
+                const suggestions = Array.isArray(explain.suggestions) ? explain.suggestions : [];
+                if (suggestions.length) {
+                    const list = document.createElement('ul'); list.className = 'detail-suggestions';
+                    for (const text of suggestions) {
+                        const item = document.createElement('li'); item.textContent = text; list.appendChild(item);
+                    }
+                    explainSection.appendChild(list);
+                }
+                body.appendChild(explainSection);
+            }
 
             const childSection = document.createElement('div'); childSection.className = 'detail-section';
             const children = Array.isArray(task.children) ? task.children : [];

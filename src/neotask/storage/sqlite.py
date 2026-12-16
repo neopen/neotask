@@ -2118,6 +2118,19 @@ class SQLiteQueueRepository(QueueRepository):
         finally:
             await cursor.close()
 
+    async def is_delayed(self, task_id: str) -> bool:
+        await self._ensure_init()
+        conn = self._conn
+        assert conn is not None
+        cursor = await conn.execute(
+            "SELECT execute_at FROM queue WHERE task_id = ?", (task_id,)
+        )
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        return row is not None and row[0] is not None
+
     async def promote_delayed(self) -> int:
         await self._ensure_init()
         conn = self._conn

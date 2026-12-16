@@ -1337,6 +1337,16 @@ class TaskScheduler:
         """
         return self._pool.get_task(task_id)
 
+    def explain_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """解释任务当前状态（同步）；语义见 :meth:`TaskPool.explain_task`。"""
+        return self._pool.explain_task(task_id)
+
+    async def explain_task_async(
+            self, task_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """解释任务当前状态（异步）；语义见 :meth:`TaskPool.explain_task`。"""
+        return await self._pool.explain_task_async(task_id)
+
     def task_exists(self, task_id: str) -> bool:
         """检查任务是否存在
 

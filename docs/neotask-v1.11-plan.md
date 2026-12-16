@@ -1,6 +1,6 @@
 # NeoTask v1.11.0 实施计划（单父任务依赖与执行策略）
 
-> 状态：C1–C5 已实施（2026-12-16），C6 待开发
+> 状态：C1–C6 已实施（2026-12-16），C7 待开发
 > 版本归属：v1.11.0（minor）
 > 前置版本：v1.10.0 已发布（2026-12-16；tag、PyPI wheel/sdist 与 GitHub Release 已核实）
 > 范围来源：用户 2026-12-16 确认“先细化计划再开发”；1.11 范围沿用 roadmap 七点六之二
@@ -37,6 +37,11 @@
   Engine.submit` 接入 `retry_policy`（映射或对象）；与显式 `max_retries` / `retry_delay`
   冲突报错；`retry_backoff` / `retry_max_delay` 仅非默认值进入幂等摘要；worker 与
   reclaimer 重试统一走退避计算。延迟/周期入口暂不接入 `retry_policy`。
+- C6 已落地（2026-12-16）：`explain_task[_async]` 稳定 schema v1（只读、不含
+  `data/result`，不存在返回 None）；`QueueScheduler.queue_state` 与三后端
+  `QueueRepository.is_delayed` 区分即时/延迟队列；依赖阻塞、有效重试参数与
+  `next_delay`、最后错误码及确定性 suggestions；TaskScheduler 同步转发；Web 任务
+  详情附加 `explain` 并展示依赖与诊断区块，读取失败降级为 None。契约见第 7.3 节。
 
 ## 1. 目标与非目标
 

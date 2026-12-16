@@ -2654,6 +2654,12 @@ class RedisQueueRepository(QueueRepository):
         score = await client.zscore(self._delayed_key, task_id)
         return score is not None
 
+    async def is_delayed(self, task_id: str) -> bool:
+        """检查任务是否在延迟队列"""
+        client = await self._get_client()
+        score = await client.zscore(self._delayed_key, task_id)
+        return score is not None
+
     async def pause(self) -> None:
         """暂停队列"""
         client = await self._get_client()

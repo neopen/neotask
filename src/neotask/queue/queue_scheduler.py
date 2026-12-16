@@ -557,6 +557,17 @@ class QueueScheduler:
             return True
         return await self._delayed_queue.contains(task_id)
 
+    async def queue_state(self, task_id: str) -> Dict[str, bool]:
+        """区分任务位于即时队列、延迟队列或均不在队列中"""
+        if self._priority_queue.supports_persistent_delayed:
+            delayed = await self._priority_queue.is_delayed(task_id)
+            present = await self._priority_queue.contains(task_id)
+            return {"queued": bool(present and not delayed), "delayed": delayed}
+        return {
+            "queued": await self._priority_queue.contains(task_id),
+            "delayed": await self._delayed_queue.contains(task_id),
+        }
+
     async def pause(self) -> None:
         """暂停出队（但可以继续入队）
 

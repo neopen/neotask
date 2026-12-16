@@ -1441,6 +1441,10 @@ class MemoryQueueRepository(QueueRepository):
                 if task_id not in self._removed
             ]
 
+    async def contains(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._present
+
     async def count_by_priority(self) -> Dict[Any, int]:
         """统计各优先级排队任务数（跳过墓碑；系统保留带聚合为 ``system``）"""
         with self._lock:

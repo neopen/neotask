@@ -287,6 +287,17 @@ class WebUIServer:
             return []
         return [str(child) for child in children]
 
+    async def _explain_of(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """读取任务解释；后端未提供或读取失败时返回 None，不影响详情其余字段。"""
+        provider = self._optional_provider("explain_task_async")
+        if provider is None:
+            return None
+        try:
+            return await provider(task_id)
+        except Exception as exc:
+            warning("Web UI 任务解释读取失败: %s", exc)
+            return None
+
     async def _checkpoint_preview(self, task_id: str) -> Optional[Dict[str, Any]]:
         """读取最新 checkpoint 并限制预览体积，读取失败时不影响详情其余字段。"""
         provider = self._optional_provider("load_checkpoint_async")
@@ -315,6 +326,7 @@ class WebUIServer:
         normalized = self._normalize_task(task)
         normalized["children"] = await self._children_of(task_id)
         normalized["checkpoint_preview"] = await self._checkpoint_preview(task_id)
+        normalized["explain"] = await self._explain_of(task_id)
         return normalized
 
     @staticmethod

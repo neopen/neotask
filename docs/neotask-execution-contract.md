@@ -462,6 +462,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 ### 10.1 信号数据面（v1.3）
 
 - `__signal__` 是保留键：`pool.signal()` 把唤醒 payload 写入 `task.data["__signal__"]`，结构为 `{signal, sequence, payload, arrived, consumed, timeout_at}`；`wait_for_signal` 消费后清除 `payload` 并复位 `arrived`。业务 `data` 不得占用同名键。
+- `__inject_parent_result__` / `__parent_result__` 是 v1.11 链式依赖保留键：`submit_chain(inject_parent_result=True)` 在子任务 `data` 写入开关；父成功后释放时删除开关并写入 `__parent_result__`（父结果，可为 `null`）。父结果不可 JSON 序列化时子任务以 `PARENT_RESULT_INVALID` 失败。业务 `data` 不得占用同名键。
 - 每次进入等待把该等待键的序号加一（`sequence`，随任务数据持久化），用于观测与排查；消费后 `arrived=False`、`consumed=True`，同一等待键再次挂起时不会误命中已消费的旧 payload。
 - 每次进入等待自动保存一次 checkpoint（Handler 未保存时以空状态占位），唤醒后按第 9 节的可重入重放约定恢复。
 - 信号 payload 必须是 JSON 可序列化的值；跨进程/跨节点传递依赖任务存储，不依赖进程内 Blackboard。
@@ -764,7 +765,7 @@ terminal commit → outbox → publish → target ack → mark acked
 - [ ] 区分「业务失败（`failure_reason` 非空）」与「系统异常重试中」；`waiting_timeout` 是等待超时，不是业务失败。
 - [ ] 把 `waiting` 视为非终态：未识别时跳过，不重新入队、不回收、不按成功/失败统计。
 - [ ] 不依赖 Blackboard 传递跨服务数据（它只在单进程内有效）。
-- [ ] 恢复任务时尊重 `task.data["__checkpoint__"]` 与 `task.data["__signal__"]` 两个保留键。
+- [ ] 恢复任务时尊重 `task.data["__checkpoint__"]`、`task.data["__signal__"]` 与 `task.data["__parent_result__"]` 等保留键。
 - [ ] 时间解析同时兼容带时区的 ISO 8601 与 epoch 秒两种形态。
 - [ ] 幂等提交：同键同参数返回原 `task_id`，同键不同参数按冲突处理；`request_digest` 按版本前缀兼容。
 - [ ] 查询只用承诺的索引字段；未登记索引的 metadata 键返回明确错误，不静默全表扫描。

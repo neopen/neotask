@@ -30,6 +30,7 @@ from typing import (
 
 from neotask.common.constants import EventType, RequeueSource, SystemPriority
 from neotask.common.exceptions import (
+    InvalidTaskFieldError,
     ParentTaskNotFoundError,
     ParentTaskNotSuccessError,
     UnknownGroupError,
@@ -37,7 +38,10 @@ from neotask.common.exceptions import (
     WaitAllTimeoutError,
 )
 from neotask.common.logger import critical, debug, error, info, warning
-from neotask.core.dependency import DependencyManager
+from neotask.core.dependency import (
+    INJECT_PARENT_RESULT_KEY,
+    DependencyManager,
+)
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.heartbeat import HeartbeatConfig, HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
@@ -1214,6 +1218,142 @@ class TaskPool:
         self._check_group(group)
         self._ensure_running()
         return await self._dispatcher.dispatch_many(tasks, priority, ttl, group)
+
+    _CHAIN_STEP_FIELDS = (
+        "data", "priority", "ttl", "max_retries", "retry_delay",
+        "tags", "metadata", "executor_options",
+    )
+
+    def submit_chain(
+            self,
+            steps: Iterable[Mapping[str, Any]],
+            *,
+            parent_task_id: Optional[str] = None,
+            inject_parent_result: bool = False,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
+            group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
+    ) -> List[str]:
+        """按顺序提交依赖链（同步）
+
+        首段可选依赖 ``parent_task_id``，后续段依赖前一段；每段独立重试。
+        ``inject_parent_result=True`` 时，父结果写入子任务
+        ``data["__parent_result__"]``。幂等键只作用于首段；命中时沿已有
+        父子链返回 task_id 列表。
+        """
+        resolved_group = resolve_group_alias(group, rate_limit_key)
+        self._check_group(resolved_group)
+        self._ensure_running()
+        return self._run_coroutine(
+            self.submit_chain_async(
+                steps,
+                parent_task_id=parent_task_id,
+                inject_parent_result=inject_parent_result,
+                idempotency_key=idempotency_key,
+                idempotency_ttl=idempotency_ttl,
+                group=resolved_group,
+            )
+        )
+
+    async def submit_chain_async(
+            self,
+            steps: Iterable[Mapping[str, Any]],
+            *,
+            parent_task_id: Optional[str] = None,
+            inject_parent_result: bool = False,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
+            group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
+    ) -> List[str]:
+        """按顺序提交依赖链（异步）；参数语义同 :meth:`submit_chain`。"""
+        resolved_group = resolve_group_alias(group, rate_limit_key)
+        self._check_group(resolved_group)
+        self._ensure_running()
+        step_list = list(steps)
+        if not step_list:
+            return []
+        normalized: List[Dict[str, Any]] = []
+        for index, step in enumerate(step_list):
+            if not isinstance(step, Mapping):
+                raise InvalidTaskFieldError(
+                    f"steps[{index}]", "must be a mapping"
+                )
+            unknown = [
+                key for key in step if key not in self._CHAIN_STEP_FIELDS
+            ]
+            if unknown:
+                raise InvalidTaskFieldError(
+                    f"steps[{index}]",
+                    f"unsupported keys: {sorted(unknown)}",
+                )
+            data = step.get("data")
+            if not isinstance(data, Mapping):
+                raise InvalidTaskFieldError(
+                    f"steps[{index}].data", "must be a JSON object"
+                )
+            normalized.append(dict(step))
+
+        ttl_default = 3600
+        idempotency_ttl = (
+            self._config.idempotency_ttl
+            if idempotency_ttl is None else idempotency_ttl
+        )
+        existing = None
+        if idempotency_key is not None:
+            existing = await self._lifecycle.get_idempotency_record(
+                idempotency_key
+            )
+            if existing is not None and existing.is_expired():
+                existing = None
+
+        task_ids: List[str] = []
+        previous = parent_task_id
+        for index, step in enumerate(normalized):
+            data = dict(step["data"])
+            if previous is not None and inject_parent_result:
+                data[INJECT_PARENT_RESULT_KEY] = True
+            kwargs: Dict[str, Any] = {
+                "priority": step.get("priority", TaskPriority.NORMAL),
+                "ttl": step.get("ttl", ttl_default),
+                "max_retries": step.get("max_retries"),
+                "retry_delay": step.get("retry_delay"),
+                "tags": step.get("tags"),
+                "metadata": step.get("metadata"),
+                "executor_options": step.get("executor_options"),
+                "group": resolved_group,
+            }
+            if previous is not None:
+                kwargs["depends_on"] = previous
+            if index == 0 and idempotency_key is not None:
+                kwargs["idempotency_key"] = idempotency_key
+                kwargs["idempotency_ttl"] = idempotency_ttl
+            task_id = await self._dispatcher.dispatch(data=data, **kwargs)
+            task_ids.append(task_id)
+            if index == 0 and existing is not None:
+                return await self._collect_chain(task_id)
+            previous = task_id
+        return task_ids
+
+    async def _collect_chain(self, first_task_id: str) -> List[str]:
+        """沿父索引恢复已创建的链；每个父只跟随最早的依赖子任务。"""
+        task_ids = [first_task_id]
+        current = first_task_id
+        for _ in range(1000):
+            children = await self._task_repo.list_by_parent(
+                current, limit=100
+            )
+            chain = [
+                child for child in children
+                if child.parent_trigger == "success"
+            ]
+            if not chain:
+                break
+            chain.sort(key=lambda task: task.created_at)
+            current = chain[0].task_id
+            task_ids.append(current)
+        return task_ids
 
     def create_pending_task(
             self,

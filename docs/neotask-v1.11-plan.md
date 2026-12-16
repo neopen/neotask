@@ -1,6 +1,6 @@
 # NeoTask v1.11.0 实施计划（单父任务依赖与执行策略）
 
-> 状态：C1–C3 已实施（2026-12-16），C4 待开发
+> 状态：C1–C4 已实施（2026-12-16），C5 待开发
 > 版本归属：v1.11.0（minor）
 > 前置版本：v1.10.0 已发布（2026-12-16；tag、PyPI wheel/sdist 与 GitHub Release 已核实）
 > 范围来源：用户 2026-12-16 确认“先细化计划再开发”；1.11 范围沿用 roadmap 七点六之二
@@ -26,6 +26,11 @@
   父；终态清理前先 reconcile，仍有未收口阻塞子任务时跳过本轮清理；级联传播沿父子
   关系逐级进行；`task.cancelled` 仅在系统传播取消时附带可选 `error_info`（additive）。
   覆盖级联、幂等、成功父不被取消、清理保护与清理前传播用例。
+- C4 已落地（2026-12-16）：`submit_chain`（首段可选外部父、后续段依赖前一段、
+  每段独立重试）；`inject_parent_result` 通过 `data["__inject_parent_result__"]`
+  开关在释放时注入 `__parent_result__`，与 `restore_pending` 同一次 CAS 写入；
+  不可序列化结果以 `PARENT_RESULT_INVALID` 终结子任务。幂等键只作用于首段，
+  命中时沿父索引恢复整链 task_id；并发同键为 best-effort。TaskScheduler 同步转发。
 
 ## 1. 目标与非目标
 

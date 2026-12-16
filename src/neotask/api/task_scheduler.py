@@ -1194,6 +1194,50 @@ class TaskScheduler:
             parent_trigger=parent_trigger, depends_on=depends_on,
         )
 
+    def submit_chain(
+            self,
+            steps: Iterable[Mapping[str, Any]],
+            *,
+            parent_task_id: Optional[str] = None,
+            inject_parent_result: bool = False,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
+            group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
+    ) -> List[str]:
+        """按顺序提交依赖链（同步）；语义见 :meth:`TaskPool.submit_chain`。"""
+        return self._pool.submit_chain(
+            steps,
+            parent_task_id=parent_task_id,
+            inject_parent_result=inject_parent_result,
+            idempotency_key=idempotency_key,
+            idempotency_ttl=idempotency_ttl,
+            group=group,
+            rate_limit_key=rate_limit_key,
+        )
+
+    async def submit_chain_async(
+            self,
+            steps: Iterable[Mapping[str, Any]],
+            *,
+            parent_task_id: Optional[str] = None,
+            inject_parent_result: bool = False,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
+            group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
+    ) -> List[str]:
+        """按顺序提交依赖链（异步）；语义见 :meth:`TaskPool.submit_chain`。"""
+        return await self._pool.submit_chain_async(
+            steps,
+            parent_task_id=parent_task_id,
+            inject_parent_result=inject_parent_result,
+            idempotency_key=idempotency_key,
+            idempotency_ttl=idempotency_ttl,
+            group=group,
+            rate_limit_key=rate_limit_key,
+        )
+
     def submit_many(
             self,
             tasks: List[Dict[str, Any]],

@@ -1952,7 +1952,7 @@ class TaskLifecycleManager:
 
         await self._emit_event(EventType.COMPLETED, task_id, event_data)
 
-        await self._notify_dependents(task_id, TaskStatus.SUCCESS)
+        await self._notify_dependents(task_id, TaskStatus.SUCCESS, result)
 
         if is_debug_enabled():
             debug(f"Task {task_id} completed successfully")
@@ -2072,17 +2072,42 @@ class TaskLifecycleManager:
         return True
 
     async def _notify_dependents(
-            self, task_id: str, status: TaskStatus
+            self,
+            task_id: str,
+            status: TaskStatus,
+            result: Any = None,
     ) -> None:
         """父终态后释放或传播依赖；失败不回滚父任务终态。"""
         if self._dependency_manager is None:
             return
         try:
-            await self._dependency_manager.on_parent_terminal(task_id, status)
+            await self._dependency_manager.on_parent_terminal(
+                task_id, status, parent_result=result
+            )
         except Exception as exc:
             warning(
                 f"Failed to handle dependent tasks for {task_id}: {exc}"
             )
+
+    async def prepare_dependency_release(
+            self, task_id: str, data: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """释放前原子标记可恢复（可选注入父结果），随后由调用方入队。"""
+        task = await self.get_task(task_id, refresh=True)
+        if task is None or task.status != TaskStatus.PENDING:
+            return False
+        if task.parent_trigger != "success" or task.restore_pending:
+            return False
+        fields = ["restore_pending"]
+        task.restore_pending = True
+        if data is not None:
+            task.data = data
+            fields.append("data")
+        released = await self._task_repo.save_fields_if_status(
+            task, tuple(fields), TaskStatus.PENDING
+        )
+        self._cache_discard(task_id)
+        return released
 
     async def cancel_task(
             self,

@@ -10,13 +10,18 @@ See LICENSE File For Details.
 @Time: 2026/12/16
 """
 
-from typing import Optional
+import json
+from typing import Any, Optional
 
 from neotask.common.error_codes import TaskErrorCode, build_error_info
 from neotask.common.logger import debug, warning
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.models.task import Task, TaskStatus
 from neotask.queue.queue_scheduler import QueueScheduler
+
+#: 链式依赖的保留键：子任务 data 中的注入开关与父结果
+INJECT_PARENT_RESULT_KEY = "__inject_parent_result__"
+PARENT_RESULT_KEY = "__parent_result__"
 
 
 class DependencyManager:
@@ -40,10 +45,13 @@ class DependencyManager:
         parent_task_id: str,
         status: TaskStatus,
         limit: Optional[int] = None,
+        parent_result: Any = None,
     ) -> int:
         """父终态处理入口：成功释放，失败/取消传播。"""
         if status == TaskStatus.SUCCESS:
-            return await self.release_children(parent_task_id, limit)
+            return await self.release_children(
+                parent_task_id, limit, parent_result
+            )
         if status == TaskStatus.FAILED:
             return await self.propagate_children(
                 parent_task_id, TaskStatus.FAILED, limit
@@ -55,7 +63,10 @@ class DependencyManager:
         return 0
 
     async def release_children(
-        self, parent_task_id: str, limit: Optional[int] = None
+        self,
+        parent_task_id: str,
+        limit: Optional[int] = None,
+        parent_result: Any = None,
     ) -> int:
         """释放父任务的阻塞子任务；返回成功入队数量。"""
         released = 0
@@ -64,17 +75,41 @@ class DependencyManager:
         ):
             if limit is not None and released >= limit:
                 break
-            if await self._release_child(child):
+            if await self._release_child(child, parent_result):
                 released += 1
         return released
 
-    async def _release_child(self, child: Task) -> bool:
+    async def _release_child(
+        self, child: Task, parent_result: Any = None
+    ) -> bool:
         # 父索引快照可能落后于取消/其它实例的释放，入队前重新读一次
         task = await self._lifecycle.get_task(child.task_id, refresh=True)
         if task is None or task.status != TaskStatus.PENDING:
             return False
         if task.parent_trigger != "success" or task.restore_pending:
             return False
+
+        if (task.data or {}).get(INJECT_PARENT_RESULT_KEY):
+            injected = dict(task.data)
+            injected.pop(INJECT_PARENT_RESULT_KEY, None)
+            injected[PARENT_RESULT_KEY] = parent_result
+            try:
+                json.dumps(injected)
+            except (TypeError, ValueError):
+                await self._lifecycle.fail_task(
+                    task.task_id,
+                    "Parent result is not JSON serializable",
+                    allow_pending=True,
+                    error_info=build_error_info(
+                        TaskErrorCode.PARENT_RESULT_INVALID,
+                        retryable=False,
+                    ),
+                )
+                return False
+            if not await self._lifecycle.prepare_dependency_release(
+                    task.task_id, data=injected
+            ):
+                return False
 
         queued = await self._lifecycle.enqueue_pending_task(
             task.task_id,
@@ -154,7 +189,7 @@ class DependencyManager:
                     handled += 1
                 continue
             if parent.status == TaskStatus.SUCCESS:
-                if await self._release_child(child):
+                if await self._release_child(child, parent.result):
                     handled += 1
             elif parent.status in (TaskStatus.FAILED, TaskStatus.CANCELLED):
                 if await self._propagate_child(child, parent.status):

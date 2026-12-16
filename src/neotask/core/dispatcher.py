@@ -178,11 +178,6 @@ class TaskDispatcher:
                     "resume_from_checkpoint",
                     "cannot combine with a blocked parent dependency",
                 )
-            if idempotency_key is not None:
-                raise InvalidTaskFieldError(
-                    "idempotency_key",
-                    "is not supported with a blocked parent dependency yet",
-                )
 
         if idempotency_key is not None:
             return await self._dispatch_idempotent(
@@ -198,6 +193,7 @@ class TaskDispatcher:
                 fields=fields,
                 idempotency_key=idempotency_key,
                 idempotency_ttl=idempotency_ttl,
+                blocked=blocked,
             )
 
         # 父任务未终态：先落库为 PENDING 但不入队，等父成功后再释放。
@@ -338,6 +334,7 @@ class TaskDispatcher:
         fields: Dict[str, Any],
         idempotency_key: str,
         idempotency_ttl: int,
+        blocked: bool = False,
     ) -> str:
         """幂等提交：创建 + 入队 + 记录在同一存储操作内完成。"""
         if self._queue.is_disabled:
@@ -389,11 +386,13 @@ class TaskDispatcher:
             delay=delay,
             push=self._queue.push,
             remove=self._queue.remove,
+            enqueue=not blocked,
         )
         if result is None:
             return await self._dispatch_idempotent_fallback(
                 task=task,
                 parent_trigger=parent_trigger,
+                blocked=blocked,
                 idempotency_key=idempotency_key,
                 request_digest=digest,
                 expires_at=expires_at,
@@ -426,6 +425,7 @@ class TaskDispatcher:
         *,
         task: Task,
         parent_trigger: str,
+        blocked: bool,
         idempotency_key: str,
         request_digest: str,
         expires_at: float,
@@ -447,33 +447,62 @@ class TaskDispatcher:
                 request_digest,
             )
 
-        created, queued = await self._lifecycle.create_task_and_enqueue(
-            data=task.data,
-            max_size=self._queue.max_size,
-            task_id=task.task_id,
-            priority=task.priority,
-            node_id=task.node_id,
-            ttl=task.ttl,
-            parent_task_id=task.parent_task_id,
-            parent_trigger=parent_trigger,
-            push=self._queue.push,
-            group=task.group,
-            task_type=task.task_type,
-            batch_id=task.batch_id,
-            tags=list(task.tags or []),
-            metadata=dict(task.metadata or {}),
-            max_retries=task.max_retries,
-            retry_delay=task.retry_delay,
-            executor_options=dict(task.executor_options) if task.executor_options else None,
-        )
-        if not queued:
-            reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
-            await self._lifecycle.fail_task(
-                created.task_id,
-                f"Failed to enqueue task: {reason}",
-                allow_pending=True,
+        if blocked:
+            created = await self._lifecycle.create_task(
+                data=task.data,
+                task_id=task.task_id,
+                priority=task.priority,
+                node_id=task.node_id,
+                ttl=task.ttl,
+                parent_task_id=task.parent_task_id,
+                parent_trigger=parent_trigger,
+                restore_pending=False,
+                group=task.group,
+                task_type=task.task_type,
+                batch_id=task.batch_id,
+                tags=list(task.tags or []),
+                metadata=dict(task.metadata or {}),
+                max_retries=task.max_retries,
+                retry_delay=task.retry_delay,
+                executor_options=(
+                    dict(task.executor_options)
+                    if task.executor_options else None
+                ),
             )
-            raise QueueFullError(self._queue.max_size)
+        else:
+            created, queued = await self._lifecycle.create_task_and_enqueue(
+                data=task.data,
+                max_size=self._queue.max_size,
+                task_id=task.task_id,
+                priority=task.priority,
+                node_id=task.node_id,
+                ttl=task.ttl,
+                parent_task_id=task.parent_task_id,
+                parent_trigger=parent_trigger,
+                push=self._queue.push,
+                group=task.group,
+                task_type=task.task_type,
+                batch_id=task.batch_id,
+                tags=list(task.tags or []),
+                metadata=dict(task.metadata or {}),
+                max_retries=task.max_retries,
+                retry_delay=task.retry_delay,
+                executor_options=(
+                    dict(task.executor_options)
+                    if task.executor_options else None
+                ),
+            )
+            if not queued:
+                reason = (
+                    "queue is disabled"
+                    if self._queue.is_disabled else "queue is full"
+                )
+                await self._lifecycle.fail_task(
+                    created.task_id,
+                    f"Failed to enqueue task: {reason}",
+                    allow_pending=True,
+                )
+                raise QueueFullError(self._queue.max_size)
 
         try:
             await self._lifecycle.put_idempotency_record(

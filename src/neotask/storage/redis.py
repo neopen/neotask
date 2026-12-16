@@ -174,7 +174,8 @@ return 1
 #: KEYS: 1=任务键 2=幂等记录键 3=优先队列 4=延迟队列 5=延迟优先级 6=创建时间索引
 #: ARGV: 1=任务 JSON 2=task_id 3=队列上限 4=优先级 5=delay 6=当前时间 7=摘要
 #:       8=记录过期时间 9=状态 10=父任务 ID 11=幂等键 12=状态索引前缀
-#:       13=父子索引前缀 14=创建索引 score 15..N=结构化查询索引集合键
+#:       13=父子索引前缀 14=创建索引 score 15=结构化查询索引键数量
+#:       16=是否入队（1/0，v1.11 阻塞依赖传 0）17..N=结构化查询索引集合键
 _SUBMIT_IDEMPOTENT_LUA_BODY = """
 local record = redis.call('GET', KEYS[2])
 if record then
@@ -192,13 +193,16 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
     return cjson.encode({-1, ''})
 end
 --EV:PRECHECK
-local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
-if size >= tonumber(ARGV[3]) then
-    return cjson.encode({0, ''})
+local enqueue = ARGV[16] == '1'
+if enqueue then
+    local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
+    if size >= tonumber(ARGV[3]) then
+        return cjson.encode({0, ''})
+    end
 end
 local ok, current = pcall(cjson.decode, ARGV[1])
 if ok and type(current) == 'table' then
-    current['restore_pending'] = true
+    current['restore_pending'] = enqueue
     ARGV[1] = cjson.encode(current)
 end
 redis.call('SET', KEYS[1], ARGV[1])
@@ -207,13 +211,16 @@ if ARGV[10] ~= '' then
     redis.call('SADD', ARGV[13] .. ARGV[10], ARGV[2])
 end
 redis.call('ZADD', KEYS[6], ARGV[14], ARGV[2])
-if tonumber(ARGV[5]) > 0 then
-    redis.call('ZADD', KEYS[4], tonumber(ARGV[6]) + tonumber(ARGV[5]), ARGV[2])
-    redis.call('HSET', KEYS[5], ARGV[2], ARGV[4])
-else
-    redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+if enqueue then
+    if tonumber(ARGV[5]) > 0 then
+        redis.call('ZADD', KEYS[4], tonumber(ARGV[6]) + tonumber(ARGV[5]), ARGV[2])
+        redis.call('HSET', KEYS[5], ARGV[2], ARGV[4])
+    else
+        redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+    end
 end
-for i = 15, #ARGV do
+local index_count = tonumber(ARGV[15])
+for i = 17, 16 + index_count do
     redis.call('SADD', ARGV[i], ARGV[2])
 end
 redis.call('SET', KEYS[2], cjson.encode({
@@ -2106,6 +2113,7 @@ class RedisTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
             push: Any = None,
             remove: Any = None,
+            enqueue: bool = True,
     ) -> Optional[IdempotencySubmitResult]:
         """单条 Lua 完成幂等判定、容量校验、任务/索引/队列/记录写入"""
         client = await self._get_client()
@@ -2135,6 +2143,8 @@ class RedisTaskRepository(TaskRepository):
             redis_key("status:"),
             redis_key("parent:"),
             _created_index_score(task_dict),
+            len(index_keys),
+            1 if enqueue else 0,
             *index_keys,
         ]
 

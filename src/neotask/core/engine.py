@@ -37,6 +37,7 @@ from neotask.common.exceptions import (
     WaitAllTimeoutError,
 )
 from neotask.common.logger import info, warning
+from neotask.core.dependency import DependencyManager
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
@@ -300,6 +301,13 @@ class TaskEngine:
             lifecycle_manager=self._lifecycle_manager,
             queue_scheduler=self._queue_scheduler
         )
+        self._dependency_manager = DependencyManager(
+            lifecycle_manager=self._lifecycle_manager,
+            queue_scheduler=self._queue_scheduler,
+        )
+        self._lifecycle_manager.set_dependency_manager(
+            self._dependency_manager
+        )
 
         # 7. 初始化Worker池
         self._worker_pool = WorkerPool(
@@ -421,6 +429,7 @@ class TaskEngine:
                 self._queue_scheduler.restore_recovery,
                 contains=self._queue_scheduler.contains,
             )
+            await self._dependency_manager.reconcile()
 
             await self._worker_pool.start()
             await self._worker_supervisor.start()

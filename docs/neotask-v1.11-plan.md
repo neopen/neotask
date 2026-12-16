@@ -1,6 +1,6 @@
 # NeoTask v1.11.0 实施计划（单父任务依赖与执行策略）
 
-> 状态：规划完成（2026-12-16），待实施
+> 状态：C1–C2 已实施（2026-12-16），C3 待开发
 > 版本归属：v1.11.0（minor）
 > 前置版本：v1.10.0 已发布（2026-12-16；tag、PyPI wheel/sdist 与 GitHub Release 已核实）
 > 范围来源：用户 2026-12-16 确认“先细化计划再开发”；1.11 范围沿用 roadmap 七点六之二
@@ -10,6 +10,17 @@
 ## 0. 一句话范围
 
 在 core 内提供**单父、同存储、线性**的任务依赖原语：`parent_trigger=success` 时子任务先创建不入队，父任务成功后幂等释放，父失败/取消/缺失确定传播；配套 `submit_chain`、`retry_policy`、`explain_task()` 与 PENDING 限定的 `update_priority`。
+
+## 实施进度
+
+- C1 已落地并提交（2026-12-16）：`parent_trigger` / `retry_backoff` / `retry_max_delay`
+  字段与序列化；`depends_on` 糖；提交期父状态四分支；阻塞创建（`restore_pending=false`）；
+  `PARENT_NOT_FOUND` / `PARENT_NOT_SUCCESS`；SQLite 自动补列与 INSERT 列清单收敛；
+  延迟/周期/批量入口拒绝依赖；已提交 `f8cfa69`。
+- C2 已落地（2026-12-16）：`DependencyManager` 成功释放（先标记可恢复、再入队）、
+  启动 `reconcile()`、手动 `enqueue/retry` 不绕过依赖；阻塞 + 幂等放开，三后端
+  `submit_with_idempotency(enqueue=False)` 原子落库+记录（Redis Lua 增加入队开关）；
+  覆盖重复释放、取消跳过、崩溃标记后恢复、三后端端到端与 Redis 事件版脚本回归。
 
 ## 1. 目标与非目标
 
@@ -124,8 +135,11 @@ pool.submit(data, parent_task_id="TSK...", parent_trigger="success")
 
 - SQLite：子行更新与 `queue` 插入在同一事务内完成，消除窗口。
 - Redis：Lua 同时 HSET 子任务 hash 与 ZADD 队列；同 member 覆盖，天然幂等。
-- Memory：进程内锁 + 墓碑机制，语义与上面一致。
+- Memory：进程内锁 + 墓碑机制，语义与上面一致；`list_by_parent` 改为维护
+  `parent_task_id -> 子任务 ID` 索引，避免完成路径全表扫描。
 - 三后端均保留「CAS + push + 启动补偿」兜底路径，保证至少一次且幂等。
+- 性能：依赖未使用时，每次完成多一次父索引查询；Memory 交错 6 轮中位数约 +9%
+  （24.4s → 26.6s / 2 万任务），处于单轮波动范围内，判定无显著回退。
 
 #### 3.2.4 父结果注入（链专用）
 

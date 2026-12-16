@@ -103,6 +103,8 @@ class MemoryTaskRepository(TaskRepository):
     def __init__(self):
         self._tasks: Dict[str, Task] = {}
         self._start_claims: Dict[str, Task] = {}
+        # 父索引：parent_task_id -> 子任务 ID；完成路径按父查询依赖子任务
+        self._children: Dict[str, List[str]] = {}
         # v1.7 幂等记录：与任务同锁区间读写，作用域为本仓储
         self._idempotency: Dict[str, IdempotencyRecord] = {}
         # 仓储可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁；
@@ -113,6 +115,29 @@ class MemoryTaskRepository(TaskRepository):
     def event_lock(self) -> Any:
         """与内存事件仓储共享的写锁，用于同锁区间完成状态与事件写入。"""
         return self._lock
+
+    def _add_child_locked(self, task: Task) -> None:
+        parent = task.parent_task_id
+        if not parent:
+            return
+        ids = self._children.setdefault(parent, [])
+        if task.task_id not in ids:
+            ids.append(task.task_id)
+
+    def _remove_child_locked(
+            self, task_id: str, parent: Optional[str]
+    ) -> None:
+        if not parent:
+            return
+        ids = self._children.get(parent)
+        if not ids:
+            return
+        try:
+            ids.remove(task_id)
+        except ValueError:
+            return
+        if not ids:
+            self._children.pop(parent, None)
 
     async def _append_events_locked(
             self,
@@ -142,8 +167,17 @@ class MemoryTaskRepository(TaskRepository):
         """
         snapshot = task.clone()
         with self._lock:
+            previous = self._tasks.get(task.task_id)
+            if (
+                    previous is not None
+                    and previous.parent_task_id != snapshot.parent_task_id
+            ):
+                self._remove_child_locked(
+                    task.task_id, previous.parent_task_id
+                )
             await self._append_events_locked(events)
             self._tasks[task.task_id] = snapshot
+            self._add_child_locked(snapshot)
             if task.status != TaskStatus.PENDING:
                 self._start_claims.pop(task.task_id, None)
             debug(f"Task {task.task_id} saved to memory repository")
@@ -178,6 +212,7 @@ class MemoryTaskRepository(TaskRepository):
             ])
             for task_id, snapshot in added:
                 self._tasks[task_id] = snapshot
+                self._add_child_locked(snapshot)
                 saved.append(task_id)
         return saved
 
@@ -194,6 +229,7 @@ class MemoryTaskRepository(TaskRepository):
             snapshot = task.clone()
             await self._append_events_locked(events)
             self._tasks[task.task_id] = snapshot
+            self._add_child_locked(snapshot)
         return True
 
     async def claim_start(self, task_id: str, node_id: str) -> bool:
@@ -244,12 +280,21 @@ class MemoryTaskRepository(TaskRepository):
             stored = self._tasks.get(task.task_id)
             if stored is None:
                 return False
+            previous_parent = stored.parent_task_id
             await self._append_events_locked(events)
             for field in field_names:
                 value = getattr(task, field)
                 if field in _MUTABLE_CONTAINER_FIELDS and value is not None:
                     value = copy.deepcopy(value)
                 setattr(stored, field, value)
+            if (
+                    "parent_task_id" in field_names
+                    and stored.parent_task_id != previous_parent
+            ):
+                self._remove_child_locked(
+                    task.task_id, previous_parent
+                )
+                self._add_child_locked(stored)
             if "status" in field_names or stored.status != TaskStatus.PENDING:
                 self._start_claims.pop(task.task_id, None)
         return True
@@ -280,12 +325,21 @@ class MemoryTaskRepository(TaskRepository):
                     and stored.lock_fence != expected_fence
             ):
                 return False
+            previous_parent = stored.parent_task_id
             await self._append_events_locked(events)
             for field in field_names:
                 value = getattr(task, field)
                 if field in _MUTABLE_CONTAINER_FIELDS and value is not None:
                     value = copy.deepcopy(value)
                 setattr(stored, field, value)
+            if (
+                    "parent_task_id" in field_names
+                    and stored.parent_task_id != previous_parent
+            ):
+                self._remove_child_locked(
+                    task.task_id, previous_parent
+                )
+                self._add_child_locked(stored)
             if "status" in field_names or stored.status != TaskStatus.PENDING:
                 self._start_claims.pop(task.task_id, None)
             return True
@@ -326,7 +380,9 @@ class MemoryTaskRepository(TaskRepository):
         """
         with self._lock:
             if task_id in self._tasks:
+                task = self._tasks[task_id]
                 await self._append_events_locked(events)
+                self._remove_child_locked(task_id, task.parent_task_id)
                 del self._tasks[task_id]
                 self._start_claims.pop(task_id, None)
                 debug(f"Task {task_id} deleted from memory repository")
@@ -442,11 +498,12 @@ class MemoryTaskRepository(TaskRepository):
     ) -> List[Task]:
         """按父任务 ID 列出子任务（独立副本，按创建时间升序）"""
         with self._lock:
+            ids = self._children.get(parent_task_id, ())
             children = sorted(
                 (
-                    task.clone()
-                    for task in self._tasks.values()
-                    if task.parent_task_id == parent_task_id
+                    self._tasks[task_id].clone()
+                    for task_id in ids
+                    if task_id in self._tasks
                 ),
                 key=lambda task: task.created_at,
             )
@@ -523,7 +580,11 @@ class MemoryTaskRepository(TaskRepository):
         with self._lock:
             deleted = 0
             for task_id in task_ids:
-                if task_id in self._tasks:
+                task = self._tasks.get(task_id)
+                if task is not None:
+                    self._remove_child_locked(
+                        task_id, task.parent_task_id
+                    )
                     del self._tasks[task_id]
                     self._start_claims.pop(task_id, None)
                     deleted += 1
@@ -541,6 +602,7 @@ class MemoryTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
             remove: Optional[Callable[[str], Awaitable[bool]]] = None,
+            enqueue: bool = True,
     ) -> Optional[IdempotencySubmitResult]:
         """单锁区间完成「记录判定 → 入队 → 写任务 → 写记录」。
 
@@ -561,20 +623,29 @@ class MemoryTaskRepository(TaskRepository):
 
             if task.task_id in self._tasks:
                 raise TaskAlreadyExistsError(task.task_id)
-            if push is None:
-                return IdempotencySubmitResult(IdempotencySubmitStatus.FULL)
 
             snapshot = task.clone()
-            queued = await push(task.task_id, task.priority.value, delay)
-            if not queued:
-                return IdempotencySubmitResult(IdempotencySubmitStatus.FULL)
+            if enqueue:
+                if push is None:
+                    return IdempotencySubmitResult(
+                        IdempotencySubmitStatus.FULL
+                    )
+                queued = await push(task.task_id, task.priority.value, delay)
+                if not queued:
+                    return IdempotencySubmitResult(
+                        IdempotencySubmitStatus.FULL
+                    )
 
             self._tasks[task.task_id] = snapshot
+            self._add_child_locked(snapshot)
             self._start_claims.pop(task.task_id, None)
             try:
                 await self._append_events_locked(events)
             except Exception:
                 self._tasks.pop(task.task_id, None)
+                self._remove_child_locked(
+                    task.task_id, snapshot.parent_task_id
+                )
                 if remove is not None:
                     await remove(task.task_id)
                 raise

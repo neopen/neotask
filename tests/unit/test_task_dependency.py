@@ -16,10 +16,12 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
+import redis.asyncio as aioredis
 from fixtures.test_redis import TEST_REDIS_URL, skip_if_no_redis
 
 from neotask import TaskPool, TaskPoolConfig, TaskScheduler
 from neotask.common.exceptions import (
+    IdempotencyConflictError,
     InvalidTaskFieldError,
     ParentTaskNotFoundError,
     ParentTaskNotSuccessError,
@@ -33,6 +35,20 @@ from neotask.storage.sqlite import SQLiteTaskRepository
 
 async def _noop(data):
     return {"ok": True}
+
+
+@pytest.fixture
+async def redis_clean():
+    client = aioredis.from_url(
+        TEST_REDIS_URL, socket_connect_timeout=2, socket_timeout=2
+    )
+    try:
+        await client.ping()
+        await client.flushdb()
+    except Exception:
+        pytest.skip("Redis not available")
+    finally:
+        await client.close()
 
 
 # ========== 字段与归一化 ==========
@@ -198,7 +214,7 @@ class TestDependencyStorage:
         assert upgraded.parent_trigger == "success"
 
     @skip_if_no_redis
-    async def test_redis_roundtrip(self):
+    async def test_redis_roundtrip(self, redis_clean):
         repo = RedisTaskRepository(TEST_REDIS_URL)
         task_id = f"redis-dep-{uuid4().hex}"
         task = Task(
@@ -241,6 +257,7 @@ class TestDependencySubmit:
 
     async def test_blocked_child_not_queued(self, pool):
         parent_id = pool.submit({"step": "parent"})
+        size_before = await pool._queue_scheduler.size()
 
         child_id = pool.submit({"step": "child"}, depends_on=parent_id)
         child = await pool._lifecycle.get_task(child_id)
@@ -249,7 +266,7 @@ class TestDependencySubmit:
         assert child.parent_task_id == parent_id
         assert child.parent_trigger == "success"
         assert child.restore_pending is False
-        assert not await pool._queue_scheduler.contains(child_id)
+        assert await pool._queue_scheduler.size() == size_before
 
     async def test_parent_success_enqueues_directly(self, pool):
         parent_id = await self._make_parent(
@@ -300,13 +317,34 @@ class TestDependencySubmit:
                 {"step": "child"}, depends_on=parent_id, delay=1
             )
 
-    async def test_blocked_rejects_idempotency(self, pool):
+    async def test_blocked_idempotency_returns_same_task(self, pool):
         parent_id = pool.submit({"step": "parent"})
+        first = pool.submit(
+            {"step": "child"}, depends_on=parent_id,
+            idempotency_key="dep-blocked-key",
+        )
+        second = pool.submit(
+            {"step": "child"}, depends_on=parent_id,
+            idempotency_key="dep-blocked-key",
+        )
 
-        with pytest.raises(InvalidTaskFieldError):
+        assert first == second
+        child = await pool._lifecycle.get_task(first, refresh=True)
+        assert child.status == TaskStatus.PENDING
+        assert child.restore_pending is False
+        assert await pool._queue_scheduler.size() == 1  # 只有父任务
+
+    async def test_blocked_idempotency_conflict(self, pool):
+        parent_id = pool.submit({"step": "parent"})
+        pool.submit(
+            {"step": "child"}, depends_on=parent_id,
+            idempotency_key="dep-conflict-key",
+        )
+
+        with pytest.raises(IdempotencyConflictError):
             pool.submit(
-                {"step": "child"}, depends_on=parent_id,
-                idempotency_key="dep-blocked-key",
+                {"step": "other"}, depends_on=parent_id,
+                idempotency_key="dep-conflict-key",
             )
 
     async def test_manual_enqueue_respects_blocked(self, pool):

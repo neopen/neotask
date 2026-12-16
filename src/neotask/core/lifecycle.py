@@ -156,6 +156,8 @@ class TaskLifecycleManager:
         self._event_node_id = node_id
         # v1.8 fencing：终态写入被拒时记录原因，供 worker 区分过期 fence 与状态竞争
         self._conflict_reasons: Dict[str, str] = {}
+        # v1.11 依赖释放：由 TaskPool / TaskEngine 装配，缺省表示不处理依赖
+        self._dependency_manager: Optional[Any] = None
         # P1 进度事件：不进状态事务，按最小间隔独立追加，仅在事件存储启用时生效
         self._persist_progress = bool(persist_progress) and durable_events
         self._progress_event_state: Dict[str, float] = {}
@@ -325,6 +327,7 @@ class TaskLifecycleManager:
             delay: float = 0.0,
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
             remove: Optional[Callable[[str], Awaitable[bool]]] = None,
+            enqueue: bool = True,
     ) -> Optional[IdempotencySubmitResult]:
         """原子幂等提交（创建 + 入队 + 记录）。
 
@@ -346,6 +349,7 @@ class TaskLifecycleManager:
             events=created_events,
             push=push,
             remove=remove,
+            enqueue=enqueue,
         )
         if result is not None and result.created:
             self._cache_discard(task.task_id)
@@ -1221,6 +1225,47 @@ class TaskLifecycleManager:
             if not found_new:
                 return
 
+    def set_dependency_manager(self, manager: Optional[Any]) -> None:
+        """装配依赖释放管理器；None 表示不处理依赖。"""
+        self._dependency_manager = manager
+
+    async def iter_pending_dependency_children(
+            self,
+            parent_task_id: Optional[str] = None,
+            batch_size: int = 500,
+    ) -> AsyncIterator[Task]:
+        """遍历仍被父依赖阻塞的 PENDING 子任务。
+
+        判定条件与释放路径一致：``parent_trigger="success"``、
+        仍为 PENDING 且 ``restore_pending=False``（从未入队）。
+        """
+        if parent_task_id is not None:
+            offset = 0
+            while True:
+                batch = await self._task_repo.list_by_parent(
+                    parent_task_id, limit=batch_size, offset=offset
+                )
+                for task in batch:
+                    if (
+                            task.parent_trigger == "success"
+                            and task.status == TaskStatus.PENDING
+                            and not task.restore_pending
+                    ):
+                        yield task
+                if len(batch) < batch_size:
+                    break
+                offset += len(batch)
+            return
+
+        async for task in self._iter_unseen_status_tasks(
+                TaskStatus.PENDING, batch_size
+        ):
+            if (
+                    task.parent_trigger == "success"
+                    and not task.restore_pending
+            ):
+                yield task
+
     async def restore_pending_tasks(
             self,
             push: Callable[[str, int], Awaitable[bool]],
@@ -1906,6 +1951,14 @@ class TaskLifecycleManager:
         await self._future_manager.complete(task_id, result=result)
 
         await self._emit_event(EventType.COMPLETED, task_id, event_data)
+
+        if self._dependency_manager is not None:
+            try:
+                await self._dependency_manager.release_children(task_id)
+            except Exception as exc:  # 释放失败不回滚父任务终态
+                warning(
+                    f"Failed to release dependent tasks for {task_id}: {exc}"
+                )
 
         if is_debug_enabled():
             debug(f"Task {task_id} completed successfully")

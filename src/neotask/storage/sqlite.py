@@ -1475,6 +1475,7 @@ class SQLiteTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
             push: Any = None,
             remove: Any = None,
+            enqueue: bool = True,
     ) -> Optional[IdempotencySubmitResult]:
         """单事务完成幂等判定、容量校验、任务/索引/队列/记录写入。
 
@@ -1506,13 +1507,16 @@ class SQLiteTaskRepository(TaskRepository):
                     IdempotencySubmitStatus.CONFLICT
                 )
 
-            cursor = await db.execute("SELECT COUNT(*) FROM queue")
-            try:
-                row = await cursor.fetchone()
-            finally:
-                await cursor.close()
-            if row is not None and int(row[0]) >= max_size:
-                return IdempotencySubmitResult(IdempotencySubmitStatus.FULL)
+            if enqueue:
+                cursor = await db.execute("SELECT COUNT(*) FROM queue")
+                try:
+                    row = await cursor.fetchone()
+                finally:
+                    await cursor.close()
+                if row is not None and int(row[0]) >= max_size:
+                    return IdempotencySubmitResult(
+                        IdempotencySubmitStatus.FULL
+                    )
 
             cursor = await db.execute(
                 _TASK_INSERT_SQL,
@@ -1526,17 +1530,24 @@ class SQLiteTaskRepository(TaskRepository):
             await self._append_events_in_transaction(db, events)
             await self._insert_task_index_rows(db, task)
 
-            cursor = await db.execute(
-                "UPDATE tasks SET restore_pending = 1 WHERE task_id = ?",
-                (task.task_id,),
-            )
-            await cursor.close()
-            cursor = await db.execute(
-                "INSERT OR REPLACE INTO queue "
-                "(task_id, priority, created_at, execute_at) VALUES (?, ?, ?, ?)",
-                (task.task_id, task.priority.value, queued_at, execute_at),
-            )
-            await cursor.close()
+            if enqueue:
+                cursor = await db.execute(
+                    "UPDATE tasks SET restore_pending = 1 WHERE task_id = ?",
+                    (task.task_id,),
+                )
+                await cursor.close()
+                cursor = await db.execute(
+                    "INSERT OR REPLACE INTO queue "
+                    "(task_id, priority, created_at, execute_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        task.task_id,
+                        task.priority.value,
+                        queued_at,
+                        execute_at,
+                    ),
+                )
+                await cursor.close()
             cursor = await db.execute(
                 "INSERT OR REPLACE INTO task_idempotency "
                 "(idempotency_key, task_id, request_digest, created_at, expires_at) "

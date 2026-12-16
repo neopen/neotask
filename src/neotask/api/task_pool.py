@@ -37,6 +37,7 @@ from neotask.common.exceptions import (
     WaitAllTimeoutError,
 )
 from neotask.common.logger import critical, debug, error, info, warning
+from neotask.core.dependency import DependencyManager
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.heartbeat import HeartbeatConfig, HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
@@ -209,6 +210,11 @@ class TaskPool:
             queue_scheduler=self._queue_scheduler,
             node_id=self._config.node_id
         )
+        self._dependency_manager = DependencyManager(
+            lifecycle_manager=self._lifecycle,
+            queue_scheduler=self._queue_scheduler,
+        )
+        self._lifecycle.set_dependency_manager(self._dependency_manager)
 
         # 初始化Worker池
         self._worker_pool = WorkerPool(
@@ -714,6 +720,7 @@ class TaskPool:
                         contains=self._queue_scheduler.contains,
                     )
                     await self._restore_unenqueued_pending()
+                    await self._dependency_manager.reconcile()
                 await self._worker_pool.start()
                 await self._supervisor.start()
 

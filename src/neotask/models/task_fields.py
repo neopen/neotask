@@ -108,6 +108,54 @@ def resolve_group_alias(
     return rate_limit_key
 
 
+PARENT_TRIGGERS = ("none", "success")
+
+
+def resolve_parent_trigger(
+    parent_task_id: Optional[str] = None,
+    parent_trigger: Optional[str] = None,
+    depends_on: Optional[str] = None,
+) -> tuple:
+    """归一化父依赖参数，``depends_on`` 等价于父链接 + ``parent_trigger="success"``。
+
+    Returns:
+        ``(parent_task_id, parent_trigger)``
+    """
+    if depends_on is not None:
+        if not isinstance(depends_on, str) or not depends_on.strip():
+            raise InvalidTaskFieldError(
+                "depends_on", "must be a non-empty string"
+            )
+        depends_on = depends_on.strip()
+        if parent_task_id is not None and parent_task_id != depends_on:
+            raise InvalidTaskFieldError(
+                "depends_on", "conflicts with parent_task_id"
+            )
+        if parent_trigger is not None and parent_trigger != "success":
+            raise InvalidTaskFieldError(
+                "depends_on", "conflicts with parent_trigger"
+            )
+        parent_task_id = depends_on
+        parent_trigger = "success"
+
+    trigger = parent_trigger or "none"
+    if trigger not in PARENT_TRIGGERS:
+        raise InvalidTaskFieldError(
+            "parent_trigger", "must be one of: none, success"
+        )
+    if parent_task_id is not None:
+        if not isinstance(parent_task_id, str) or not parent_task_id.strip():
+            raise InvalidTaskFieldError(
+                "parent_task_id", "must be a non-empty string"
+            )
+        parent_task_id = parent_task_id.strip()
+    if trigger == "success" and not parent_task_id:
+        raise InvalidTaskFieldError(
+            "parent_task_id", "is required when parent_trigger='success'"
+        )
+    return parent_task_id, trigger
+
+
 def normalize_retry_policy(
     max_retries: Optional[int],
     retry_delay: Optional[float],

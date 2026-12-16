@@ -129,7 +129,7 @@ class TaskLifecycleManager:
         # 一旦发生过淘汰，缓存不再完整，统计需回退到存储层
         self._cache_evicted = False
         # 终态任务按进入缓存的时间排队，淘汰时直接取队首，避免全量扫描
-        self._terminal_cache_ids: "deque[str]" = deque()
+        self._terminal_cache_ids: deque[str] = deque()
         self._terminal_cache_set: set = set()
         # 缓存可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁保护
         self._lock = threading.Lock()
@@ -186,6 +186,7 @@ class TaskLifecycleManager:
             node_id: str = "default",
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
+            parent_trigger: str = "none",
             restore_pending: bool = True,
             group: Optional[str] = None,
             task_type: str = "",
@@ -211,6 +212,7 @@ class TaskLifecycleManager:
             node_id=node_id,
             ttl=ttl,
             parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger or "none",
             restore_pending=restore_pending,
             group=group,
             task_type=task_type,
@@ -246,6 +248,7 @@ class TaskLifecycleManager:
             node_id: str = "default",
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
+            parent_trigger: str = "none",
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
             group: Optional[str] = None,
             task_type: str = "",
@@ -275,6 +278,7 @@ class TaskLifecycleManager:
             node_id=node_id,
             ttl=ttl,
             parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger or "none",
             restore_pending=False,
             group=group,
             task_type=task_type,
@@ -386,6 +390,8 @@ class TaskLifecycleManager:
             ttl: int = 3600,
             restore_pending: bool = True,
             group: Optional[str] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: str = "none",
             task_type: str = "",
             batch_id: str = "",
             tags: Optional[List[str]] = None,
@@ -420,6 +426,8 @@ class TaskLifecycleManager:
                 ttl=ttl,
                 restore_pending=restore_pending,
                 group=group,
+                parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger or "none",
                 task_type=task_type,
                 batch_id=batch_id,
                 tags=list(tags or []),
@@ -2280,7 +2288,7 @@ class TaskLifecycleManager:
         """用仓储中的终态刷新缓存（终态不会回退，覆盖是安全的）"""
         if not self._cache_enabled:
             return
-          
+
         self._cache_put(task.task_id, task)
 
 

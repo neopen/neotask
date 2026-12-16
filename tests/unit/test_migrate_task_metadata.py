@@ -32,6 +32,8 @@ _NEW_COLUMNS = {
     "lock_fence", "executor_options",
     # v1.10
     "progress_step", "progress_total_steps",
+    # v1.11
+    "parent_trigger", "retry_backoff", "retry_max_delay",
 }
 
 

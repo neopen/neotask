@@ -24,6 +24,9 @@ from typing import (
 from neotask.common.exceptions import (
     BatchSubmitError,
     IdempotencyConflictError,
+    InvalidTaskFieldError,
+    ParentTaskNotFoundError,
+    ParentTaskNotSuccessError,
     QueueFullError,
 )
 from neotask.common.logger import debug, is_debug_enabled, warning
@@ -36,6 +39,7 @@ from neotask.models.idempotency import (
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
     normalize_submission_fields,
+    resolve_parent_trigger,
     validate_idempotency_key,
 )
 from neotask.queue.queue_scheduler import QueueScheduler
@@ -63,6 +67,35 @@ class TaskDispatcher:
         self._queue = queue_scheduler
         self._node_id = node_id
 
+    async def resolve_dependency_block(
+        self,
+        parent_task_id: Optional[str],
+        parent_trigger: str,
+    ) -> bool:
+        """判断子任务是否需要阻塞创建。
+
+        Returns:
+            True: 父任务尚未终态，子任务只落库不入队
+            False: 无依赖或父已成功，可正常入队
+
+        Raises:
+            ParentTaskNotFoundError: 父任务在存储中不存在
+            ParentTaskNotSuccessError: 父任务已是失败/取消终态
+        """
+        if parent_trigger != "success":
+            return False
+        assert parent_task_id is not None
+        parent = await self._lifecycle.get_task(parent_task_id, refresh=True)
+        if parent is None:
+            raise ParentTaskNotFoundError(parent_task_id)
+        if parent.status == TaskStatus.SUCCESS:
+            return False
+        if parent.status.is_terminal():
+            raise ParentTaskNotSuccessError(
+                parent_task_id, parent.status.value
+            )
+        return True
+
     async def dispatch(
         self,
         data: Dict[str, Any],
@@ -71,6 +104,8 @@ class TaskDispatcher:
         delay: float = 0,
         ttl: int = 3600,
         parent_task_id: Optional[str] = None,
+        parent_trigger: Optional[str] = None,
+        depends_on: Optional[str] = None,
         resume_from_checkpoint: bool = False,
         group: Optional[str] = None,
         task_type: Optional[str] = None,
@@ -91,7 +126,10 @@ class TaskDispatcher:
             priority: 优先级
             delay: 延迟执行时间（秒）
             ttl: 结果保留期（秒，终态后按完成时间计算）
-            parent_task_id: 父任务 ID（仅建立关联，不做自动汇总）
+            parent_task_id: 父任务 ID；``parent_trigger="success"`` 时作为依赖父
+            parent_trigger: 父触发方式，``none``（默认，仅关联）或 ``success``
+                （父成功后释放子任务）
+            depends_on: ``parent_task_id`` + ``parent_trigger="success"`` 的语法糖
             resume_from_checkpoint: 是否把该 task_id 遗留的 checkpoint 注入
                 ``data["__checkpoint__"]`` 并落库（需显式 task_id）
             group: 业务分组（可选），用于进程内分组并发/速率限制
@@ -110,7 +148,11 @@ class TaskDispatcher:
         """
         # 公开入口严格校验：系统保留带不对用户开放，越界值直接拒绝
         priority_enum = TaskPriority.coerce(priority)
-
+        parent_task_id, parent_trigger = resolve_parent_trigger(
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
+            depends_on=depends_on,
+        )
         fields = normalize_submission_fields(
             task_type=task_type,
             batch_id=batch_id,
@@ -122,6 +164,26 @@ class TaskDispatcher:
         )
         idempotency_key = validate_idempotency_key(idempotency_key)
 
+        blocked = await self.resolve_dependency_block(
+            parent_task_id, parent_trigger
+        )
+        if blocked:
+            # 延迟/断点续跑路径都会在父成功前直接入队，语义冲突
+            if delay > 0:
+                raise InvalidTaskFieldError(
+                    "delay", "cannot combine with a blocked parent dependency"
+                )
+            if resume_from_checkpoint:
+                raise InvalidTaskFieldError(
+                    "resume_from_checkpoint",
+                    "cannot combine with a blocked parent dependency",
+                )
+            if idempotency_key is not None:
+                raise InvalidTaskFieldError(
+                    "idempotency_key",
+                    "is not supported with a blocked parent dependency yet",
+                )
+
         if idempotency_key is not None:
             return await self._dispatch_idempotent(
                 data=data,
@@ -130,12 +192,30 @@ class TaskDispatcher:
                 delay=delay,
                 ttl=ttl,
                 parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger,
                 resume_from_checkpoint=resume_from_checkpoint,
                 group=group,
                 fields=fields,
                 idempotency_key=idempotency_key,
                 idempotency_ttl=idempotency_ttl,
             )
+
+        # 父任务未终态：先落库为 PENDING 但不入队，等父成功后再释放。
+        # restore_pending=False 确保启动恢复不会把它误入队。
+        if blocked:
+            task = await self._lifecycle.create_task(
+                data=data,
+                task_id=task_id,
+                priority=priority_enum,
+                node_id=self._node_id,
+                ttl=ttl,
+                parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger,
+                restore_pending=False,
+                group=group,
+                **fields,
+            )
+            return task.task_id
 
         if is_debug_enabled():
             debug(
@@ -153,6 +233,7 @@ class TaskDispatcher:
                 node_id=self._node_id,
                 ttl=ttl,
                 parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger,
                 restore_pending=False,
                 group=group,
                 **fields,
@@ -180,6 +261,7 @@ class TaskDispatcher:
                 node_id=self._node_id,
                 ttl=ttl,
                 parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger,
                 restore_pending=False,
                 group=group,
                 **fields,
@@ -205,6 +287,7 @@ class TaskDispatcher:
                     node_id=self._node_id,
                     ttl=ttl,
                     parent_task_id=parent_task_id,
+                    parent_trigger=parent_trigger,
                     restore_pending=False,
                     group=group,
                     **fields,
@@ -219,6 +302,7 @@ class TaskDispatcher:
                     node_id=self._node_id,
                     ttl=ttl,
                     parent_task_id=parent_task_id,
+                    parent_trigger=parent_trigger,
                     push=self._queue.push,
                     group=group,
                     **fields,
@@ -248,6 +332,7 @@ class TaskDispatcher:
         delay: float,
         ttl: int,
         parent_task_id: Optional[str],
+        parent_trigger: str,
         resume_from_checkpoint: bool,
         group: Optional[str],
         fields: Dict[str, Any],
@@ -265,6 +350,7 @@ class TaskDispatcher:
             ttl=ttl,
             task_group=group,
             parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
             task_type=fields["task_type"],
             batch_id=fields["batch_id"],
             tags=fields["tags"],
@@ -284,6 +370,8 @@ class TaskDispatcher:
             ttl=ttl,
             restore_pending=False,
             group=group,
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
             **fields,
         )[0]
         if task_id:
@@ -305,6 +393,7 @@ class TaskDispatcher:
         if result is None:
             return await self._dispatch_idempotent_fallback(
                 task=task,
+                parent_trigger=parent_trigger,
                 idempotency_key=idempotency_key,
                 request_digest=digest,
                 expires_at=expires_at,
@@ -336,6 +425,7 @@ class TaskDispatcher:
         self,
         *,
         task: Task,
+        parent_trigger: str,
         idempotency_key: str,
         request_digest: str,
         expires_at: float,
@@ -365,6 +455,7 @@ class TaskDispatcher:
             node_id=task.node_id,
             ttl=task.ttl,
             parent_task_id=task.parent_task_id,
+            parent_trigger=parent_trigger,
             push=self._queue.push,
             group=task.group,
             task_type=task.task_type,
@@ -604,6 +695,24 @@ class TaskDispatcher:
         task = await self._lifecycle.get_task(task_id, refresh=True)
         if not task or self._queue.is_disabled:
             return False
+        if (
+                task.status == TaskStatus.PENDING
+                and task.parent_trigger == "success"
+                and not task.restore_pending
+        ):
+            try:
+                blocked = await self.resolve_dependency_block(
+                    task.parent_task_id, task.parent_trigger
+                )
+            except (ParentTaskNotFoundError, ParentTaskNotSuccessError) as exc:
+                warning(f"Cannot retry task {task_id}: {exc}")
+                return False
+            if blocked:
+                warning(
+                    f"Cannot retry task {task_id}: still blocked by parent "
+                    f"{task.parent_task_id}"
+                )
+                return False
 
         if task.status.is_terminal():
             if not await self._lifecycle.reset_for_retry(task_id):

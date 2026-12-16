@@ -83,6 +83,8 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
   `data`（对象键排序）、`priority`（整数）、`delay`、`ttl`、`task_group`、`parent_task_id`、
   `task_type`、`batch_id`、`tags`（去重并排序）、`metadata`（键排序）、`max_retries`、
   `retry_delay`、`resume_from_checkpoint`，以及显式 `task_id`（未指定为 `null`）。
+  v1.11 起 `parent_trigger` 仅在非默认值（`success`）时进入摘要；`none` 提交的摘要与
+  1.10 及以前保持一致，升级后旧幂等记录仍可命中。
   摘要带版本前缀，未来调整算法时以 `v2:` 区分，不与旧摘要静默互通。
 - 同键同摘要：不创建任务、不产生事件、不重新执行，直接返回原 `task_id`。原任务可能
   已结束或已被清理，调用方用 `get_task()` 判断当前状态；原任务执行失败不影响该语义。
@@ -173,9 +175,12 @@ failed  → pending   （手动重试）
 | `metadata` | object | 任意 JSON 元数据（v1.7），默认 `{}`；已解析对象，非 JSON 字符串 |
 | `max_retries` | int \| null | 单任务重试次数覆盖（v1.7）；`null` 表示继承全局配置 |
 | `retry_delay` | float \| null | 单任务重试间隔覆盖（v1.7，秒）；`null` 表示继承全局配置 |
+| `retry_backoff` | string | 重试退避方式（v1.11）：`""`（linear）/ `fixed` / `exponential` |
+| `retry_max_delay` | float \| null | 指数退避上限（v1.11，秒）；`null` 表示不封顶 |
 | `error_info` | object \| null | 结构化错误（v1.7），无错误为 `null`；结构见第 9 节 |
 | `checkpoint_version` | int | 最近 checkpoint 版本，`0` 表示没有 |
-| `parent_task_id` | string | 父任务 ID，无则为 `""` |
+| `parent_task_id` | string | 父任务 ID，无则为 `""`；`parent_trigger="success"` 时为依赖父 |
+| `parent_trigger` | string | 父触发方式（v1.11）：`none`（默认，仅关联）/ `success`（父成功后才释放执行） |
 | `estimated_cost` | float | 成本金额，未上报为 `0.0` |
 | `cost_tracking` | string | 成本明细 JSON 字符串，无则 `""` |
 | `queue_wait_ms` | float \| null | 排队耗时（`started_at - created_at`） |
@@ -190,6 +195,12 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串；`executor_options`
 序列化后 ≤ 64 KiB。字段可缺省，缺省取上表默认值；旧 SQLite 库启动时自动补列，
 旧任务按默认值读取。
+
+v1.11 依赖字段：`parent_trigger` 只接受 `none` / `success`；`success` 要求
+`parent_task_id` 非空。`depends_on=parent_id` 是 `parent_task_id=parent_id` +
+`parent_trigger="success"` 的语法糖，冲突参数抛 `InvalidTaskFieldError`。父任务未终态
+时子任务只落库不入队（`restore_pending=false`），父成功后再释放；父失败/取消/缺失
+按第 13 节错误码处理。
 
 内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
 锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验
@@ -723,6 +734,12 @@ terminal commit → outbox → publish → target ack → mark acked
 | `HANDLER_ERROR` | Handler 抛异常，重试耗尽 | `error_info` |
 | `BUSINESS_FAILURE` | `report_failure` 判定的业务失败 | `error_info` |
 | `EXECUTOR_ERROR` | 执行器异常终止（线程/进程崩溃） | `error_info` |
+| `PARENT_FAILED` | 依赖父任务失败（v1.11） | `error_info` |
+| `PARENT_CANCELLED` | 依赖父任务取消（v1.11） | `error_info` |
+| `PARENT_MISSING` | 依赖父任务记录缺失（v1.11） | `error_info` |
+| `PARENT_RESULT_INVALID` | 链式结果注入不可序列化（v1.11） | `error_info` |
+| `PARENT_NOT_FOUND` | 提交时父任务不存在（v1.11） | `ParentTaskNotFoundError` |
+| `PARENT_NOT_SUCCESS` | 提交时父任务已失败/取消（v1.11） | `ParentTaskNotSuccessError` |
 | `IDEMPOTENCY_CONFLICT` | 同幂等键、不同提交参数 | `IdempotencyConflictError` |
 | `IDEMPOTENCY_KEY_INVALID` | 幂等键为空或超过 255 字符 | `InvalidTaskFieldError` |
 | `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `tags` / `metadata` 非法或超限 | `InvalidTaskFieldError` |

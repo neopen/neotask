@@ -553,6 +553,9 @@ class TaskEngine:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
     ) -> str:
         """提交任务
 
@@ -572,6 +575,9 @@ class TaskEngine:
             idempotency_key: 幂等键（v1.7）
             idempotency_ttl: 幂等记录存活时间（秒）
             executor_options: 执行器透传选项（v1.8，不透明 JSON）
+            parent_task_id: 父任务 ID；``parent_trigger="success"`` 时作为依赖父
+            parent_trigger: 父触发方式（``none`` / ``success``，v1.11）
+            depends_on: ``parent_task_id`` + ``parent_trigger="success"`` 的语法糖
 
         Returns:
             task_id
@@ -583,6 +589,9 @@ class TaskEngine:
             priority=priority,
             delay=delay,
             ttl=ttl,
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
+            depends_on=depends_on,
             group=group,
             task_type=task_type,
             batch_id=batch_id,

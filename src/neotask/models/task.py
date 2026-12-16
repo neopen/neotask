@@ -10,12 +10,12 @@ See LICENSE File For Details.
 @Time: 2026/4/1 18:23
 """
 
+import copy
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
-import copy
-import json
 
 from neotask.common.exceptions import InvalidPriorityError
 
@@ -152,12 +152,18 @@ class Task:
     max_retries: Optional[int] = None
     #: v1.7 单任务重试间隔覆盖（秒）；None 继承全局配置
     retry_delay: Optional[float] = None
+    #: v1.11 重试退避方式：空串等价 linear；可选 fixed / exponential
+    retry_backoff: str = ""
+    #: v1.11 指数退避上限（秒）；None 表示不封顶
+    retry_max_delay: Optional[float] = None
     #: v1.7 结构化错误；仅终态失败任务有值
     error_info: Optional[Dict[str, Any]] = None
     #: checkpoint 版本号，0 表示没有 checkpoint
     checkpoint_version: int = 0
-    #: 父任务 ID；仅建立关联，父子完成汇总由调用方负责
+    #: 父任务 ID；``parent_trigger="success"`` 时作为依赖父
     parent_task_id: Optional[str] = None
+    #: v1.11 父触发方式：none = 仅关联；success = 父成功后才释放执行
+    parent_trigger: str = "none"
     #: 可聚合的成本金额（多币种时按明细中的 currency 解读）
     estimated_cost: float = 0.0
     #: 成本明细 ``{tokens_in, tokens_out, api_calls, currency}``，落库为 JSON 文本
@@ -200,9 +206,12 @@ class Task:
             "metadata": dict(self.metadata or {}),
             "max_retries": self.max_retries,
             "retry_delay": self.retry_delay,
+            "retry_backoff": self.retry_backoff or "",
+            "retry_max_delay": self.retry_max_delay,
             "error_info": dict(self.error_info) if self.error_info else None,
             "checkpoint_version": self.checkpoint_version,
             "parent_task_id": self.parent_task_id or "",
+            "parent_trigger": self.parent_trigger or "none",
             "estimated_cost": self.estimated_cost,
             "cost_tracking": json.dumps(self.cost_tracking) if self.cost_tracking else "",
             "queue_wait_ms": self.queue_wait_ms,
@@ -308,9 +317,15 @@ class Task:
                 float(data["retry_delay"])
                 if data.get("retry_delay") is not None else None
             ),
+            retry_backoff=data.get("retry_backoff") or "",
+            retry_max_delay=(
+                float(data["retry_max_delay"])
+                if data.get("retry_max_delay") is not None else None
+            ),
             error_info=_parse_json_field(data.get("error_info"), dict),
             checkpoint_version=int(data.get("checkpoint_version") or 0),
             parent_task_id=data.get("parent_task_id") or None,
+            parent_trigger=data.get("parent_trigger") or "none",
             estimated_cost=float(data.get("estimated_cost") or 0.0),
             cost_tracking=parse_json(data.get("cost_tracking")) or {},
             queue_wait_ms=(

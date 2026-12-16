@@ -30,6 +30,8 @@ from typing import (
 
 from neotask.common.constants import EventType, RequeueSource, SystemPriority
 from neotask.common.exceptions import (
+    ParentTaskNotFoundError,
+    ParentTaskNotSuccessError,
     UnknownGroupError,
     UnsupportedFeatureError,
     WaitAllTimeoutError,
@@ -51,6 +53,7 @@ from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatu
 from neotask.models.task_fields import (
     normalize_submission_fields,
     resolve_group_alias,
+    resolve_parent_trigger,
 )
 from neotask.monitor.health import SystemHealthChecker
 from neotask.monitor.metrics import MetricsCollector
@@ -1061,6 +1064,8 @@ class TaskPool:
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
             rate_limit_key: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
     ) -> str:
         """提交任务（同步）
 
@@ -1071,6 +1076,9 @@ class TaskPool:
         （结构化字段）、``max_retries`` / ``retry_delay``（单任务重试覆盖）
         与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）。
         v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
+        v1.11 新增 ``parent_trigger`` / ``depends_on``：``depends_on=parent_id``
+        等价于 ``parent_task_id=parent_id, parent_trigger="success"``，
+        父任务成功后子任务才入队执行。
         """
         group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
@@ -1098,6 +1106,8 @@ class TaskPool:
                     else idempotency_ttl
                 ),
                 executor_options=executor_options,
+                parent_trigger=parent_trigger,
+                depends_on=depends_on,
             )
         )
         return result.task_id if hasattr(result, 'task_id') else result
@@ -1122,6 +1132,8 @@ class TaskPool:
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
             rate_limit_key: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
     ) -> str:
         """提交任务（异步）；参数语义同 :meth:`submit`。"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1149,6 +1161,8 @@ class TaskPool:
                 else idempotency_ttl
             ),
             executor_options=executor_options,
+            parent_trigger=parent_trigger,
+            depends_on=depends_on,
         )
         return result.task_id if hasattr(result, 'task_id') else result
 
@@ -1209,6 +1223,9 @@ class TaskPool:
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
             rate_limit_key: Optional[str] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
@@ -1224,6 +1241,9 @@ class TaskPool:
                 task_type=task_type, batch_id=batch_id, tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
+                parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger,
+                depends_on=depends_on,
             )
         )
 
@@ -1242,11 +1262,22 @@ class TaskPool:
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
             rate_limit_key: Optional[str] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
+        parent_task_id, parent_trigger = resolve_parent_trigger(
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
+            depends_on=depends_on,
+        )
+        await self._dispatcher.resolve_dependency_block(
+            parent_task_id, parent_trigger
+        )
         fields = normalize_submission_fields(
             task_type=task_type,
             batch_id=batch_id,
@@ -1263,6 +1294,8 @@ class TaskPool:
             ttl=ttl,
             restore_pending=False,
             group=group,
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
             **fields,
         )
         if resume_from_checkpoint:
@@ -1284,6 +1317,16 @@ class TaskPool:
         if not task or task.status != TaskStatus.PENDING:
             self._forget_unenqueued(task_id)
             return False
+        if task.parent_trigger == "success" and not task.restore_pending:
+            # 依赖未释放时由父任务终态推进；父已成功则允许手动入队
+            try:
+                blocked = await self._dispatcher.resolve_dependency_block(
+                    task.parent_task_id, task.parent_trigger
+                )
+            except (ParentTaskNotFoundError, ParentTaskNotSuccessError):
+                blocked = True
+            if blocked:
+                return False
         if self._queue_scheduler.is_disabled:
             return False
         queued = await self._lifecycle.enqueue_pending_task(

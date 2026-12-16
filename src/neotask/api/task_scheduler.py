@@ -28,7 +28,7 @@ from typing import (
 )
 
 from neotask.api.task_pool import MetricsSubscription, TaskPool, TaskPoolConfig
-from neotask.common.exceptions import UnknownGroupError
+from neotask.common.exceptions import InvalidTaskFieldError, UnknownGroupError
 from neotask.common.logger import debug, warning
 from neotask.event.bus import EventBus
 from neotask.models.config import SchedulerConfig, StorageType
@@ -539,6 +539,23 @@ class TaskScheduler:
 
     # ========== 延时任务 API ==========
 
+    def _reject_dependency_args(
+            self,
+            depends_on: Optional[str],
+            parent_trigger: Optional[str],
+            parent_task_id: Optional[str] = None,
+    ) -> None:
+        """延迟/周期入口不建立依赖：提升时不检查父状态，语义会静默失效。"""
+        if (
+                depends_on is not None
+                or parent_trigger is not None
+                or parent_task_id is not None
+        ):
+            raise InvalidTaskFieldError(
+                "depends_on",
+                "is not supported by delayed or periodic submissions",
+            )
+
     def _check_group(self, group: Optional[str]) -> None:
         """校验分组登记状态：strict 模式报错，否则每个未知分组只告警一次"""
         if not group:
@@ -576,6 +593,8 @@ class TaskScheduler:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             rate_limit_key: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
     ) -> str:
         """提交延时任务
 
@@ -602,6 +621,7 @@ class TaskScheduler:
         设计模式: Delegation Pattern - 委托给TaskPool
         """
         group = resolve_group_alias(group, rate_limit_key)
+        self._reject_dependency_args(depends_on, parent_trigger)
         self._ensure_running()
         if self._time_wheel and delay_seconds > 0 and idempotency_key is None:
             return self._run_async(self._submit_delayed_via_time_wheel(
@@ -644,12 +664,15 @@ class TaskScheduler:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             rate_limit_key: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
     ) -> str:
         """提交延时任务（异步版本）；参数语义同 :meth:`submit_delayed`。
 
         设计模式: Delegation Pattern - 委托给TaskPool
         """
         group = resolve_group_alias(group, rate_limit_key)
+        self._reject_dependency_args(depends_on, parent_trigger)
         self._ensure_running()
         if self._time_wheel and delay_seconds > 0 and idempotency_key is None:
             return await self._submit_delayed_via_time_wheel(
@@ -692,6 +715,8 @@ class TaskScheduler:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             rate_limit_key: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
     ) -> str:
         """在指定时间点执行任务
 
@@ -715,6 +740,7 @@ class TaskScheduler:
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
             idempotency_ttl=idempotency_ttl,
+            depends_on=depends_on, parent_trigger=parent_trigger,
         )
 
     async def submit_at_async(
@@ -734,6 +760,8 @@ class TaskScheduler:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             rate_limit_key: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
     ) -> str:
         """在指定时间点执行任务（异步版本）"""
         delay_seconds = max(0.0, (execute_at - datetime.now()).total_seconds())
@@ -744,6 +772,7 @@ class TaskScheduler:
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
             idempotency_ttl=idempotency_ttl,
+            depends_on=depends_on, parent_trigger=parent_trigger,
         )
 
     async def _submit_delayed_via_time_wheel(
@@ -821,6 +850,8 @@ class TaskScheduler:
             missed_policy: Optional[str] = None,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
     ) -> str:
         """按固定间隔周期执行任务
 
@@ -841,6 +872,7 @@ class TaskScheduler:
         设计模式: Factory Pattern - 创建周期任务
         """
         group = resolve_group_alias(group, rate_limit_key)
+        self._reject_dependency_args(depends_on, parent_trigger)
         self._ensure_running()
         self._warn_if_periodic_not_durable()
         self._check_group(group)
@@ -897,6 +929,8 @@ class TaskScheduler:
             missed_policy: Optional[str] = None,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
     ) -> str:
         """
         按Cron表达式周期执行任务
@@ -917,6 +951,7 @@ class TaskScheduler:
         设计模式: Factory Pattern - 创建Cron任务
         """
         group = resolve_group_alias(group, rate_limit_key)
+        self._reject_dependency_args(depends_on, parent_trigger)
         self._ensure_running()
         self._warn_if_periodic_not_durable()
         self._check_group(group)
@@ -1105,6 +1140,8 @@ class TaskScheduler:
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
     ) -> str:
         """提交即时任务
 
@@ -1114,7 +1151,9 @@ class TaskScheduler:
             priority: 优先级
             delay: 延迟执行时间（秒）
             ttl: 结果保留期（秒，终态后按完成时间计算）
-            parent_task_id: 父任务ID（可选，仅建立关联）
+            parent_task_id: 父任务ID（可选）；``parent_trigger="success"`` 时作为依赖父
+            parent_trigger: 父触发方式，``none``（默认）或 ``success``
+            depends_on: ``parent_task_id`` + ``parent_trigger="success"`` 的语法糖
             resume_from_checkpoint: 是否从该 task_id 遗留的 checkpoint 续跑
             group: 业务分组（可选）
             rate_limit_key: ``group`` 的别名（可选）
@@ -1125,8 +1164,11 @@ class TaskScheduler:
         设计模式: Delegation Pattern - 委托给TaskPool
         """
         return self._pool.submit(
-            data, task_id, priority, delay, ttl, parent_task_id,
-            resume_from_checkpoint, group, rate_limit_key,
+            data, task_id=task_id, priority=priority, delay=delay, ttl=ttl,
+            parent_task_id=parent_task_id,
+            resume_from_checkpoint=resume_from_checkpoint,
+            group=group, rate_limit_key=rate_limit_key,
+            parent_trigger=parent_trigger, depends_on=depends_on,
         )
 
     async def submit_async(
@@ -1140,11 +1182,16 @@ class TaskScheduler:
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
     ) -> str:
         """提交即时任务（异步版本）"""
         return await self._pool.submit_async(
-            data, task_id, priority, delay, ttl, parent_task_id,
-            resume_from_checkpoint, group, rate_limit_key,
+            data, task_id=task_id, priority=priority, delay=delay, ttl=ttl,
+            parent_task_id=parent_task_id,
+            resume_from_checkpoint=resume_from_checkpoint,
+            group=group, rate_limit_key=rate_limit_key,
+            parent_trigger=parent_trigger, depends_on=depends_on,
         )
 
     def submit_many(

@@ -1572,6 +1572,18 @@ class TaskScheduler:
         """
         return self._pool.retry(task_id, delay)
 
+    def update_priority(
+            self, task_id: str, priority: Union[int, TaskPriority]
+    ) -> bool:
+        """修改 PENDING 任务优先级（同步）；语义见 :meth:`TaskPool.update_priority`。"""
+        return self._pool.update_priority(task_id, priority)
+
+    async def update_priority_async(
+            self, task_id: str, priority: Union[int, TaskPriority]
+    ) -> bool:
+        """修改 PENDING 任务优先级（异步）；语义见 :meth:`TaskPool.update_priority`。"""
+        return await self._pool.update_priority_async(task_id, priority)
+
     def signal(self, task_id: str, payload: Any = None) -> bool:
         """向等待中的任务发送信号（同步）
 

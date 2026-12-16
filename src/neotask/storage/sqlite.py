@@ -2131,6 +2131,17 @@ class SQLiteQueueRepository(QueueRepository):
             await cursor.close()
         return row is not None and row[0] is not None
 
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        await self._ensure_init()
+        cursor = await self._conn.execute(
+            "UPDATE queue SET priority = ? WHERE task_id = ?",
+            (priority, task_id),
+        )
+        changed = cursor.rowcount
+        await cursor.close()
+        await self._conn.commit()
+        return changed > 0
+
     async def promote_delayed(self) -> int:
         await self._ensure_init()
         conn = self._conn

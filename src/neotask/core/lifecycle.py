@@ -378,6 +378,28 @@ class TaskLifecycleManager:
             return False
         return True
 
+    async def update_task_priority(
+            self,
+            task_id: str,
+            priority: Union[int, TaskPriority],
+    ) -> bool:
+        """仅更新 PENDING 任务的用户优先级（CAS）；非 PENDING 或不存在返回 False。"""
+        priority_enum = TaskPriority.coerce(priority)
+        task = await self.get_task(task_id, refresh=True)
+        if task is None or task.status != TaskStatus.PENDING:
+            return False
+        if task.priority == priority_enum:
+            return True
+        task.priority = priority_enum
+        if not await self._task_repo.save_fields_if_status(
+            task, ("priority",), TaskStatus.PENDING
+        ):
+            self._cache_discard(task_id)
+            return False
+        if self._cache_enabled:
+            self._cache_put(task_id, task)
+        return True
+
     async def create_tasks(
             self,
             data_list: List[Dict[str, Any]],

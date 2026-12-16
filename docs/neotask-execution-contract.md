@@ -317,6 +317,18 @@ exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延
 | `last_error` | object | `{code, retryable}`，取自 `error_info`；无结构化错误时 `code=null, retryable=false` |
 | `suggestions` | array[string] | 确定性规则文案（依赖阻塞/父状态、延迟与排队、等待信号、运行中、错误码、重试耗尽/不可重试等），不做概率诊断 |
 
+### 7.4 优先级调整 `update_priority()`（v1.11）
+
+`update_priority[_async](task_id, priority) -> bool`：
+
+- 仅接受 `PENDING` 任务与用户优先级 `0–3`；非法值抛 `InvalidPriorityError`，
+  任务不存在或非 `PENDING` 返回 `false`（不抢占 `RUNNING`，不设置系统保留带）。
+- 先以 `save_fields_if_status`（期望 `PENDING`）CAS 更新任务 `priority` 字段，再对
+  即时/延迟队列执行 `reprioritize`；队列重排失败不回滚任务字段（best-effort），
+  字段已更新时仍返回 `true`。阻塞或未入队的 `PENDING` 任务仅更新字段，后续释放 /
+  入队时按新优先级生效。
+- 延迟任务只更新优先级记录，到期提升时按新值进入就绪队列；不新增事件。
+
 ---
 
 ## 8. 事件契约

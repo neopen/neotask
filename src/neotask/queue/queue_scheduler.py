@@ -568,6 +568,14 @@ class QueueScheduler:
             "delayed": await self._delayed_queue.contains(task_id),
         }
 
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        """修改队列中任务优先级（即时或延迟）；任务不在队列返回 False"""
+        if self._priority_queue.supports_persistent_delayed:
+            return await self._priority_queue.reprioritize(task_id, priority)
+        if await self._priority_queue.reprioritize(task_id, priority):
+            return True
+        return await self._delayed_queue.reprioritize(task_id, priority)
+
     async def pause(self) -> None:
         """暂停出队（但可以继续入队）
 

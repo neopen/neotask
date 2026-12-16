@@ -1499,6 +1499,34 @@ class TaskPool:
             self._forget_unenqueued(task_id)
         return queued
 
+    def update_priority(
+            self, task_id: str, priority: Union[int, TaskPriority]
+    ) -> bool:
+        """修改 PENDING 任务优先级（同步）
+
+        仅接受用户优先级 ``0–3``（非法值抛 ``InvalidPriorityError``），
+        不抢占 ``RUNNING`` 任务，不设置系统保留优先级。先以 CAS 更新任务
+        字段，再尝试重排队列（即时/延迟）；队列重排失败不回滚任务字段
+        （best-effort）。延后释放的阻塞子任务也只更新字段，释放时按新值入队。
+        """
+        self._ensure_running()
+        return self._run_coroutine(self.update_priority_async(task_id, priority))
+
+    async def update_priority_async(
+            self, task_id: str, priority: Union[int, TaskPriority]
+    ) -> bool:
+        """修改 PENDING 任务优先级（异步）；语义同 :meth:`update_priority`。"""
+        priority_enum = TaskPriority.coerce(priority)
+        updated = await self._lifecycle.update_task_priority(
+            task_id, priority_enum
+        )
+        if not updated:
+            return False
+        await self._queue_scheduler.reprioritize(
+            task_id, priority_enum.value
+        )
+        return True
+
     def submit_batch(
             self,
             tasks: List[Dict[str, Any]],

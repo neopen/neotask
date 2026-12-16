@@ -2371,6 +2371,7 @@ class RedisQueueRepository(QueueRepository):
         self._push_batch_capacity_script: Optional[Any] = None
         self._push_batch_atomic_script: Optional[Any] = None
         self._clear_script: Optional[Any] = None
+        self._reprioritize_script: Optional[Any] = None
 
     async def _get_client(self) -> Any:
         """Get Redis client with connection pooling."""
@@ -2659,6 +2660,31 @@ class RedisQueueRepository(QueueRepository):
         client = await self._get_client()
         score = await client.zscore(self._delayed_key, task_id)
         return score is not None
+
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        """修改队列中任务优先级：即时队列覆盖分数，延迟队列更新优先级哈希。"""
+        client = await self._get_client()
+        if self._reprioritize_script is None:
+            self._reprioritize_script = client.register_script("""
+                if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+                    redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+                    return 1
+                end
+                if redis.call('ZSCORE', KEYS[2], ARGV[1]) then
+                    redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
+                    return 1
+                end
+                return 0
+            """)
+        outcome = await self._reprioritize_script(
+            keys=[
+                self._queue_key,
+                self._delayed_key,
+                self._delayed_priority_key,
+            ],
+            args=[task_id, priority],
+        )
+        return int(outcome) == 1
 
     async def pause(self) -> None:
         """暂停队列"""

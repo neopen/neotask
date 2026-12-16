@@ -1,6 +1,6 @@
 # NeoTask v1.11.0 实施计划（单父任务依赖与执行策略）
 
-> 状态：C1–C6 已实施（2026-12-16），C7 待开发
+> 状态：C1–C7 已实施（2026-12-16），C8 待开发
 > 版本归属：v1.11.0（minor）
 > 前置版本：v1.10.0 已发布（2026-12-16；tag、PyPI wheel/sdist 与 GitHub Release 已核实）
 > 范围来源：用户 2026-12-16 确认“先细化计划再开发”；1.11 范围沿用 roadmap 七点六之二
@@ -42,6 +42,12 @@
   `QueueRepository.is_delayed` 区分即时/延迟队列；依赖阻塞、有效重试参数与
   `next_delay`、最后错误码及确定性 suggestions；TaskScheduler 同步转发；Web 任务
   详情附加 `explain` 并展示依赖与诊断区块，读取失败降级为 None。契约见第 7.3 节。
+- C7 已落地（2026-12-16）：`update_priority[_async]` 仅 PENDING、用户 0–3（非法值
+  抛 `InvalidPriorityError`）；生命周期 CAS 更新字段后调用
+  `QueueRepository.reprioritize`：Memory 重排堆、SQLite 单语句 UPDATE queue、
+  Redis Lua 即时队列 ZADD / 延迟队列 HSET 优先级哈希；延迟队列（含 Memory 内部
+  延迟队列）同步更新提升优先级；队列失败不回滚字段；阻塞/未入队仅更新字段；
+  TaskScheduler 同步转发。契约见第 7.4 节。
 
 ## 1. 目标与非目标
 

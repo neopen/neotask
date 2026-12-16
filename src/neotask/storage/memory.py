@@ -1445,6 +1445,13 @@ class MemoryQueueRepository(QueueRepository):
         with self._lock:
             return task_id in self._present
 
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        with self._lock:
+            if task_id not in self._present:
+                return False
+            self._enqueue_locked(task_id, priority)
+            return True
+
     async def count_by_priority(self) -> Dict[Any, int]:
         """统计各优先级排队任务数（跳过墓碑；系统保留带聚合为 ``system``）"""
         with self._lock:

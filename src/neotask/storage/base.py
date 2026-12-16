@@ -1101,6 +1101,10 @@ class QueueRepository(ABC):
         """任务是否位于延迟队列；不支持持久化延迟的后端返回 False。"""
         return False
 
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        """就地修改队列中任务优先级；任务不在队列则返回 False。"""
+        return False
+
     async def snapshot(self) -> List[Tuple[str, int, float]]:
         """返回队列快照 ``(task_id, priority, remaining_delay)``。
 

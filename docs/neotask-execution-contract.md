@@ -137,7 +137,7 @@ failed  → pending   （手动重试）
 
 `waiting` 的额外约束：
 
-- 进入等待即释放 worker 槽位，不参与 `ttl` 执行超时、心跳续期与故障回收，等待期间不触发自动重试；节点下线不影响等待任务，任何节点都可 `signal`。
+- 进入等待即释放 worker 槽位，不参与结果保留期、心跳续期与故障回收，等待期间不触发自动重试；节点下线不影响等待任务，任何节点都可 `signal`。
 - 唤醒后转 `pending` 重新入队，并以 `pending → running` 重新执行 Handler（见第 9 节的可重入重放约定）。
 - 读方必须把 `waiting` 视为非终态：不得重新入队、回收或统计为成功/失败；不认识该状态的旧版本应跳过处理而不是终结任务。
 
@@ -155,9 +155,11 @@ failed  → pending   （手动重试）
 | `priority` | int | 用户声明优先级，`0` 最高 → `3` 最低；默认 `2`。v1.9 起系统内部重排队使用保留优先级带，但不写入该字段（任务声明值不变） |
 | `progress` | float | `0.0` – `1.0` |
 | `progress_message` | string | 最近一次进度消息，无则 `""` |
+| `progress_step` | int \| null | 可选阶段序号（v1.10，从 1 开始）；未上报为 `null` |
+| `progress_total_steps` | int \| null | 可选阶段总数（v1.10）；未上报为 `null` |
 | `node_id` | string | 执行节点标识，未分配为 `""` |
 | `retry_count` | int | 已重试次数 |
-| `ttl` | int | 任务超时秒数，默认 `3600` |
+| `ttl` | int | 结果保留期（秒）；终态后按完成时间 + `ttl` 清理，默认 `3600` |
 | `created_at` | string | ISO 8601，带时区 |
 | `started_at` | string | 未开始为 `""` |
 | `completed_at` | string | 未结束为 `""` |
@@ -309,7 +311,7 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 | `task.signal_received` | `{signal, payload}`；`payload` 为 `signal` 调用传入的任意 JSON 值（v1.3） |
 | `task.signal_reverted` | `{old_status: "pending"}`；唤醒后重新入队失败、任务回退到 `waiting` 时发布（v1.3） |
 | `task.retry` | 自动重试：`{error, retry_count, max_retries, old_status}`；手动重试：`{retry_count, manual: true, old_status}` |
-| `task.progress` | `{progress, message, timestamp}` |
+| `task.progress` | `{progress, message, step, total_steps, timestamp}`；`step` / `total_steps` 为 v1.10 可选字段，未上报为 `null` |
 | `task.status_changed` | `{old_status, new_status}` |
 | `task.deleted` | `null` |
 | `task.reclaimed` | 失败回收：`{reason, action: "failed"}`；重新入队：`{reason, retry_count, action: "requeued"}` |
@@ -409,7 +411,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 自动重试、手动重试与信号唤醒都会把最近 checkpoint 注入 `task.data["__checkpoint__"]`。
 - 等待唤醒是**可重入重放**：Handler 从最近 checkpoint 恢复后从头执行，`wait_for_signal` 命中已到达的信号时直接返回 payload 而不再次挂起。与自动重试同一约定——Handler 必须在挂起前保存 checkpoint，并保证重复执行不产生重复副作用。
 - `resume_from_checkpoint=True` 只作用于新的提交（`submit` / `create_pending_task`），与 `max_retries` 相互独立：前者决定首次执行前是否注入历史状态，后者只决定异常后的重试次数。
-- 单任务执行策略覆盖（v1.7）：`ttl` 原本就是逐任务字段，承担单任务超时；v1.7 增加
+- 单任务执行策略覆盖（v1.7）：`ttl` 原本就是逐任务字段，承担单任务结果保留期；v1.7 增加
   `max_retries` 与 `retry_delay` 的逐任务覆盖，未填写时继承全局配置。覆盖不改变等待、
   限流、checkpoint 与取消语义，也不消耗额外重试预算。自动重试延迟公式不变：
   `生效 retry_delay * retry_count`；`task.retry` 负载中的 `max_retries` 为生效值（覆盖或全局）。

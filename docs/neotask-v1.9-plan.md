@@ -1,6 +1,6 @@
 # NeoTask v1.9.0 实施计划（生产运维、调度增强与单机多进程）
 
-> 状态：C1–C8 已实施并完成分套件门禁，待发布评审（2026-12-13）
+> 状态：已发布 v1.9.0（2026-12-14；tag、PyPI 与 GitHub Release 已核实）
 > 版本归属：v1.9.0（minor）
 > 范围来源：[neotask-roadmap.md](./neotask-roadmap.md) 第七点六节（2026-12-11 用户确认）
 > 关联文档：[neotask-execution-contract.md](./neotask-execution-contract.md)、[AGENTS.md](../AGENTS.md)

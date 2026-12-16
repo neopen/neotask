@@ -16,7 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import (
     Any,
     Callable,
@@ -48,11 +48,14 @@ from neotask.lock.factory import LockFactory
 from neotask.models.config import LockConfig, StorageConfig, StorageType, TaskPoolConfig
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
-from neotask.models.task_fields import normalize_submission_fields
+from neotask.models.task_fields import (
+    normalize_submission_fields,
+    resolve_group_alias,
+)
 from neotask.monitor.health import SystemHealthChecker
 from neotask.monitor.metrics import MetricsCollector
 from neotask.monitor.reporter import ConsoleReporter, ReporterManager
-from neotask.queue.dead_letter import DeadLetterQueue
+from neotask.queue.dead_letter import DeadLetterEntry, DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.factory import StorageFactory
 from neotask.storage.memory import MemoryContextStore
@@ -336,7 +339,8 @@ class TaskPool:
                     redis_url=self._config.redis_url,  # 直接传 URL
                     task_repo=self._task_repo,
                     config=heartbeat_config,
-                    queue_scheduler=self._queue_scheduler
+                    queue_scheduler=self._queue_scheduler,
+                    summary_provider=self._heartbeat_summary_async,
                 )
 
             # 3. 死信队列，供回收器和 Worker 池投递最终失败的任务
@@ -1056,6 +1060,7 @@ class TaskPool:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交任务（同步）
 
@@ -1067,6 +1072,7 @@ class TaskPool:
         与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）。
         v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         result = self._run_coroutine(
@@ -1115,8 +1121,10 @@ class TaskPool:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交任务（异步）；参数语义同 :meth:`submit`。"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         result = await self._dispatcher.dispatch(
@@ -1150,6 +1158,7 @@ class TaskPool:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1159,11 +1168,12 @@ class TaskPool:
         Args:
             tasks: 任务数据列表
             priority: 优先级
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
 
         Returns:
             实际提交成功的 task_id 列表
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
@@ -1176,8 +1186,10 @@ class TaskPool:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步）"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return await self._dispatcher.dispatch_many(tasks, priority, ttl, group)
@@ -1196,12 +1208,14 @@ class TaskPool:
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
         供外部调度组件（如时间轮）自行决定入队时机：任务先落库为 PENDING，
         到期后再调用 :meth:`enqueue_task` 推进队列。
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
@@ -1227,8 +1241,10 @@ class TaskPool:
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         fields = normalize_submission_fields(
@@ -1289,6 +1305,7 @@ class TaskPool:
             ttl: int = 3600,
             partial_on_error: bool = False,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（同步）
 
@@ -1297,6 +1314,7 @@ class TaskPool:
         成功，返回包含 ``succeeded`` / ``failed`` 的
         :class:`BatchSubmitResult`。
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
@@ -1313,8 +1331,10 @@ class TaskPool:
             ttl: int = 3600,
             partial_on_error: bool = False,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（异步，默认全有或全无）"""
+        group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
         return await self._dispatcher.dispatch_batch_atomic(
@@ -1646,6 +1666,93 @@ class TaskPool:
     ) -> int:
         repository = self._require_event_repo()
         return int(await repository.purge_dead_letters(consumer))
+
+    async def count_dead_letters_async(
+            self, consumer: Optional[str] = None
+    ) -> int:
+        """统计事件死信数量（异步）。"""
+        repository = self._require_event_repo()
+        return int(await repository.count_dead_letters(consumer))
+
+    def _require_task_dead_letter(self) -> DeadLetterQueue:
+        if self._config.storage_type != StorageType.REDIS:
+            raise UnsupportedFeatureError(
+                "task dead letters", "requires redis storage"
+            )
+        if self._dead_letter is None:
+            raise UnsupportedFeatureError(
+                "task dead letters", "disabled in configuration"
+            )
+        return self._dead_letter
+
+    @staticmethod
+    def _task_dead_letter_view(entry: DeadLetterEntry) -> Dict[str, Any]:
+        original = entry.original_task or {}
+        return {
+            "task_id": entry.task_id,
+            "reason": entry.reason.value,
+            "failure_count": entry.failure_count,
+            "last_error": entry.last_error,
+            "created_at": entry.created_at,
+            "status": original.get("status"),
+            "priority": original.get("priority"),
+            "task_type": original.get("task_type") or "",
+        }
+
+    @staticmethod
+    def _parse_task_dead_letter_reason(
+            reason: Optional[str]
+    ) -> Optional[DeadLetterReason]:
+        if not reason:
+            return None
+        try:
+            return DeadLetterReason(reason)
+        except ValueError as exc:
+            raise ValueError(f"unknown dead letter reason: {reason}") from exc
+
+    async def list_task_dead_letters_async(
+            self,
+            limit: int = 100,
+            offset: int = 0,
+            reason: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """列出任务死信（异步，只读；仅 Redis）。"""
+        dead_letter = self._require_task_dead_letter()
+        entries = await dead_letter.list(
+            limit=limit,
+            offset=offset,
+            reason=self._parse_task_dead_letter_reason(reason),
+        )
+        return [self._task_dead_letter_view(entry) for entry in entries]
+
+    async def count_task_dead_letters_async(
+            self, reason: Optional[str] = None
+    ) -> int:
+        """统计任务死信数量（异步，只读；仅 Redis）。"""
+        dead_letter = self._require_task_dead_letter()
+        if not reason:
+            return int(await dead_letter.count())
+        entries = await dead_letter.list(
+            limit=1000,
+            reason=self._parse_task_dead_letter_reason(reason),
+        )
+        return len(entries)
+
+    async def task_dead_letter_stats_async(self) -> Dict[str, Any]:
+        """任务死信原因分布（异步，最多扫描最新 1000 条）。"""
+        dead_letter = self._require_task_dead_letter()
+        total = int(await dead_letter.count())
+        entries = await dead_letter.list(limit=1000)
+        counts: Dict[str, int] = {}
+        for entry in entries:
+            reason = entry.reason.value
+            counts[reason] = counts.get(reason, 0) + 1
+        return {
+            "total": total,
+            "by_reason": counts,
+            "scanned": len(entries),
+            "truncated": total > len(entries),
+        }
 
     def list_tasks(
             self,
@@ -2135,6 +2242,79 @@ class TaskPool:
 
     # ========== 终态清理 API ==========
 
+    @staticmethod
+    def _coerce_before(before: Union[datetime, float, str, None]) -> Optional[float]:
+        if before is None:
+            return None
+        if isinstance(before, datetime):
+            value = before
+        elif isinstance(before, (int, float)) and not isinstance(before, bool):
+            return float(before)
+        elif isinstance(before, str):
+            text = before.strip()
+            try:
+                value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(
+                    "before must be a datetime, epoch seconds, or ISO 8601 string"
+                ) from exc
+        else:
+            raise ValueError(
+                "before must be a datetime, epoch seconds, or ISO 8601 string"
+            )
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.timestamp()
+
+    @staticmethod
+    def _normalize_terminal_statuses(
+            statuses: Optional[Iterable[Union[TaskStatus, str]]],
+    ) -> Optional[tuple]:
+        if statuses is None:
+            return None
+        selected = []
+        for raw in statuses:
+            status = TaskStatus.from_value(raw)
+            if not status.is_terminal():
+                raise ValueError(f"status must be terminal, got: {raw!r}")
+            if status not in selected:
+                selected.append(status)
+        if not selected:
+            raise ValueError("statuses cannot be empty")
+        return tuple(selected)
+
+    def purge_completed(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（同步）
+
+        ``before=None`` 时按任务 ttl / 全局限流清理；提供 ``before`` 时删除
+        完成时间（或创建时间）早于该时刻的终态任务。``statuses`` 可限定
+        ``success/failed/cancelled`` 子集。
+        """
+        self._ensure_running()
+        return self._run_coroutine(
+            self.purge_completed_async(before, statuses)
+        )
+
+    async def purge_completed_async(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（异步）。语义同 :meth:`purge_completed`。"""
+        self._ensure_running()
+        before_timestamp = self._coerce_before(before)
+        selected = self._normalize_terminal_statuses(statuses)
+        if before_timestamp is None:
+            retention = self._config.terminal_retention_seconds or None
+            return await self._lifecycle.cleanup_terminal(retention, selected)
+        return await self._lifecycle.purge_terminal_before(
+            before_timestamp, selected
+        )
+
     def cleanup_terminal_tasks(self) -> int:
         """立即清理已过保留期的终态任务（同步）
 
@@ -2397,6 +2577,79 @@ class TaskPool:
             "lock_metrics": self._lock_metrics_snapshot(),
             "internal_requeues": self._queue_scheduler.internal_requeues_snapshot(),
             "event_store": await self._event_metrics_snapshot(),
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        """面向展示的稳定运行时快照（同步）。
+
+        只返回聚合计数，不加载任务实体；底层复用 ``get_metrics``。
+        """
+        self._ensure_running()
+        return self._run_coroutine(self.snapshot_async())
+
+    async def snapshot_async(self) -> Dict[str, Any]:
+        """面向展示的稳定运行时快照（异步）。"""
+        self._ensure_running()
+        metrics = await self.get_metrics_async()
+        total_workers = int(metrics.get("worker_concurrency") or 0)
+        active_workers = int(metrics.get("active_workers") or 0)
+        utilization = (
+            active_workers / total_workers if total_workers > 0 else 0.0
+        )
+        return {
+            "schema_version": 1,
+            "node_id": metrics.get("node_id"),
+            "generated_at": metrics.get("timestamp"),
+            "storage": metrics.get("storage_backend"),
+            "pending": int(metrics.get("pending") or 0),
+            "running": int(metrics.get("running") or 0),
+            "waiting": int(metrics.get("waiting") or 0),
+            "failed": int(metrics.get("failed") or 0),
+            "queue_by_priority": dict(
+                metrics.get("queue_depth_by_priority") or {}
+            ),
+            "workers": {
+                "active": active_workers,
+                "total": total_workers,
+                "utilization": round(utilization, 4),
+            },
+            "retry_queue": int(metrics.get("retry_queue_size") or 0),
+            "oldest_pending_age_seconds": metrics.get(
+                "oldest_pending_age_seconds"
+            ),
+            "health": {
+                "storage": metrics.get("storage_healthy"),
+            },
+        }
+
+    async def _heartbeat_summary_async(self) -> Dict[str, Any]:
+        """心跳摘要：只取本地轻量计数，避免拖慢心跳。"""
+        counters = self._counter_snapshot()
+        prefetched = 0
+        if self._worker_pool.is_prefetch_enabled():
+            try:
+                stats = await self._worker_pool.get_prefetcher_stats()
+                if stats:
+                    prefetched = int(stats.get("local_queue_size", 0) or 0)
+            except Exception as exc:
+                debug(f"Heartbeat summary prefetch stats unavailable: {exc}")
+
+        storage_type = self._config.storage_type
+        from neotask import __version__ as version
+
+        return {
+            "workers": self._worker_pool.active_count(),
+            "worker_concurrency": self._config.worker_concurrency,
+            "running": counters["running_count"],
+            "waiting": counters["waiting_count"],
+            "failed": counters["failed_count"],
+            "retry_queue": self._worker_pool.pending_retry_count(),
+            "prefetched": prefetched,
+            "storage": (
+                storage_type.value
+                if hasattr(storage_type, "value") else str(storage_type)
+            ),
+            "version": version,
         }
 
     def _lock_metrics_snapshot(self) -> Dict[str, Any]:

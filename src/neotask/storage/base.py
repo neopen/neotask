@@ -124,6 +124,13 @@ def record_task_cost(summary: Dict[str, Any], task: Task) -> None:
     record_cost_values(summary, task.cost_tracking, task.estimated_cost)
 
 
+_TERMINAL_STATUSES = (
+    TaskStatus.SUCCESS,
+    TaskStatus.FAILED,
+    TaskStatus.CANCELLED,
+)
+
+
 def _is_terminal_expired(
         task: Task,
         max_age_seconds: Optional[int],
@@ -572,7 +579,14 @@ class TaskRepository(ABC):
                 offset += len(tasks)
         return summary
 
-    async def update_progress(self, task_id: str, progress: float, message: str = "") -> bool:
+    async def update_progress(
+            self,
+            task_id: str,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> bool:
         """Update task progress.
 
         默认实现基于 get + save，适用于所有后端；需要高频更新的实现可以覆盖为
@@ -584,14 +598,14 @@ class TaskRepository(ABC):
         task = await self.get(task_id)
         if not task:
             return False
-        task.update_progress(progress, message)
+        task.update_progress(progress, message, step, total_steps)
         await self.save(task)
         return True
 
 
     async def update_progress_batch(
             self,
-            updates: Dict[str, Tuple[float, str]],
+            updates: Dict[str, Tuple],
     ) -> int:
         """批量落库进度。
 
@@ -599,14 +613,20 @@ class TaskRepository(ABC):
         把同一批任务的多次进度写入合并成一次提交。
 
         Args:
-            updates: ``{task_id: (progress, message)}``
+            updates: ``{task_id: (progress, message[, step, total_steps])}``
 
         Returns:
             成功更新的数量
         """
         updated = 0
-        for task_id, (progress, message) in updates.items():
-            if await self.update_progress(task_id, progress, message):
+        for task_id, values in updates.items():
+            values = tuple(values)
+            progress, message = values[0], values[1]
+            step = values[2] if len(values) > 2 else None
+            total_steps = values[3] if len(values) > 3 else None
+            if await self.update_progress(
+                task_id, progress, message, step, total_steps
+            ):
                 updated += 1
         return updated
 
@@ -641,19 +661,21 @@ class TaskRepository(ABC):
     async def delete_expired_terminal(
             self,
             max_age_seconds: Optional[int] = None,
+            statuses: Optional[Sequence[TaskStatus]] = None,
     ) -> List[str]:
         """删除已过保留期的终态任务，返回被删除的 task_id 列表。
 
         ``max_age_seconds`` 为 None/0 时按任务自身 ttl（完成时间 + ttl）；
-        大于 0 时使用统一保留时长。默认实现按状态分页扫描，所有后端行为
-        一致；支持过期索引的后端（Redis）应覆盖为一次范围查询，避免全量
-        读取任务实体。
+        大于 0 时使用统一保留时长。``statuses`` 缺省为全部终态。
+        默认实现按状态分页扫描，所有后端行为一致；支持过期索引的后端
+        （Redis）应覆盖为一次范围查询，避免全量读取任务实体。
         """
         now = time.time()
         deleted: List[str] = []
         batch = 1000
+        selected = tuple(statuses or _TERMINAL_STATUSES)
 
-        for status in (TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.CANCELLED):
+        for status in selected:
             offset = 0
             while True:
                 tasks = await self.list_by_status(status, limit=batch, offset=offset)
@@ -669,6 +691,45 @@ class TaskRepository(ABC):
                     await self.delete_batch(expired_ids)
                     deleted.extend(expired_ids)
                     # 删除后同一偏移位置由后续任务填补，保持 offset 继续扫描
+                    continue
+
+                offset += len(tasks)
+                if len(tasks) < batch:
+                    break
+
+        return deleted
+
+    async def delete_terminal_before(
+            self,
+            before_timestamp: float,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> List[str]:
+        """删除完成/创建时间早于 ``before_timestamp`` 的终态任务。
+
+        默认实现按状态分页扫描；SQLite 可覆盖为范围查询。``statuses``
+        缺省为全部终态。
+        """
+        deleted: List[str] = []
+        batch = 1000
+        selected = tuple(statuses or _TERMINAL_STATUSES)
+
+        for status in selected:
+            offset = 0
+            while True:
+                tasks = await self.list_by_status(status, limit=batch, offset=offset)
+                if not tasks:
+                    break
+                expired = [
+                    task for task in tasks
+                    if task.status.is_terminal()
+                    and (task.completed_at or task.created_at) is not None
+                    and (task.completed_at or task.created_at).timestamp()
+                    < before_timestamp
+                ]
+                if expired:
+                    expired_ids = [task.task_id for task in expired]
+                    await self.delete_batch(expired_ids)
+                    deleted.extend(expired_ids)
                     continue
 
                 offset += len(tasks)

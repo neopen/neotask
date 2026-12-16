@@ -1554,14 +1554,27 @@ class RedisTaskRepository(TaskRepository):
     async def delete_expired_terminal(
             self,
             max_age_seconds: Optional[int] = None,
+            statuses: Optional[Sequence[TaskStatus]] = None,
     ) -> List[str]:
         """按终态过期索引清理，避免全量读取任务实体。
 
-        统一保留时长（``max_age_seconds > 0``）无法直接复用按 ttl 计算的
-        score，退化为基类分页扫描。
+        统一保留时长（``max_age_seconds > 0``）或状态子集无法直接复用按
+        ttl 计算的 score，退化为基类分页扫描。
         """
         if max_age_seconds and max_age_seconds > 0:
-            return await super().delete_expired_terminal(max_age_seconds)
+            return await super().delete_expired_terminal(
+                max_age_seconds, statuses
+            )
+        all_terminal = (
+            TaskStatus.SUCCESS,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        )
+        selected = tuple(statuses or all_terminal)
+        if set(selected) != set(all_terminal):
+            return await super().delete_expired_terminal(
+                max_age_seconds, statuses
+            )
 
         client = await self._get_client()
         candidates = await client.zrangebyscore(self._expiry_key, "-inf", time.time())
@@ -1876,7 +1889,14 @@ class RedisTaskRepository(TaskRepository):
         outcomes = await write_pipe.execute()
         return sum(int(outcome) == 1 for outcome in outcomes)
 
-    async def update_progress(self, task_id: str, progress: float, message: str = "") -> bool:
+    async def update_progress(
+            self,
+            task_id: str,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> bool:
         """单条更新进度：GET + SET，避免走基类 get+save 的重复读取"""
         client = await self._get_client()
         key = self._task_key(task_id)
@@ -1892,7 +1912,12 @@ class RedisTaskRepository(TaskRepository):
         if task_dict.get("status") in _TERMINAL_STATUS_VALUES:
             return False
 
-        changes = {"progress": progress, "progress_message": message}
+        changes = {
+            "progress": progress,
+            "progress_message": message,
+            "progress_step": step,
+            "progress_total_steps": total_steps,
+        }
         outcome = await self._queue_field_update(
             client, None, task_id, task_dict, changes, guard_terminal=True
         )
@@ -1900,7 +1925,7 @@ class RedisTaskRepository(TaskRepository):
 
     async def update_progress_batch(
             self,
-            updates: Dict[str, Tuple[float, str]],
+            updates: Dict[str, Tuple],
     ) -> int:
         """批量更新进度：一次 pipeline 读 + 一次 pipeline 写
 
@@ -1929,13 +1954,21 @@ class RedisTaskRepository(TaskRepository):
                 task_dict = json.loads(raw)
             except (ValueError, TypeError):
                 continue
-            progress, message = updates[task_id]
+            values = tuple(updates[task_id])
+            progress, message = values[0], values[1]
+            step = values[2] if len(values) > 2 else None
+            total_steps = values[3] if len(values) > 3 else None
             self._queue_field_update(
                 client,
                 write_pipe,
                 task_id,
                 task_dict,
-                {"progress": progress, "progress_message": message},
+                {
+                    "progress": progress,
+                    "progress_message": message,
+                    "progress_step": step,
+                    "progress_total_steps": total_steps,
+                },
                 guard_terminal=True,
             )
 

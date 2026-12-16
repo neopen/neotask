@@ -31,12 +31,24 @@ from neotask.web.app import create_app
 from neotask.web.theme import build_theme_css
 
 _DASHBOARD_TEMPLATE_PATH = Path(__file__).with_name("static") / "index.html"
+_DEADLETTERS_TEMPLATE_PATH = (
+    Path(__file__).with_name("static") / "deadletters.html"
+)
 
 
 @lru_cache(maxsize=1)
 def _load_dashboard_html() -> str:
     """读取静态页面并注入主题变量（运行时只替换前端配置）。"""
     template = _DASHBOARD_TEMPLATE_PATH.read_text(encoding="utf-8")
+    return template.replace("__THEME_CSS__", build_theme_css())
+
+
+@lru_cache(maxsize=1)
+def _load_deadletters_html() -> str:
+    """读取死信页面并注入主题变量；页面缺失时由路由返回 404。"""
+    if not _DEADLETTERS_TEMPLATE_PATH.exists():
+        return ""
+    template = _DEADLETTERS_TEMPLATE_PATH.read_text(encoding="utf-8")
     return template.replace("__THEME_CSS__", build_theme_css())
 
 
@@ -318,6 +330,19 @@ class WebUIServer:
         message = f"Web UI audit: {json.dumps(record, ensure_ascii=False)}"
         (info if outcome == "success" else warning)(message)
 
+    @staticmethod
+    def _audit_target(action: str, target: str, outcome: str, reason: str = "") -> None:
+        record = {
+            "at": datetime.now().astimezone().isoformat(),
+            "action": action,
+            "target": target,
+            "outcome": outcome,
+        }
+        if reason:
+            record["reason"] = reason
+        message = f"Web UI audit: {json.dumps(record, ensure_ascii=False)}"
+        (info if outcome == "success" else warning)(message)
+
     async def _validate_write_request(self, request: Request) -> Dict[str, Any]:
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type != "application/json":
@@ -356,7 +381,12 @@ class WebUIServer:
         return payload
 
     def _create_app(self) -> FastAPI:
-        app = create_app(self, _load_dashboard_html(), bool(self.token))
+        app = create_app(
+            self,
+            _load_dashboard_html(),
+            bool(self.token),
+            deadletters_html=_load_deadletters_html(),
+        )
         if self.enable_metrics:
             from neotask.contrib.prometheus import MetricsExporter
 

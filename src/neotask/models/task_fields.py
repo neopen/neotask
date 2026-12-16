@@ -90,6 +90,24 @@ def normalize_metadata(metadata: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     return normalized
 
 
+def resolve_group_alias(
+    group: Optional[str],
+    rate_limit_key: Optional[str],
+) -> Optional[str]:
+    """把 ``rate_limit_key`` 归一化为 ``group``；两者冲突时拒绝。"""
+    if rate_limit_key is None:
+        return group
+    if not isinstance(rate_limit_key, str) or not rate_limit_key.strip():
+        raise InvalidTaskFieldError(
+            "rate_limit_key", "must be a non-empty string"
+        )
+    if group is not None and group != rate_limit_key:
+        raise InvalidTaskFieldError(
+            "rate_limit_key", "conflicts with group"
+        )
+    return rate_limit_key
+
+
 def normalize_retry_policy(
     max_retries: Optional[int],
     retry_delay: Optional[float],

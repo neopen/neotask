@@ -45,7 +45,9 @@ neotask deadletters list --storage sqlite --sqlite-path data/tasks.db
 neotask diagnose --storage sqlite --sqlite-path data/tasks.db --output bundle.json
 neotask backup --from sqlite --sqlite-path data/tasks.db --output archive.json
 neotask migrate --from sqlite --from-sqlite-path data/tasks.db --to redis --to-redis-url redis://127.0.0.1:6379/2 --apply
+neotask storage compact --sqlite-path data/tasks.db --vacuum
 neotask worker --workers 3 --storage redis --redis-url redis://127.0.0.1:6379/2 --executor app.tasks:handle
+neotask cluster status --redis-url redis://127.0.0.1:6379/2
 ```
 
 Ops CLI implementation lives in `src/neotask/cli/commands/`; `scripts/storage_*.py` are repository compatibility wrappers. `examples/` only contains numbered examples.
@@ -83,6 +85,7 @@ User code → TaskPool / TaskScheduler  (public API, Facade over internals)
 - **Event loop ownership**: `TaskPool.start()` spawns a daemon `threading.Thread` running `asyncio.new_event_loop()`. All internal components share this loop. `TaskScheduler` borrows the pool's loop.
 - **Sync/async dual API**: Every public method has `method()` (sync, calls `_run_coroutine`) and `method_async()` (async). Sync calls use `asyncio.run_coroutine_threadsafe` targeting the pool's loop.
 - **Context manager**: `with TaskPool(...) as pool:` auto-calls `start()` and `shutdown()`.
+- **Execution context**: `WorkerPool` binds `TaskContext` around each handler; `neotask.current_task()` works in async and thread executors. `ProcessExecutor` does not propagate ContextVar, so it returns `None` there.
 - **Task ID format**: `TSK{YYMMDDHHmmssffff}{random6}` for TaskPool, `PRD_{periodic_task_id}_{slot}` for periodic executions (deterministic slot, do not parse).
 - **Config factories**: Config classes use `@classmethod` factories — e.g. `StorageConfig.sqlite(path)`, `SchedulerConfig.high_performance()`.
 - **Loop-bound storage clients**: Redis and SQLite access goes through `utils/redis_compat.py` / `utils/sqlite_compat.py`, which run every command on the process-wide dedicated loop (`utils/dedicated_loop.py`). Connection pools are reused, not recreated per command; on dedicated-loop rebuild the cached client is discarded and rebuilt.

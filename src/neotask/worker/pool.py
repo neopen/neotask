@@ -28,6 +28,11 @@ from neotask.core.checkpoint import (
     reset_checkpoint_context,
     set_checkpoint_context,
 )
+from neotask.core.context import (
+    TaskContext,
+    reset_current_context,
+    set_current_context,
+)
 from neotask.core.cost import (
     CostRecorder,
     reset_cost_recorder,
@@ -953,8 +958,21 @@ class WorkerPool:
         """
         task_id = task.task_id
 
-        async def progress_callback(progress: float, message: str = "") -> None:
-            await self._update_task_progress(task_id, progress, message)
+        async def progress_callback(
+                progress: float,
+                message: str = "",
+                step: Optional[int] = None,
+                total_steps: Optional[int] = None,
+        ) -> None:
+            await self._update_task_progress(
+                task_id, progress, message, step, total_steps
+            )
+
+        async def executor_progress_callback(
+                progress: float, message: str = ""
+        ) -> None:
+            """保持自定义 executor 的两参数回调契约。"""
+            await progress_callback(progress, message)
 
         async def checkpoint_save(state: Dict[str, Any]) -> bool:
             return await self._lifecycle.save_checkpoint(task_id, state) > 0
@@ -971,6 +989,7 @@ class WorkerPool:
         async def signal_reload() -> Optional[Task]:
             return await self._lifecycle.get_task(task_id, refresh=True)
 
+        task_context_token = set_current_context(TaskContext.from_task(task))
         loop = asyncio.get_running_loop()
         reporter = ProgressReporter(progress_callback)
         token = set_progress_reporter(reporter)
@@ -998,7 +1017,7 @@ class WorkerPool:
         try:
             execution = self._executor.execute_with_progress(
                 task.data,
-                progress_callback,
+                executor_progress_callback,
                 executor_options=task.executor_options,
             )
             if self._task_timeout:
@@ -1011,8 +1030,16 @@ class WorkerPool:
             reset_cost_recorder(cost_token)
             reset_failure_recorder(failure_token)
             reset_progress_reporter(token)
+            reset_current_context(task_context_token)
 
-    async def _update_task_progress(self, task_id: str, progress: float, message: str = "") -> None:
+    async def _update_task_progress(
+            self,
+            task_id: str,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> None:
         """更新任务进度并发布 ``task.progress`` 事件
 
         进度更新是尽力而为的：任务不存在、已结束或存储暂时不可写时只记录 debug，
@@ -1022,11 +1049,22 @@ class WorkerPool:
             task_id: 任务ID
             progress: 进度 (0.0 - 1.0)
             message: 进度消息
+            step: 可选阶段序号（从 1 开始）
+            total_steps: 可选阶段总数
         """
         try:
-            updated = await self._lifecycle.update_progress(task_id, progress, message)
+            updated = await self._lifecycle.update_progress(
+                task_id, progress, message, step, total_steps
+            )
             if updated and is_debug_enabled():
-                debug(f"Task {task_id} progress: {progress * 100:.1f}% - {message}")
+                stage = (
+                    f" [{step}/{total_steps}]"
+                    if step is not None and total_steps is not None else ""
+                )
+                debug(
+                    f"Task {task_id} progress: "
+                    f"{progress * 100:.1f}%{stage} - {message}"
+                )
         except Exception as e:
             if is_debug_enabled():
                 debug(f"Failed to update progress for task {task_id}: {e}")

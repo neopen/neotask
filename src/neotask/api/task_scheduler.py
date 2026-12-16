@@ -34,6 +34,7 @@ from neotask.event.bus import EventBus
 from neotask.models.config import SchedulerConfig, StorageType
 from neotask.models.schedule import PeriodicTask
 from neotask.models.task import TaskPriority, TaskStatus
+from neotask.models.task_fields import resolve_group_alias
 from neotask.scheduler.cron_parser import CronParser
 from neotask.scheduler.periodic import PeriodicTaskManager
 from neotask.scheduler.time_wheel import TimeWheel
@@ -574,6 +575,7 @@ class TaskScheduler:
             retry_delay: Optional[float] = None,
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交延时任务
 
@@ -582,7 +584,7 @@ class TaskScheduler:
             delay_seconds: 延迟秒数
             task_id: 任务ID（可选，自动生成）
             priority: 优先级
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
             group: 业务分组
             task_type: 业务类型（v1.7）
             batch_id: 业务批次 ID（v1.7）
@@ -599,6 +601,7 @@ class TaskScheduler:
 
         设计模式: Delegation Pattern - 委托给TaskPool
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._ensure_running()
         if self._time_wheel and delay_seconds > 0 and idempotency_key is None:
             return self._run_async(self._submit_delayed_via_time_wheel(
@@ -640,11 +643,13 @@ class TaskScheduler:
             retry_delay: Optional[float] = None,
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交延时任务（异步版本）；参数语义同 :meth:`submit_delayed`。
 
         设计模式: Delegation Pattern - 委托给TaskPool
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._ensure_running()
         if self._time_wheel and delay_seconds > 0 and idempotency_key is None:
             return await self._submit_delayed_via_time_wheel(
@@ -686,6 +691,7 @@ class TaskScheduler:
             retry_delay: Optional[float] = None,
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """在指定时间点执行任务
 
@@ -694,7 +700,7 @@ class TaskScheduler:
             execute_at: 执行时间点
             task_id: 任务ID（可选，自动生成）
             priority: 优先级
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
 
         Returns:
             任务ID
@@ -704,6 +710,7 @@ class TaskScheduler:
         delay_seconds = max(0.0, (execute_at - datetime.now()).total_seconds())
         return self.submit_delayed(
             data, delay_seconds, task_id, priority, ttl, group,
+            rate_limit_key=rate_limit_key,
             task_type=task_type, batch_id=batch_id, tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
@@ -726,11 +733,13 @@ class TaskScheduler:
             retry_delay: Optional[float] = None,
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """在指定时间点执行任务（异步版本）"""
         delay_seconds = max(0.0, (execute_at - datetime.now()).total_seconds())
         return await self.submit_delayed_async(
             data, delay_seconds, task_id, priority, ttl, group,
+            rate_limit_key=rate_limit_key,
             task_type=task_type, batch_id=batch_id, tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
@@ -811,6 +820,7 @@ class TaskScheduler:
             name: str = "",
             missed_policy: Optional[str] = None,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """按固定间隔周期执行任务
 
@@ -830,6 +840,7 @@ class TaskScheduler:
 
         设计模式: Factory Pattern - 创建周期任务
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._ensure_running()
         self._warn_if_periodic_not_durable()
         self._check_group(group)
@@ -885,6 +896,7 @@ class TaskScheduler:
             name: str = "",
             missed_policy: Optional[str] = None,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """
         按Cron表达式周期执行任务
@@ -904,6 +916,7 @@ class TaskScheduler:
 
         设计模式: Factory Pattern - 创建Cron任务
         """
+        group = resolve_group_alias(group, rate_limit_key)
         self._ensure_running()
         self._warn_if_periodic_not_durable()
         self._check_group(group)
@@ -1091,6 +1104,7 @@ class TaskScheduler:
             parent_task_id: Optional[str] = None,
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交即时任务
 
@@ -1099,10 +1113,11 @@ class TaskScheduler:
             task_id: 任务ID（可选）
             priority: 优先级
             delay: 延迟执行时间（秒）
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
             parent_task_id: 父任务ID（可选，仅建立关联）
             resume_from_checkpoint: 是否从该 task_id 遗留的 checkpoint 续跑
             group: 业务分组（可选）
+            rate_limit_key: ``group`` 的别名（可选）
 
         Returns:
             任务ID
@@ -1111,7 +1126,7 @@ class TaskScheduler:
         """
         return self._pool.submit(
             data, task_id, priority, delay, ttl, parent_task_id,
-            resume_from_checkpoint, group,
+            resume_from_checkpoint, group, rate_limit_key,
         )
 
     async def submit_async(
@@ -1124,11 +1139,12 @@ class TaskScheduler:
             parent_task_id: Optional[str] = None,
             resume_from_checkpoint: bool = False,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> str:
         """提交即时任务（异步版本）"""
         return await self._pool.submit_async(
             data, task_id, priority, delay, ttl, parent_task_id,
-            resume_from_checkpoint, group,
+            resume_from_checkpoint, group, rate_limit_key,
         )
 
     def submit_many(
@@ -1137,6 +1153,7 @@ class TaskScheduler:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1145,7 +1162,9 @@ class TaskScheduler:
         Returns:
             实际提交成功的 task_id 列表
         """
-        return self._pool.submit_many(tasks, priority, ttl, group)
+        return self._pool.submit_many(
+            tasks, priority, ttl, group, rate_limit_key
+        )
 
     async def submit_many_async(
             self,
@@ -1153,9 +1172,12 @@ class TaskScheduler:
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             ttl: int = 3600,
             group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步版本）"""
-        return await self._pool.submit_many_async(tasks, priority, ttl, group)
+        return await self._pool.submit_many_async(
+            tasks, priority, ttl, group, rate_limit_key
+        )
 
     def wait_for_result(self, task_id: str, timeout: float = 300) -> Any:
         """等待任务完成并返回结果
@@ -1471,6 +1493,22 @@ class TaskScheduler:
         """立即处理已超时的等待任务（异步）"""
         return await self._pool.cleanup_expired_waiting_async()
 
+    def purge_completed(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（同步），语义同 ``TaskPool.purge_completed``。"""
+        return self._pool.purge_completed(before, statuses)
+
+    async def purge_completed_async(
+            self,
+            before: Union[datetime, float, str, None] = None,
+            statuses: Optional[Iterable[Union[TaskStatus, str]]] = None,
+    ) -> int:
+        """立即清理终态任务（异步）。"""
+        return await self._pool.purge_completed_async(before, statuses)
+
     def report_failure(self, task_id: str, reason: str, detail: str = "") -> bool:
         """按业务原因终结任务
 
@@ -1624,6 +1662,14 @@ class TaskScheduler:
     async def get_metrics_async(self) -> Dict[str, Any]:
         """获取轻量监控快照（异步）"""
         return await self._pool.get_metrics_async()
+
+    def snapshot(self) -> Dict[str, Any]:
+        """面向展示的稳定运行时快照（同步）。"""
+        return self._pool.snapshot()
+
+    async def snapshot_async(self) -> Dict[str, Any]:
+        """面向展示的稳定运行时快照（异步）。"""
+        return await self._pool.snapshot_async()
 
     def on_metrics(
             self,

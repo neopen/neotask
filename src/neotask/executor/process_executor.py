@@ -29,6 +29,10 @@ class ProcessExecutor(TaskExecutor):
 
     在进程池中执行CPU密集型任务，绕过GIL限制。
 
+    注意：``neotask.current_task()`` 依赖 ContextVar，不会跨进程传播；
+    进程内返回 ``None``。需要任务上下文时，请把 task_id/metadata 显式
+    放入任务数据。
+
     支持：
     - 模块级函数
     - 静态方法

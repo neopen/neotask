@@ -52,6 +52,13 @@ from neotask.core.checkpoint import (
     save_checkpoint_sync,
 )
 
+# 执行上下文
+from neotask.core.context import (
+    TaskContext,
+    current_task,
+    get_current_context,
+)
+
 # 成本上报
 from neotask.core.cost import (
     CostRecorder,
@@ -209,6 +216,9 @@ __all__ = [
     "report_progress",
     "report_progress_sync",
     "get_progress_reporter",
+    "TaskContext",
+    "current_task",
+    "get_current_context",
     "BusinessFailure",
     "get_failure_recorder",
     "report_failure",

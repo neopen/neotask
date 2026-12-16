@@ -19,7 +19,18 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,
@@ -128,7 +139,7 @@ class TaskLifecycleManager:
         self._progress_flush_state: Dict[str, tuple] = {}
         # 写回缓存：待批量落库的进度，task_id -> (progress, message)
         self._progress_flush_batch_interval = progress_flush_batch_interval
-        self._pending_progress: Dict[str, Tuple[float, str]] = {}
+        self._pending_progress: Dict[str, Tuple] = {}
         self._progress_dirty: set = set()
         self._flusher_task: Optional[asyncio.Task] = None
         self._write_behind_enabled = False
@@ -654,11 +665,14 @@ class TaskLifecycleManager:
             self,
             task_id: str,
             progress: float,
-            message: str = ""
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
     ) -> bool:
         """更新任务进度并发布 ``task.progress`` 事件
 
         仅对未结束的任务生效；进度值会被收敛到 0.0 - 1.0。
+        ``step/total_steps`` 是可选的展示元数据，不参与完成判定。
 
         内存中的任务对象每次都更新，但落库按「时间间隔 / 增量阈值」节流，
         避免业务代码高频上报把 SQLite 写入放大。终态由 ``complete_task`` 等
@@ -671,7 +685,7 @@ class TaskLifecycleManager:
         if not task or task.status.is_terminal():
             return False
 
-        task.update_progress(progress, message)
+        task.update_progress(progress, message, step, total_steps)
 
         if self._cache_enabled:
             self._cache_put(task_id, task)
@@ -683,12 +697,16 @@ class TaskLifecycleManager:
                 self._pending_progress[task_id] = (
                     task.progress,
                     task.progress_message,
+                    task.progress_step,
+                    task.progress_total_steps,
                 )
         elif should_flush:
             await self._task_repo.update_progress(
                 task_id,
                 task.progress,
-                task.progress_message
+                task.progress_message,
+                step=task.progress_step,
+                total_steps=task.progress_total_steps,
             )
 
 
@@ -698,11 +716,17 @@ class TaskLifecycleManager:
             {
                 "progress": task.progress,
                 "message": task.progress_message,
+                "step": task.progress_step,
+                "total_steps": task.progress_total_steps,
                 "timestamp": time.time(),
             }
         )
         await self._persist_progress_event(
-            task_id, task.progress, task.progress_message
+            task_id,
+            task.progress,
+            task.progress_message,
+            task.progress_step,
+            task.progress_total_steps,
         )
         return True
 
@@ -711,6 +735,8 @@ class TaskLifecycleManager:
             task_id: str,
             progress: float,
             message: str,
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
     ) -> None:
         """按最小间隔独立追加持久化进度事件（P1）
 
@@ -737,6 +763,8 @@ class TaskLifecycleManager:
             {
                 "progress": progress,
                 "message": message,
+                "step": step,
+                "total_steps": total_steps,
                 "timestamp": time.time(),
             },
             node_id=self._event_node_id,
@@ -2308,18 +2336,11 @@ class TaskLifecycleManager:
         stats.cancelled = counts.get(TaskStatus.CANCELLED, 0)
         return stats
 
-    async def cleanup_terminal(self, max_age_seconds: Optional[int] = None) -> int:
-        """删除已过保留期的终态任务并同步本地缓存与等待器
-
-        Args:
-            max_age_seconds: None/0 时按任务自身 ttl；大于 0 时使用统一保留时长
-
-        Returns:
-            清理的任务数量
-        """
-        deleted_ids = await self._task_repo.delete_expired_terminal(max_age_seconds)
+    async def _finalize_terminal_delete(self, deleted_ids: List[str]) -> int:
+        """删除任务后同步 checkpoint、缓存、进度状态与 Future。"""
+        if not deleted_ids:
+            return 0
         await self._delete_checkpoints(deleted_ids)
-
         for task_id in deleted_ids:
             if self._cache_enabled:
                 with self._lock:
@@ -2327,11 +2348,38 @@ class TaskLifecycleManager:
                     self._terminal_cache_set.discard(task_id)
             self._clear_progress_flush(task_id)
             await self._future_manager.remove(task_id)
-
-        if deleted_ids:
-            info(f"Cleaned {len(deleted_ids)} expired tasks")
-
+        info(f"Cleaned {len(deleted_ids)} terminal tasks")
         return len(deleted_ids)
+
+    async def cleanup_terminal(
+            self,
+            max_age_seconds: Optional[int] = None,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> int:
+        """删除已过保留期的终态任务并同步本地缓存与等待器
+
+        Args:
+            max_age_seconds: None/0 时按任务自身 ttl；大于 0 时使用统一保留时长
+            statuses: 可选终态子集；缺省为 SUCCESS/FAILED/CANCELLED
+
+        Returns:
+            清理的任务数量
+        """
+        deleted_ids = await self._task_repo.delete_expired_terminal(
+            max_age_seconds, statuses
+        )
+        return await self._finalize_terminal_delete(deleted_ids)
+
+    async def purge_terminal_before(
+            self,
+            before_timestamp: float,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> int:
+        """删除完成/创建时间早于指定时刻的终态任务。"""
+        deleted_ids = await self._task_repo.delete_terminal_before(
+            before_timestamp, statuses
+        )
+        return await self._finalize_terminal_delete(deleted_ids)
 
     async def cleanup_expired(self) -> int:
         """清理超过任务自身 ttl 的终态任务（兼容旧接口）"""

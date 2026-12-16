@@ -90,7 +90,7 @@ class TaskDispatcher:
             task_id: 任务ID（可选）
             priority: 优先级
             delay: 延迟执行时间（秒）
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
             parent_task_id: 父任务 ID（仅建立关联，不做自动汇总）
             resume_from_checkpoint: 是否把该 task_id 遗留的 checkpoint 注入
                 ``data["__checkpoint__"]`` 并落库（需显式 task_id）
@@ -572,7 +572,7 @@ class TaskDispatcher:
         Args:
             items: 任务数据列表
             priority: 优先级
-            ttl: 任务超时时间（秒）
+            ttl: 结果保留期（秒，终态后按完成时间计算）
 
         Returns:
             实际提交成功的 task_id 列表；若队列容量不足，未能入队的任务会被

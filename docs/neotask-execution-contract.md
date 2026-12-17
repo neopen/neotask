@@ -83,6 +83,9 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
   `data`（对象键排序）、`priority`（整数）、`delay`、`ttl`、`task_group`、`parent_task_id`、
   `task_type`、`batch_id`、`tags`（去重并排序）、`metadata`（键排序）、`max_retries`、
   `retry_delay`、`resume_from_checkpoint`，以及显式 `task_id`（未指定为 `null`）。
+  v1.11 起 `parent_trigger` 仅在非默认值（`success`）时进入摘要；`none` 提交的摘要与
+  1.10 及以前保持一致，升级后旧幂等记录仍可命中。`retry_backoff`（非空）与
+  `retry_max_delay`（非 `null`）同样仅在非默认值时进入摘要，默认 linear 摘要不变。
   摘要带版本前缀，未来调整算法时以 `v2:` 区分，不与旧摘要静默互通。
 - 同键同摘要：不创建任务、不产生事件、不重新执行，直接返回原 `task_id`。原任务可能
   已结束或已被清理，调用方用 `get_task()` 判断当前状态；原任务执行失败不影响该语义。
@@ -137,7 +140,7 @@ failed  → pending   （手动重试）
 
 `waiting` 的额外约束：
 
-- 进入等待即释放 worker 槽位，不参与 `ttl` 执行超时、心跳续期与故障回收，等待期间不触发自动重试；节点下线不影响等待任务，任何节点都可 `signal`。
+- 进入等待即释放 worker 槽位，不参与结果保留期、心跳续期与故障回收，等待期间不触发自动重试；节点下线不影响等待任务，任何节点都可 `signal`。
 - 唤醒后转 `pending` 重新入队，并以 `pending → running` 重新执行 Handler（见第 9 节的可重入重放约定）。
 - 读方必须把 `waiting` 视为非终态：不得重新入队、回收或统计为成功/失败；不认识该状态的旧版本应跳过处理而不是终结任务。
 
@@ -155,9 +158,11 @@ failed  → pending   （手动重试）
 | `priority` | int | 用户声明优先级，`0` 最高 → `3` 最低；默认 `2`。v1.9 起系统内部重排队使用保留优先级带，但不写入该字段（任务声明值不变） |
 | `progress` | float | `0.0` – `1.0` |
 | `progress_message` | string | 最近一次进度消息，无则 `""` |
+| `progress_step` | int \| null | 可选阶段序号（v1.10，从 1 开始）；未上报为 `null` |
+| `progress_total_steps` | int \| null | 可选阶段总数（v1.10）；未上报为 `null` |
 | `node_id` | string | 执行节点标识，未分配为 `""` |
 | `retry_count` | int | 已重试次数 |
-| `ttl` | int | 任务超时秒数，默认 `3600` |
+| `ttl` | int | 结果保留期（秒）；终态后按完成时间 + `ttl` 清理，默认 `3600` |
 | `created_at` | string | ISO 8601，带时区 |
 | `started_at` | string | 未开始为 `""` |
 | `completed_at` | string | 未结束为 `""` |
@@ -171,9 +176,12 @@ failed  → pending   （手动重试）
 | `metadata` | object | 任意 JSON 元数据（v1.7），默认 `{}`；已解析对象，非 JSON 字符串 |
 | `max_retries` | int \| null | 单任务重试次数覆盖（v1.7）；`null` 表示继承全局配置 |
 | `retry_delay` | float \| null | 单任务重试间隔覆盖（v1.7，秒）；`null` 表示继承全局配置 |
+| `retry_backoff` | string | 重试退避方式（v1.11）：`""`（linear）/ `fixed` / `exponential` |
+| `retry_max_delay` | float \| null | 重试延迟上限（v1.11，秒，适用于所有退避模式）；`null` 表示不封顶 |
 | `error_info` | object \| null | 结构化错误（v1.7），无错误为 `null`；结构见第 9 节 |
 | `checkpoint_version` | int | 最近 checkpoint 版本，`0` 表示没有 |
-| `parent_task_id` | string | 父任务 ID，无则为 `""` |
+| `parent_task_id` | string | 父任务 ID，无则为 `""`；`parent_trigger="success"` 时为依赖父 |
+| `parent_trigger` | string | 父触发方式（v1.11）：`none`（默认，仅关联）/ `success`（父成功后才释放执行） |
 | `estimated_cost` | float | 成本金额，未上报为 `0.0` |
 | `cost_tracking` | string | 成本明细 JSON 字符串，无则 `""` |
 | `queue_wait_ms` | float \| null | 排队耗时（`started_at - created_at`） |
@@ -188,6 +196,21 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串；`executor_options`
 序列化后 ≤ 64 KiB。字段可缺省，缺省取上表默认值；旧 SQLite 库启动时自动补列，
 旧任务按默认值读取。
+
+v1.11 依赖字段：`parent_trigger` 只接受 `none` / `success`；`success` 要求
+`parent_task_id` 非空。`depends_on=parent_id` 是 `parent_task_id=parent_id` +
+`parent_trigger="success"` 的语法糖，冲突参数抛 `InvalidTaskFieldError`。父任务未终态
+时子任务只落库不入队（`restore_pending=false`），父成功后再释放；父失败/取消/缺失
+按第 13 节错误码处理。
+
+v1.11 重试策略：`retry_policy` 接受 `RetryPolicy` 或映射
+`{max_retries, delay, backoff, max_delay}`；`backoff` 仅接受 `fixed / linear /
+exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延迟分别为
+`delay`、`delay * attempt`、`delay * 2^(attempt-1)`，`max_delay` 对所有模式封顶；
+不引入 jitter。`retry_policy` 与显式 `max_retries` / `retry_delay` 同时给出且不一致时抛
+`InvalidTaskFieldError`。默认 `linear` 落库为 `retry_backoff=""` 以保持 1.10 行为与摘要
+兼容。v1.11 中 `retry_policy` 接入即时提交、`create_pending_task`、`submit_chain` 段与
+`TaskScheduler.submit` / `TaskEngine.submit`，延迟与周期入口不提供该参数。
 
 内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
 锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验
@@ -276,6 +299,36 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 - 三后端语义一致；旧 SQLite 库启动时自动补列并为新增索引回填，Redis 为新增索引
   提供一次性回填标记。
 
+### 7.3 任务解释 `explain_task()`（v1.11）
+
+`explain_task[_async](task_id)` 返回只读诊断对象（`schema_version: 1`）：任务不存在
+返回 `null`；不包含任务 `data` 与执行 `result`。字段只允许 additive 扩展：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `schema_version` | int | 固定为 `1`；不兼容调整需提升版本 |
+| `task_id` | string | 任务 ID |
+| `status` | string | 见第 5 节 |
+| `priority` | int | 用户优先级 0–3 |
+| `node_id` | string | 执行节点，未分配为 `""` |
+| `queue` | object | `{queued, delayed}`：分别表示位于即时队列、延迟队列；均 `false` 表示未排队（运行中/终态/阻塞/尚未入队） |
+| `dependency` | object | `{parent_task_id, parent_trigger, parent_status, blocked}`；`parent_task_id` / `parent_status` 无则为 `null`；`blocked=true` 表示 `PENDING` 且等待父成功释放（`parent_trigger="success"` 且未入队） |
+| `retry` | object | `{retry_count, max_retries, retry_delay, backoff, max_delay, next_delay}`；`max_retries` / `retry_delay` 为生效值（任务覆盖或池配置），`backoff` 空值输出 `linear`，`next_delay` 为下一次重试延迟（已无重试预算为 `null`，不引入 jitter） |
+| `last_error` | object | `{code, retryable}`，取自 `error_info`；无结构化错误时 `code=null, retryable=false` |
+| `suggestions` | array[string] | 确定性规则文案（依赖阻塞/父状态、延迟与排队、等待信号、运行中、错误码、重试耗尽/不可重试等），不做概率诊断 |
+
+### 7.4 优先级调整 `update_priority()`（v1.11）
+
+`update_priority[_async](task_id, priority) -> bool`：
+
+- 仅接受 `PENDING` 任务与用户优先级 `0–3`；非法值抛 `InvalidPriorityError`，
+  任务不存在或非 `PENDING` 返回 `false`（不抢占 `RUNNING`，不设置系统保留带）。
+- 先以 `save_fields_if_status`（期望 `PENDING`）CAS 更新任务 `priority` 字段，再对
+  即时/延迟队列执行 `reprioritize`；队列重排失败不回滚任务字段（best-effort），
+  字段已更新时仍返回 `true`。阻塞或未入队的 `PENDING` 任务仅更新字段，后续释放 /
+  入队时按新优先级生效。
+- 延迟任务只更新优先级记录，到期提升时按新值进入就绪队列；不新增事件。
+
 ---
 
 ## 8. 事件契约
@@ -304,12 +357,12 @@ v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务
 | `task.started` | `{node_id}` |
 | `task.completed` | 执行结果对象；上报过成本时为 `{result, cost}` |
 | `task.failed` | `{error, error_info, old_status, reason, cost}`；`reason` 为业务失败原因或 `null`，`cost` 为成本或 `null`，`error_info` 为结构化错误（v1.7）或 `null` |
-| `task.cancelled` | `{old_status}` |
+| `task.cancelled` | `{old_status, error_info?}`；v1.11 起依赖传播取消附带 `error_info`（`PARENT_CANCELLED`），普通取消省略该键 |
 | `task.waiting` | `{old_status, signal, timeout_at}`；`timeout_at` 为等待到期时刻（epoch 秒）或 `null`（v1.3） |
 | `task.signal_received` | `{signal, payload}`；`payload` 为 `signal` 调用传入的任意 JSON 值（v1.3） |
 | `task.signal_reverted` | `{old_status: "pending"}`；唤醒后重新入队失败、任务回退到 `waiting` 时发布（v1.3） |
 | `task.retry` | 自动重试：`{error, retry_count, max_retries, old_status}`；手动重试：`{retry_count, manual: true, old_status}` |
-| `task.progress` | `{progress, message, timestamp}` |
+| `task.progress` | `{progress, message, step, total_steps, timestamp}`；`step` / `total_steps` 为 v1.10 可选字段，未上报为 `null` |
 | `task.status_changed` | `{old_status, new_status}` |
 | `task.deleted` | `null` |
 | `task.reclaimed` | 失败回收：`{reason, action: "failed"}`；重新入队：`{reason, retry_count, action: "requeued"}` |
@@ -409,7 +462,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 自动重试、手动重试与信号唤醒都会把最近 checkpoint 注入 `task.data["__checkpoint__"]`。
 - 等待唤醒是**可重入重放**：Handler 从最近 checkpoint 恢复后从头执行，`wait_for_signal` 命中已到达的信号时直接返回 payload 而不再次挂起。与自动重试同一约定——Handler 必须在挂起前保存 checkpoint，并保证重复执行不产生重复副作用。
 - `resume_from_checkpoint=True` 只作用于新的提交（`submit` / `create_pending_task`），与 `max_retries` 相互独立：前者决定首次执行前是否注入历史状态，后者只决定异常后的重试次数。
-- 单任务执行策略覆盖（v1.7）：`ttl` 原本就是逐任务字段，承担单任务超时；v1.7 增加
+- 单任务执行策略覆盖（v1.7）：`ttl` 原本就是逐任务字段，承担单任务结果保留期；v1.7 增加
   `max_retries` 与 `retry_delay` 的逐任务覆盖，未填写时继承全局配置。覆盖不改变等待、
   限流、checkpoint 与取消语义，也不消耗额外重试预算。自动重试延迟公式不变：
   `生效 retry_delay * retry_count`；`task.retry` 负载中的 `max_retries` 为生效值（覆盖或全局）。
@@ -449,6 +502,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 ### 10.1 信号数据面（v1.3）
 
 - `__signal__` 是保留键：`pool.signal()` 把唤醒 payload 写入 `task.data["__signal__"]`，结构为 `{signal, sequence, payload, arrived, consumed, timeout_at}`；`wait_for_signal` 消费后清除 `payload` 并复位 `arrived`。业务 `data` 不得占用同名键。
+- `__inject_parent_result__` / `__parent_result__` 是 v1.11 链式依赖保留键：`submit_chain(inject_parent_result=True)` 在子任务 `data` 写入开关；父成功后释放时删除开关并写入 `__parent_result__`（父结果，可为 `null`）。父结果不可 JSON 序列化时子任务以 `PARENT_RESULT_INVALID` 失败。业务 `data` 不得占用同名键。
 - 每次进入等待把该等待键的序号加一（`sequence`，随任务数据持久化），用于观测与排查；消费后 `arrived=False`、`consumed=True`，同一等待键再次挂起时不会误命中已消费的旧 payload。
 - 每次进入等待自动保存一次 checkpoint（Handler 未保存时以空状态占位），唤醒后按第 9 节的可重入重放约定恢复。
 - 信号 payload 必须是 JSON 可序列化的值；跨进程/跨节点传递依赖任务存储，不依赖进程内 Blackboard。
@@ -721,6 +775,12 @@ terminal commit → outbox → publish → target ack → mark acked
 | `HANDLER_ERROR` | Handler 抛异常，重试耗尽 | `error_info` |
 | `BUSINESS_FAILURE` | `report_failure` 判定的业务失败 | `error_info` |
 | `EXECUTOR_ERROR` | 执行器异常终止（线程/进程崩溃） | `error_info` |
+| `PARENT_FAILED` | 依赖父任务失败（v1.11） | `error_info` |
+| `PARENT_CANCELLED` | 依赖父任务取消（v1.11） | `error_info` |
+| `PARENT_MISSING` | 依赖父任务记录缺失（v1.11） | `error_info` |
+| `PARENT_RESULT_INVALID` | 链式结果注入不可序列化（v1.11） | `error_info` |
+| `PARENT_NOT_FOUND` | 提交时父任务不存在（v1.11） | `ParentTaskNotFoundError` |
+| `PARENT_NOT_SUCCESS` | 提交时父任务已失败/取消（v1.11） | `ParentTaskNotSuccessError` |
 | `IDEMPOTENCY_CONFLICT` | 同幂等键、不同提交参数 | `IdempotencyConflictError` |
 | `IDEMPOTENCY_KEY_INVALID` | 幂等键为空或超过 255 字符 | `InvalidTaskFieldError` |
 | `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `tags` / `metadata` 非法或超限 | `InvalidTaskFieldError` |
@@ -744,8 +804,10 @@ terminal commit → outbox → publish → target ack → mark acked
 - [ ] 忽略不认识的字段；只在 `schema_version` 提升时调整解析。
 - [ ] 区分「业务失败（`failure_reason` 非空）」与「系统异常重试中」；`waiting_timeout` 是等待超时，不是业务失败。
 - [ ] 把 `waiting` 视为非终态：未识别时跳过，不重新入队、不回收、不按成功/失败统计。
+- [ ] 阻塞的依赖子任务仍是 `PENDING` 且不在队列中；以 `explain_task()["dependency"]["blocked"]` 或父状态判断，不要假设新增状态。
+- [ ] 重试策略读取任务字段 `retry_backoff / retry_max_delay`（空退避等价 linear，无 jitter）；`update_priority` 仅针对 `PENDING` 且为 best-effort 重排。
 - [ ] 不依赖 Blackboard 传递跨服务数据（它只在单进程内有效）。
-- [ ] 恢复任务时尊重 `task.data["__checkpoint__"]` 与 `task.data["__signal__"]` 两个保留键。
+- [ ] 恢复任务时尊重 `task.data["__checkpoint__"]`、`task.data["__signal__"]` 与 `task.data["__parent_result__"]` 等保留键。
 - [ ] 时间解析同时兼容带时区的 ISO 8601 与 epoch 秒两种形态。
 - [ ] 幂等提交：同键同参数返回原 `task_id`，同键不同参数按冲突处理；`request_digest` 按版本前缀兼容。
 - [ ] 查询只用承诺的索引字段；未登记索引的 metadata 键返回明确错误，不静默全表扫描。

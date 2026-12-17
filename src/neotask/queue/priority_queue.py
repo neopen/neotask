@@ -257,6 +257,23 @@ class PriorityQueue(BaseQueue):
         with self._lock:
             return task_id in self._task_index
 
+    async def is_delayed(self, task_id: str) -> bool:
+        """检查任务是否在持久化延迟队列中"""
+        if self._repository is None:
+            return False
+        return await self._repository.is_delayed(task_id)
+
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        """修改队列中任务优先级；任务不在队列中返回 False"""
+        if self._use_repository:
+            assert self._repository is not None
+            return await self._repository.reprioritize(task_id, priority)
+        with self._lock:
+            if task_id not in self._task_index:
+                return False
+            self._enqueue_locked(task_id, priority)
+            return True
+
     async def get_stats(self) -> Dict[str, Any]:
         """获取队列统计信息"""
         size = await self.size()

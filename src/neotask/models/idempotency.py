@@ -58,13 +58,16 @@ def build_submit_payload(
     resume_from_checkpoint: bool = False,
     task_id: Optional[str] = None,
     executor_options: Optional[Mapping[str, Any]] = None,
+    parent_trigger: Optional[str] = None,
+    retry_backoff: Optional[str] = None,
+    retry_max_delay: Optional[float] = None,
 ) -> Dict[str, Any]:
     """幂等摘要的规范载荷（契约第 4.1 节）。
 
     标签按去重排序后参与摘要（集合语义）；metadata 由规范化 JSON 排序键值；
     显式 ``task_id`` 参与摘要，自动生成的 ID 不影响摘要。
     """
-    return {
+    payload: Dict[str, Any] = {
         "data": data,
         "priority": int(priority),
         "delay": float(delay),
@@ -81,6 +84,15 @@ def build_submit_payload(
         "task_id": task_id,
         "executor_options": dict(executor_options or {}),
     }
+    # 仅非默认值参与摘要：1.10 及以前提交的 none 任务摘要保持不变，
+    # 升级后旧幂等记录仍可命中。
+    if parent_trigger and parent_trigger != "none":
+        payload["parent_trigger"] = parent_trigger
+    if retry_backoff:
+        payload["retry_backoff"] = retry_backoff
+    if retry_max_delay is not None:
+        payload["retry_max_delay"] = float(retry_max_delay)
+    return payload
 
 
 @dataclass(frozen=True)

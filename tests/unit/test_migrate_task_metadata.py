@@ -30,6 +30,10 @@ _NEW_COLUMNS = {
     "max_retries", "retry_delay", "error_info",
     # v1.8
     "lock_fence", "executor_options",
+    # v1.10
+    "progress_step", "progress_total_steps",
+    # v1.11
+    "parent_trigger", "retry_backoff", "retry_max_delay",
 }
 
 

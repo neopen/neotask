@@ -19,7 +19,18 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from neotask.common.constants import (
     DEFAULT_LIFECYCLE_CACHE_MAX_SIZE,
@@ -118,7 +129,7 @@ class TaskLifecycleManager:
         # 一旦发生过淘汰，缓存不再完整，统计需回退到存储层
         self._cache_evicted = False
         # 终态任务按进入缓存的时间排队，淘汰时直接取队首，避免全量扫描
-        self._terminal_cache_ids: "deque[str]" = deque()
+        self._terminal_cache_ids: deque[str] = deque()
         self._terminal_cache_set: set = set()
         # 缓存可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁保护
         self._lock = threading.Lock()
@@ -128,7 +139,7 @@ class TaskLifecycleManager:
         self._progress_flush_state: Dict[str, tuple] = {}
         # 写回缓存：待批量落库的进度，task_id -> (progress, message)
         self._progress_flush_batch_interval = progress_flush_batch_interval
-        self._pending_progress: Dict[str, Tuple[float, str]] = {}
+        self._pending_progress: Dict[str, Tuple] = {}
         self._progress_dirty: set = set()
         self._flusher_task: Optional[asyncio.Task] = None
         self._write_behind_enabled = False
@@ -145,6 +156,8 @@ class TaskLifecycleManager:
         self._event_node_id = node_id
         # v1.8 fencing：终态写入被拒时记录原因，供 worker 区分过期 fence 与状态竞争
         self._conflict_reasons: Dict[str, str] = {}
+        # v1.11 依赖释放：由 TaskPool / TaskEngine 装配，缺省表示不处理依赖
+        self._dependency_manager: Optional[Any] = None
         # P1 进度事件：不进状态事务，按最小间隔独立追加，仅在事件存储启用时生效
         self._persist_progress = bool(persist_progress) and durable_events
         self._progress_event_state: Dict[str, float] = {}
@@ -175,6 +188,7 @@ class TaskLifecycleManager:
             node_id: str = "default",
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
+            parent_trigger: str = "none",
             restore_pending: bool = True,
             group: Optional[str] = None,
             task_type: str = "",
@@ -183,6 +197,8 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            retry_backoff: str = "",
+            retry_max_delay: Optional[float] = None,
             executor_options: Optional[Dict[str, Any]] = None,
     ) -> Task:
         """创建任务"""
@@ -200,6 +216,7 @@ class TaskLifecycleManager:
             node_id=node_id,
             ttl=ttl,
             parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger or "none",
             restore_pending=restore_pending,
             group=group,
             task_type=task_type,
@@ -208,6 +225,8 @@ class TaskLifecycleManager:
             metadata=dict(metadata or {}),
             max_retries=max_retries,
             retry_delay=retry_delay,
+            retry_backoff=retry_backoff or "",
+            retry_max_delay=retry_max_delay,
             executor_options=dict(executor_options) if executor_options else None,
         )
 
@@ -235,6 +254,7 @@ class TaskLifecycleManager:
             node_id: str = "default",
             ttl: int = 3600,
             parent_task_id: Optional[str] = None,
+            parent_trigger: str = "none",
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
             group: Optional[str] = None,
             task_type: str = "",
@@ -243,6 +263,8 @@ class TaskLifecycleManager:
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            retry_backoff: str = "",
+            retry_max_delay: Optional[float] = None,
             executor_options: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
@@ -264,6 +286,7 @@ class TaskLifecycleManager:
             node_id=node_id,
             ttl=ttl,
             parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger or "none",
             restore_pending=False,
             group=group,
             task_type=task_type,
@@ -272,6 +295,8 @@ class TaskLifecycleManager:
             metadata=dict(metadata or {}),
             max_retries=max_retries,
             retry_delay=retry_delay,
+            retry_backoff=retry_backoff or "",
+            retry_max_delay=retry_max_delay,
             executor_options=dict(executor_options) if executor_options else None,
         )
 
@@ -310,6 +335,7 @@ class TaskLifecycleManager:
             delay: float = 0.0,
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
             remove: Optional[Callable[[str], Awaitable[bool]]] = None,
+            enqueue: bool = True,
     ) -> Optional[IdempotencySubmitResult]:
         """原子幂等提交（创建 + 入队 + 记录）。
 
@@ -331,6 +357,7 @@ class TaskLifecycleManager:
             events=created_events,
             push=push,
             remove=remove,
+            enqueue=enqueue,
         )
         if result is not None and result.created:
             self._cache_discard(task.task_id)
@@ -349,6 +376,28 @@ class TaskLifecycleManager:
             task, ("restore_pending",), TaskStatus.PENDING
         ):
             return False
+        return True
+
+    async def update_task_priority(
+            self,
+            task_id: str,
+            priority: Union[int, TaskPriority],
+    ) -> bool:
+        """仅更新 PENDING 任务的用户优先级（CAS）；非 PENDING 或不存在返回 False。"""
+        priority_enum = TaskPriority.coerce(priority)
+        task = await self.get_task(task_id, refresh=True)
+        if task is None or task.status != TaskStatus.PENDING:
+            return False
+        if task.priority == priority_enum:
+            return True
+        task.priority = priority_enum
+        if not await self._task_repo.save_fields_if_status(
+            task, ("priority",), TaskStatus.PENDING
+        ):
+            self._cache_discard(task_id)
+            return False
+        if self._cache_enabled:
+            self._cache_put(task_id, task)
         return True
 
     async def create_tasks(
@@ -375,12 +424,16 @@ class TaskLifecycleManager:
             ttl: int = 3600,
             restore_pending: bool = True,
             group: Optional[str] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: str = "none",
             task_type: str = "",
             batch_id: str = "",
             tags: Optional[List[str]] = None,
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            retry_backoff: str = "",
+            retry_max_delay: Optional[float] = None,
             executor_options: Optional[Dict[str, Any]] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
@@ -409,12 +462,16 @@ class TaskLifecycleManager:
                 ttl=ttl,
                 restore_pending=restore_pending,
                 group=group,
+                parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger or "none",
                 task_type=task_type,
                 batch_id=batch_id,
                 tags=list(tags or []),
                 metadata=dict(metadata or {}),
                 max_retries=max_retries,
                 retry_delay=retry_delay,
+                retry_backoff=retry_backoff or "",
+                retry_max_delay=retry_max_delay,
                 executor_options=dict(executor_options) if executor_options else None,
             ))
         return tasks
@@ -654,11 +711,14 @@ class TaskLifecycleManager:
             self,
             task_id: str,
             progress: float,
-            message: str = ""
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
     ) -> bool:
         """更新任务进度并发布 ``task.progress`` 事件
 
         仅对未结束的任务生效；进度值会被收敛到 0.0 - 1.0。
+        ``step/total_steps`` 是可选的展示元数据，不参与完成判定。
 
         内存中的任务对象每次都更新，但落库按「时间间隔 / 增量阈值」节流，
         避免业务代码高频上报把 SQLite 写入放大。终态由 ``complete_task`` 等
@@ -671,7 +731,7 @@ class TaskLifecycleManager:
         if not task or task.status.is_terminal():
             return False
 
-        task.update_progress(progress, message)
+        task.update_progress(progress, message, step, total_steps)
 
         if self._cache_enabled:
             self._cache_put(task_id, task)
@@ -683,12 +743,16 @@ class TaskLifecycleManager:
                 self._pending_progress[task_id] = (
                     task.progress,
                     task.progress_message,
+                    task.progress_step,
+                    task.progress_total_steps,
                 )
         elif should_flush:
             await self._task_repo.update_progress(
                 task_id,
                 task.progress,
-                task.progress_message
+                task.progress_message,
+                step=task.progress_step,
+                total_steps=task.progress_total_steps,
             )
 
 
@@ -698,11 +762,17 @@ class TaskLifecycleManager:
             {
                 "progress": task.progress,
                 "message": task.progress_message,
+                "step": task.progress_step,
+                "total_steps": task.progress_total_steps,
                 "timestamp": time.time(),
             }
         )
         await self._persist_progress_event(
-            task_id, task.progress, task.progress_message
+            task_id,
+            task.progress,
+            task.progress_message,
+            task.progress_step,
+            task.progress_total_steps,
         )
         return True
 
@@ -711,6 +781,8 @@ class TaskLifecycleManager:
             task_id: str,
             progress: float,
             message: str,
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
     ) -> None:
         """按最小间隔独立追加持久化进度事件（P1）
 
@@ -737,6 +809,8 @@ class TaskLifecycleManager:
             {
                 "progress": progress,
                 "message": message,
+                "step": step,
+                "total_steps": total_steps,
                 "timestamp": time.time(),
             },
             node_id=self._event_node_id,
@@ -1184,6 +1258,47 @@ class TaskLifecycleManager:
                 offset += len(tasks)
             if not found_new:
                 return
+
+    def set_dependency_manager(self, manager: Optional[Any]) -> None:
+        """装配依赖释放管理器；None 表示不处理依赖。"""
+        self._dependency_manager = manager
+
+    async def iter_pending_dependency_children(
+            self,
+            parent_task_id: Optional[str] = None,
+            batch_size: int = 500,
+    ) -> AsyncIterator[Task]:
+        """遍历仍被父依赖阻塞的 PENDING 子任务。
+
+        判定条件与释放路径一致：``parent_trigger="success"``、
+        仍为 PENDING 且 ``restore_pending=False``（从未入队）。
+        """
+        if parent_task_id is not None:
+            offset = 0
+            while True:
+                batch = await self._task_repo.list_by_parent(
+                    parent_task_id, limit=batch_size, offset=offset
+                )
+                for task in batch:
+                    if (
+                            task.parent_trigger == "success"
+                            and task.status == TaskStatus.PENDING
+                            and not task.restore_pending
+                    ):
+                        yield task
+                if len(batch) < batch_size:
+                    break
+                offset += len(batch)
+            return
+
+        async for task in self._iter_unseen_status_tasks(
+                TaskStatus.PENDING, batch_size
+        ):
+            if (
+                    task.parent_trigger == "success"
+                    and not task.restore_pending
+            ):
+                yield task
 
     async def restore_pending_tasks(
             self,
@@ -1871,6 +1986,8 @@ class TaskLifecycleManager:
 
         await self._emit_event(EventType.COMPLETED, task_id, event_data)
 
+        await self._notify_dependents(task_id, TaskStatus.SUCCESS, result)
+
         if is_debug_enabled():
             debug(f"Task {task_id} completed successfully")
         return True
@@ -1985,11 +2102,53 @@ class TaskLifecycleManager:
             event_data,
         )
 
+        await self._notify_dependents(task_id, TaskStatus.FAILED)
         return True
 
+    async def _notify_dependents(
+            self,
+            task_id: str,
+            status: TaskStatus,
+            result: Any = None,
+    ) -> None:
+        """父终态后释放或传播依赖；失败不回滚父任务终态。"""
+        if self._dependency_manager is None:
+            return
+        try:
+            await self._dependency_manager.on_parent_terminal(
+                task_id, status, parent_result=result
+            )
+        except Exception as exc:
+            warning(
+                f"Failed to handle dependent tasks for {task_id}: {exc}"
+            )
 
-    async def cancel_task(self, task_id: str) -> bool:
-        """取消任务"""
+    async def prepare_dependency_release(
+            self, task_id: str, data: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """释放前原子标记可恢复（可选注入父结果），随后由调用方入队。"""
+        task = await self.get_task(task_id, refresh=True)
+        if task is None or task.status != TaskStatus.PENDING:
+            return False
+        if task.parent_trigger != "success" or task.restore_pending:
+            return False
+        fields = ["restore_pending"]
+        task.restore_pending = True
+        if data is not None:
+            task.data = data
+            fields.append("data")
+        released = await self._task_repo.save_fields_if_status(
+            task, tuple(fields), TaskStatus.PENDING
+        )
+        self._cache_discard(task_id)
+        return released
+
+    async def cancel_task(
+            self,
+            task_id: str,
+            error_info: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """取消任务；``error_info`` 用于依赖传播等系统取消原因。"""
         task = await self.get_task(task_id)
         if not task:
             return False
@@ -2006,13 +2165,19 @@ class TaskLifecycleManager:
         expected = await self._running_origin(task_id, old_status)
         shadow = self._shadow_task(task, deepcopy_data=False)
         shadow.cancel()
-        event_data = {"old_status": old_status.value}
+        fields = [
+            "status", "node_id", "started_at", "queue_wait_ms",
+            "completed_at", "duration_ms",
+        ]
+        if error_info is not None:
+            shadow.error_info = dict(error_info)
+            fields.append("error_info")
+        event_data: Dict[str, Any] = {"old_status": old_status.value}
+        if error_info is not None:
+            event_data["error_info"] = dict(error_info)
         if not await self._task_repo.save_fields_if_status(
                 shadow,
-                (
-                    "status", "node_id", "started_at", "queue_wait_ms",
-                    "completed_at", "duration_ms",
-                ),
+                tuple(fields),
                 expected,
                 events=self._event_drafts(
                     EventType.CANCELLED, task_id, event_data
@@ -2039,6 +2204,7 @@ class TaskLifecycleManager:
             event_data,
         )
 
+        await self._notify_dependents(task_id, TaskStatus.CANCELLED)
         return True
 
     async def reset_for_retry(self, task_id: str) -> bool:
@@ -2252,7 +2418,7 @@ class TaskLifecycleManager:
         """用仓储中的终态刷新缓存（终态不会回退，覆盖是安全的）"""
         if not self._cache_enabled:
             return
-          
+
         self._cache_put(task.task_id, task)
 
 
@@ -2308,18 +2474,11 @@ class TaskLifecycleManager:
         stats.cancelled = counts.get(TaskStatus.CANCELLED, 0)
         return stats
 
-    async def cleanup_terminal(self, max_age_seconds: Optional[int] = None) -> int:
-        """删除已过保留期的终态任务并同步本地缓存与等待器
-
-        Args:
-            max_age_seconds: None/0 时按任务自身 ttl；大于 0 时使用统一保留时长
-
-        Returns:
-            清理的任务数量
-        """
-        deleted_ids = await self._task_repo.delete_expired_terminal(max_age_seconds)
+    async def _finalize_terminal_delete(self, deleted_ids: List[str]) -> int:
+        """删除任务后同步 checkpoint、缓存、进度状态与 Future。"""
+        if not deleted_ids:
+            return 0
         await self._delete_checkpoints(deleted_ids)
-
         for task_id in deleted_ids:
             if self._cache_enabled:
                 with self._lock:
@@ -2327,11 +2486,61 @@ class TaskLifecycleManager:
                     self._terminal_cache_set.discard(task_id)
             self._clear_progress_flush(task_id)
             await self._future_manager.remove(task_id)
-
-        if deleted_ids:
-            info(f"Cleaned {len(deleted_ids)} expired tasks")
-
+        info(f"Cleaned {len(deleted_ids)} terminal tasks")
         return len(deleted_ids)
+
+    async def cleanup_terminal(
+            self,
+            max_age_seconds: Optional[int] = None,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> int:
+        """删除已过保留期的终态任务并同步本地缓存与等待器
+
+        Args:
+            max_age_seconds: None/0 时按任务自身 ttl；大于 0 时使用统一保留时长
+            statuses: 可选终态子集；缺省为 SUCCESS/FAILED/CANCELLED
+
+        Returns:
+            清理的任务数量
+        """
+        if not await self._dependency_cleanup_gate():
+            return 0
+        deleted_ids = await self._task_repo.delete_expired_terminal(
+            max_age_seconds, statuses
+        )
+        return await self._finalize_terminal_delete(deleted_ids)
+
+    async def purge_terminal_before(
+            self,
+            before_timestamp: float,
+            statuses: Optional[Sequence[TaskStatus]] = None,
+    ) -> int:
+        """删除完成/创建时间早于指定时刻的终态任务。"""
+        if not await self._dependency_cleanup_gate():
+            return 0
+        deleted_ids = await self._task_repo.delete_terminal_before(
+            before_timestamp, statuses
+        )
+        return await self._finalize_terminal_delete(deleted_ids)
+
+    async def _dependency_cleanup_gate(self) -> bool:
+        """清理终态任务前处理依赖残留；无法收口时跳过本轮清理。"""
+        if self._dependency_manager is None:
+            return True
+        try:
+            await self._dependency_manager.reconcile()
+            if await self._dependency_manager.has_unresolved_blocked_children():
+                warning(
+                    "Terminal cleanup skipped: unresolved dependent "
+                    "children remain"
+                )
+                return False
+        except Exception as exc:
+            warning(
+                f"Terminal cleanup skipped: dependency reconcile failed: {exc}"
+            )
+            return False
+        return True
 
     async def cleanup_expired(self) -> int:
         """清理超过任务自身 ttl 的终态任务（兼容旧接口）"""

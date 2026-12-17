@@ -10,7 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/4/8 00:00
 """
 
-__version__ = "1.9.0"
+__version__ = "1.11.0"
 __author__ = "neopen"
 
 # API 入口
@@ -50,6 +50,13 @@ from neotask.core.checkpoint import (
     load_checkpoint_sync,
     save_checkpoint,
     save_checkpoint_sync,
+)
+
+# 执行上下文
+from neotask.core.context import (
+    TaskContext,
+    current_task,
+    get_current_context,
 )
 
 # 成本上报
@@ -133,6 +140,7 @@ from neotask.models.idempotency import (
     IdempotencyRecord,
 )
 from neotask.models.query import TaskQuery
+from neotask.models.retry import RetryPolicy
 
 # 模型
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
@@ -209,6 +217,9 @@ __all__ = [
     "report_progress",
     "report_progress_sync",
     "get_progress_reporter",
+    "TaskContext",
+    "current_task",
+    "get_current_context",
     "BusinessFailure",
     "get_failure_recorder",
     "report_failure",
@@ -302,6 +313,7 @@ __all__ = [
     "BatchSubmitResult",
     "BatchSubmitError",
     "TaskQuery",
+    "RetryPolicy",
     "TaskErrorCode",
     "IdempotencyRecord",
     "IDEMPOTENCY_KEY_MAX_LENGTH",

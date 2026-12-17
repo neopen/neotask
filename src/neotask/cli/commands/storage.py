@@ -13,7 +13,9 @@ See LICENSE File For Details.
 import argparse
 import asyncio
 import json
+import sqlite3
 import sys
+from pathlib import Path
 from typing import Optional, Sequence
 
 from neotask.ops.storage_archive import (
@@ -69,6 +71,15 @@ def _build_parser() -> argparse.ArgumentParser:
     migrate.add_argument("--apply", action="store_true")
     migrate.add_argument("--keep-running", action="store_true")
     migrate.add_argument("--json", action="store_true")
+
+    compact = sub.add_parser(
+        "compact", help="SQLite 空间整理（PRAGMA optimize / VACUUM）"
+    )
+    compact.add_argument("--sqlite-path", required=True)
+    compact.add_argument(
+        "--vacuum", action="store_true", help="执行 VACUUM（需要独占锁）"
+    )
+    compact.add_argument("--json", action="store_true")
     return parser
 
 
@@ -138,6 +149,38 @@ def _migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _compact(args: argparse.Namespace) -> int:
+    path = Path(args.sqlite_path)
+    if not path.exists():
+        raise OSError(f"SQLite 文件不存在：{path}")
+    before = path.stat().st_size
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA optimize")
+        if args.vacuum:
+            conn.execute("VACUUM")
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()
+    finally:
+        conn.close()
+    after = path.stat().st_size
+    payload = {
+        "path": str(path),
+        "vacuum": bool(args.vacuum),
+        "integrity": integrity[0] if integrity else "unknown",
+        "before_bytes": before,
+        "after_bytes": after,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"SQLite compact: {path}")
+        print(f"  vacuum: {payload['vacuum']}")
+        print(f"  integrity: {payload['integrity']}")
+        print(f"  bytes: {before} -> {after}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -148,6 +191,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _backup(args)
         if args.action == "restore":
             return _restore(args)
+        if args.action == "compact":
+            return _compact(args)
         return _migrate(args)
     except ValueError as exc:
         print(f"参数错误：{exc}", file=sys.stderr)

@@ -218,6 +218,7 @@ __THEME_CSS__
         .detail-item span { font-size: 12px; word-break: break-word; }
         .detail-section { margin-top: 18px; }
         .detail-section h4 { margin: 0 0 8px; color: var(--muted); font-size: 11px; }
+        .detail-suggestions { margin: 10px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.6; }
         .row-select { width: 14px; height: 14px; accent-color: var(--primary); cursor: pointer; }
         .row-select:disabled { cursor: not-allowed; opacity: .35; }
         .batch-hint { color: var(--muted); font-size: 11px; white-space: nowrap; }
@@ -300,7 +301,7 @@ __THEME_CSS__
         <header class="topbar">
             <div class="brand"><div class="logo" aria-hidden="true">N</div>
                 <div><h1>NeoTask 任务运营台</h1><p>单节点实时可观测 · 运维操作</p></div></div>
-            <div class="top-actions"><div class="token-control" id="tokenControl" hidden>
+            <div class="top-actions"><a class="btn" href="/deadletters">死信</a><div class="token-control" id="tokenControl" hidden>
                     <label for="tokenInput">令牌</label>
                     <input id="tokenInput" type="password" autocomplete="off" placeholder="X-NeoTask-Token" aria-label="写操作访问令牌">
                     <button class="btn" id="tokenSave" type="button">保存</button></div>
@@ -660,7 +661,9 @@ __THEME_CSS__
                 const progress = Math.max(0,Math.min(1,Number(task.progress)||0)); const progressCell = cell('', '进度');
                 const meta = document.createElement('div'); meta.className = 'progress-meta';
                 const value = document.createElement('span'); value.textContent = percent(progress);
-                const message = document.createElement('span'); message.textContent = task.progress_message || ''; message.title = task.progress_message || '';
+                const stage = task.progress_step && task.progress_total_steps ? `${task.progress_step}/${task.progress_total_steps}` : '';
+                const progressText = [stage, task.progress_message].filter(Boolean).join(' · ');
+                const message = document.createElement('span'); message.textContent = progressText; message.title = progressText;
                 meta.append(value,message); const track = document.createElement('div'); track.className = 'progress-track';
                 const fill = document.createElement('div'); fill.className = 'progress-fill'; fill.style.width = `${progress*100}%`; track.appendChild(fill);
                 progressCell.append(meta,track); row.appendChild(progressCell); row.appendChild(cell(formatTime(task.created_at),'创建时间','time'));
@@ -733,6 +736,8 @@ __THEME_CSS__
             grid.append(
                 detailItem('状态', labels[task.status] || task.status),
                 detailItem('优先级', priorityName(task.priority)),
+                detailItem('阶段进度', task.progress_step && task.progress_total_steps
+                    ? `${task.progress_step}/${task.progress_total_steps} · ${percent(Number(task.progress) || 0)}` : null),
                 detailItem('节点', task.node_id),
                 detailItem('自动重试次数', task.retry_count),
                 detailItem('Checkpoint 版本', task.checkpoint_version),
@@ -744,6 +749,36 @@ __THEME_CSS__
                 detailItem('执行耗时', missing(task.duration_ms) ? null : `${number(task.duration_ms)} ms`)
             );
             body.appendChild(grid);
+
+            const explain = task.explain;
+            if (explain) {
+                const dependency = explain.dependency || {};
+                const queue = explain.queue || {};
+                const retryInfo = explain.retry || {};
+                const explainSection = document.createElement('div');
+                explainSection.className = 'detail-section';
+                const explainHead = document.createElement('h4'); explainHead.textContent = '依赖与诊断';
+                explainSection.appendChild(explainHead);
+                const explainGrid = document.createElement('div'); explainGrid.className = 'detail-grid';
+                explainGrid.append(
+                    detailItem('父任务', dependency.parent_task_id ? detailButton(dependency.parent_task_id, 'detail-link') : '--'),
+                    detailItem('父触发方式', dependency.parent_trigger || 'none'),
+                    detailItem('父任务状态', dependency.parent_status || '--'),
+                    detailItem('依赖阻塞', dependency.blocked ? '是' : '否'),
+                    detailItem('队列状态', queue.delayed ? '延迟队列' : (queue.queued ? '已入队' : '未在队列')),
+                    detailItem('下次重试延迟', retryInfo.next_delay == null ? '--' : `${number(retryInfo.next_delay)} s`)
+                );
+                explainSection.appendChild(explainGrid);
+                const suggestions = Array.isArray(explain.suggestions) ? explain.suggestions : [];
+                if (suggestions.length) {
+                    const list = document.createElement('ul'); list.className = 'detail-suggestions';
+                    for (const text of suggestions) {
+                        const item = document.createElement('li'); item.textContent = text; list.appendChild(item);
+                    }
+                    explainSection.appendChild(list);
+                }
+                body.appendChild(explainSection);
+            }
 
             const childSection = document.createElement('div'); childSection.className = 'detail-section';
             const children = Array.isArray(task.children) ? task.children : [];

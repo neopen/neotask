@@ -206,6 +206,34 @@ class WaitAllTimeoutError(TaskSchedulerError):
         self.code = "WAIT_ALL_TIMEOUT"
 
 
+class ParentTaskNotFoundError(TaskSchedulerError):
+    """依赖父任务不存在（v1.11）
+
+    ``parent_trigger="success"`` 提交时父任务在共享存储中不可见。
+    """
+
+    def __init__(self, parent_task_id: str):
+        super().__init__(f"Parent task not found: {parent_task_id}")
+        self.parent_task_id = parent_task_id
+        self.code = "PARENT_NOT_FOUND"
+
+
+class ParentTaskNotSuccessError(TaskSchedulerError):
+    """依赖父任务已是失败/取消终态（v1.11）
+
+    子任务不会被创建，调用方需先处理父任务或改走独立任务。
+    """
+
+    def __init__(self, parent_task_id: str, parent_status: str):
+        super().__init__(
+            f"Parent task {parent_task_id} is in terminal status "
+            f"'{parent_status}', cannot submit a success-triggered child"
+        )
+        self.parent_task_id = parent_task_id
+        self.parent_status = parent_status
+        self.code = "PARENT_NOT_SUCCESS"
+
+
 class InvalidTaskFieldError(ValueError):
     """提交字段非法或超限（v1.7）。
 

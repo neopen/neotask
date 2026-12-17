@@ -55,6 +55,7 @@ class FakeScheduler:
         ]
         self.children = {"task-0": ["task-1", "task-2"]}
         self.checkpoints = {"task-0": {"step": 2, "cursor": "abc"}}
+        self.explain = None
 
     def get_stats(self):
         raise AssertionError("Web 层不得调用同步 get_stats")
@@ -85,6 +86,9 @@ class FakeScheduler:
 
     async def load_checkpoint_async(self, task_id):
         return self.checkpoints.get(task_id)
+
+    async def explain_task_async(self, task_id):
+        return dict(self.explain) if self.explain else None
 
     async def signal_async(self, task_id, payload=None):
         self.operations.append(("signal", task_id, payload))
@@ -280,12 +284,44 @@ def test_task_detail_includes_children_and_checkpoint_preview(client):
     assert other["checkpoint_preview"] is None
 
 
+def test_task_detail_includes_explain(scheduler, client):
+    scheduler.explain = {
+        "schema_version": 1,
+        "task_id": "task-0",
+        "status": "pending",
+        "priority": 2,
+        "node_id": "",
+        "queue": {"queued": False, "delayed": False},
+        "dependency": {
+            "parent_task_id": "task-parent",
+            "parent_trigger": "success",
+            "parent_status": "running",
+            "blocked": True,
+        },
+        "retry": {
+            "retry_count": 0,
+            "max_retries": 3,
+            "retry_delay": 1.0,
+            "backoff": "linear",
+            "max_delay": None,
+            "next_delay": 1.0,
+        },
+        "last_error": {"code": None, "retryable": False},
+        "suggestions": ["parent is still running; child will be released after parent SUCCESS"],
+    }
+
+    payload = client.get("/api/tasks/task-0").json()
+
+    assert payload["explain"] == scheduler.explain
+
+
 def test_task_detail_degrades_when_enrichment_fails(scheduler, monkeypatch):
     async def broken(*args):
         raise RuntimeError("backend unavailable")
 
     monkeypatch.setattr(scheduler, "get_children_async", broken)
     monkeypatch.setattr(scheduler, "load_checkpoint_async", broken)
+    monkeypatch.setattr(scheduler, "explain_task_async", broken)
     server = WebUIServer(scheduler)
     with TestClient(server._create_app()) as client:
         payload = client.get("/api/tasks/task-0").json()
@@ -293,6 +329,7 @@ def test_task_detail_degrades_when_enrichment_fails(scheduler, monkeypatch):
     assert payload["task_id"] == "task-0"
     assert payload["children"] == []
     assert payload["checkpoint_preview"] is None
+    assert payload["explain"] is None
 
 
 def test_tasks_accept_all_status_as_recent_list(client, scheduler):

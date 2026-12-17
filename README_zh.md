@@ -29,9 +29,6 @@
 
 
 
-
----
-
 ## 特性
 
 - **无外部服务依赖** - 纯 Python 实现，无需 Redis/PostgreSQL
@@ -56,6 +53,8 @@
 - **可靠持久化事件** *(v1.6，默认关闭)* - 生命周期事件与状态变更同事务写入（Memory/SQLite/Redis）；至少一次投递、消费者位点、退避重试、死信、容量守卫与背压
 - **持久化进度事件** *(v1.6，默认关闭)* - 按节流间隔落库 `task.progress`，使用独立保留期
 - **事件巡检** *(v1.6)* - 只读事件接口（`/api/events`、SSE 流）、`neotask events` 命令，以及 `get_metrics()` 的 `event_store` 段
+- **智能体嵌入** *(v1.10)* - `current_task()` 执行上下文、`snapshot()` 展示快照、进度子步骤、`rate_limit_key` 别名、事件死信 UI 与只读 `cluster status`
+- **任务依赖与执行策略** *(v1.11)* - 单父 `depends_on` / `submit_chain`、确定性释放与失败传播、`RetryPolicy` 退避、`explain_task()` 与 PENDING 优先级调整
 
 ------
 
@@ -76,81 +75,119 @@
 ## 架构&演进
 
 ```mermaid
-graph TB
-    subgraph User["用户应用层"]
-        APP[用户代码]
+flowchart TB
+    subgraph ACCESS["接入层与公共 API"]
+        direction LR
+        APP(["智能体 / 业务应用<br/>sync / async 调用"])
+        API["HTTP / CLI / Web 操作台<br/>提交 · 查询 · 运维"]
+        POOL[["TaskPool<br/>即时 · 批量 · 等待"]]
+        TS[["TaskScheduler<br/>延时 · 周期 · Cron"]]
+        ENGINE[["TaskEngine<br/>纯异步入口"]]
     end
 
-    subgraph NeoTask["NeoTask 核心"]
-        TP[TaskPool<br/>即时任务入口]
-        TS[TaskScheduler<br/>定时任务入口]
-
-        subgraph Core["共享核心组件"]
-            LM[LifecycleManager<br/>任务生命周期管理<br/>含父子关联字段、自定义失败原因]
-            QS[QueueScheduler<br/>优先级 + 延迟队列]
-            WP[WorkerPool<br/>工作池 / 并发控制]
-            FM[FutureManager<br/>异步等待 / 结果回调]
-        end
-
-        subgraph Delivered["v1.1 本地能力组件（已交付）"]
-            CK[CheckpointRepository<br/>断点续跑]
-            CT[CostRecorder<br/>成本与耗时上报]
-            CS["MemoryContextStore<br/>本地上下文存储（仅 Memory）"]
-        end
-
-        subgraph Internal["内部组件"]
-            EB[EventBus<br/>事件总线]
-            MC[MetricsCollector<br/>内存指标聚合]
-            LF[LockFactory<br/>分布式锁]
-        end
-
-        EX[TaskExecutor<br/>用户业务逻辑]
+    subgraph CORE["核心执行"]
+        direction LR
+        DISPATCH["TaskDispatcher<br/>字段归一化 · 幂等 · 入队"]
+        LIFE["LifecycleManager<br/>状态机 · 缓存 · 结果视图 · TTL"]
+        QUEUE["QueueScheduler<br/>优先队列 + 延迟队列"]
+        WORKER["WorkerPool<br/>并发 · 分组准入 · 重试"]
+        PREFETCH["TaskPrefetcher<br/>批量预取 · 背压退避"]
+        EXEC["执行器<br/>async / thread / process / custom"]
     end
 
-    subgraph Storage["存储层"]
-        MEM[MemoryStorage]
-        SQLITE[(SQLiteStorage)]
-        REDIS[(RedisStorage)]
+    subgraph CTX["执行上下文"]
+        direction LR
+        TASKCTX["TaskContext<br/>current_task · metadata · trace"]
+        PROGRESS["ProgressReporter<br/>progress · message · step/total_steps"]
+        STATE["Checkpoint · Cost · Signal<br/>断点 · 成本 · 人工介入"]
     end
 
-    APP -->|即时任务| TP
-    APP -->|定时任务| TS
-    TS -->|委托| TP
-    TP --> LM
-    TP --> QS
-    TP --> WP
-    TP --> FM
+    subgraph REL["可靠性与事件"]
+        direction LR
+        BUS["EventBus<br/>生命周期 + 进度事件"]
+        DURABLE["DurableDispatcher<br/>sequence · offsets · at-least-once"]
+        DLQ["重试与死信<br/>retry · dead letters · replay"]
+        LOCK["LockManager<br/>Memory/Redis · fencing · WatchDog"]
+        HEART["Heartbeat & Reclaimer<br/>节点心跳 · 孤儿回收"]
+    end
 
-    WP --> EX
-    WP --> EB
-    WP --> MC
-    WP --> LF
-    WP -.->|v1.1 已交付| CK
-    WP -.->|v1.1 已交付| CT
-    WP -.->|v1.1 已交付| CS
+    subgraph OPS["可观测与运维"]
+        direction LR
+        METRICS["metrics<br/>计数 · 队列 · 健康"]
+        SNAPSHOT["snapshot<br/>展示契约 · worker 利用率"]
+        CONSOLE["Web 操作台<br/>任务 · /deadletters"]
+        CLI["CLI<br/>cluster status · diagnose · compact"]
+    end
 
-    LM --> MEM
-    LM --> SQLITE
-    LM --> REDIS
+    subgraph DATA["存储层"]
+        direction LR
+        MEM[("Memory<br/>进程内")]
+        SQL[("SQLite<br/>单机持久化")]
+        REDIS[("Redis<br/>共享队列 / 锁 / 心跳")]
+    end
 
-    QS --> MEM
-    QS --> SQLITE
-    QS --> REDIS
+    NEOFLOW["NeoFlow 2.0<br/>DAG 拆解 · 下发 · 状态推进"]:::external
 
-    CK -.-> MEM
-    CK -.-> SQLITE
-    CK -.-> REDIS
+    APP --> POOL
+    API --> POOL
+    TS --> POOL
+    ENGINE --> DISPATCH
+    POOL --> DISPATCH
+    DISPATCH --> LIFE
+    DISPATCH --> QUEUE
+    QUEUE --> WORKER
+    PREFETCH --> WORKER
+    WORKER --> EXEC
+    EXEC --> TASKCTX
+    TASKCTX --> PROGRESS
+    TASKCTX --> STATE
+    LIFE --> BUS
+    LIFE --> DURABLE
+    DURABLE --> DLQ
+    WORKER --> LOCK
+    WORKER --> HEART
+    LIFE --> DATA
+    QUEUE --> DATA
+    DURABLE --> DATA
+    POOL --> METRICS
+    POOL --> SNAPSHOT
+    POOL --> CONSOLE
+    POOL --> CLI
+    POOL -. "执行面接入" .-> NEOFLOW
 
-    CS -.->|仅内存，不持久化| MEM
+    classDef entry fill:#EEF2FF,stroke:#6366F1,color:#1E1B4B,stroke-width:1.4px
+    classDef api fill:#E0F2FE,stroke:#0284C7,color:#0C4A6E,stroke-width:1.4px
+    classDef core fill:#ECFDF5,stroke:#059669,color:#064E3B,stroke-width:1.4px
+    classDef context fill:#FFF7ED,stroke:#EA580C,color:#7C2D12,stroke-width:1.4px
+    classDef reliability fill:#FEF2F2,stroke:#DC2626,color:#7F1D1D,stroke-width:1.4px
+    classDef ops fill:#F5F3FF,stroke:#7C3AED,color:#4C1D95,stroke-width:1.4px
+    classDef storage fill:#F8FAFC,stroke:#475569,color:#0F172A,stroke-width:1.4px
+    classDef external fill:#FFFFFF,stroke:#94A3B8,color:#475569,stroke-dasharray:5 3
 
-    MC -.->|仅内存，不持久化| MEM
+    class APP,API entry
+    class POOL,TS,ENGINE api
+    class DISPATCH,LIFE,QUEUE,WORKER,PREFETCH,EXEC core
+    class TASKCTX,PROGRESS,STATE context
+    class BUS,DURABLE,DLQ,LOCK,HEART reliability
+    class METRICS,SNAPSHOT,CONSOLE,CLI ops
+    class MEM,SQL,REDIS storage
 
-    LF --> REDIS
+    style ACCESS fill:#F8FAFF,stroke:#C7D2FE,stroke-width:1px
+    style CORE fill:#F0FDF4,stroke:#A7F3D0,stroke-width:1px
+    style CTX fill:#FFFBF5,stroke:#FED7AA,stroke-width:1px
+    style REL fill:#FFF7F7,stroke:#FECACA,stroke-width:1px
+    style OPS fill:#FAF8FF,stroke:#DDD6FE,stroke-width:1px
+    style DATA fill:#F8FAFC,stroke:#CBD5E1,stroke-width:1px
 ```
+
+> 实线表示进程内/必需路径，虚线表示可选、委托或外部边界。存储层统一承载任务、队列、持久化事件与 checkpoint；`snapshot()` 与本地运维入口只是同一运行态的只读视图。
+>
 
 **发展路线图**
 
-**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（如 NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。v2.0（NeoFlow 执行面接入）为**后移项**；内置 DAG、动态路由、插件系统不在范围内。唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情、signal / cancel / retry 与持久化事件只读视图，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [docs/neotask-execution-contract.md](docs/neotask-execution-contract.md)。
+**图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。若需要 DAG 支持，请升级 2.0 版本，并配合 NeoFlow。
+
+> 唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情、signal / cancel / retry 与持久化事件只读视图，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [API 参考](https://task.helpenx.com/docs/latest/api-reference/)。
 
 ```mermaid
 timeline
@@ -257,7 +294,8 @@ timeline
                    : Execution 公共 API
 ```
 
-可选伴随组件 `neotask-sandbox` 使用独立版本线，按需启动，不占用核心 minor。
+> 可选伴随组件 `neotask-sandbox` 使用独立版本线，按需启动，不占用核心 minor。
+>
 
 ------
 
@@ -382,10 +420,74 @@ pool.wait_for_result(task_id)
 进度会同时写回任务记录（`get_task(task_id)["progress"]`），任务成功时自动收敛为
 `1.0`。在任务执行上下文之外调用是安全的空操作（返回 `False`）。
 
+### 智能体嵌入（v1.10）
+
+handler 内可直接读取任务上下文、上报阶段进度；宿主侧可用 `snapshot()` 获取稳定展示数据：
+
+```python
+from neotask import TaskPool, TaskPoolConfig, current_task, report_progress
+
+async def handler(data):
+    task = current_task()
+    await report_progress(0.5, "inference", step=2, total_steps=3)
+    return {"task_id": task.task_id, "text": data["prompt"]}
+
+async def main():
+    with TaskPool(handler, TaskPoolConfig.memory()) as pool:
+        task_id = pool.submit({"prompt": "hello"}, rate_limit_key="user:42")
+        result = await pool.wait_for_result_async(task_id, timeout=30)
+        print(result, pool.snapshot())
+```
+
+- `rate_limit_key` 是 `group` 的别名，仍是**进程内**限流，不是 Redis 全局配额；
+- 异步端点用 `*_async`，普通线程用同步 `wait_for_result`；不要池内事件循环里调同步 API；
+- process 执行器不跨进程传播 ContextVar，`current_task()` 返回 `None`。
+
+FastAPI / LangGraph 适配、同步等待、TTL/purge、死信 UI 与容器化配方见[智能体嵌入指南](https://task.helpenx.com/docs/latest/agent-embedding/)；可运行示例见
+`examples/30_fastapi_embed.py`、`31_agent_chain.py`、`32_progress_steps.py`。
+
+运维入口：
+
+```bash
+neotask cluster status --redis-url redis://127.0.0.1:6379/2
+neotask storage compact --sqlite-path data/tasks.db --vacuum
+```
+
+### 任务依赖与执行策略（v1.11）
+
+单父、同存储的轻量依赖原语：`depends_on=parent_id` 让子任务在父成功后才入队执行；父失败/取消/缺失会确定传播错误码，启动时自动补偿崩溃窗口：
+
+```python
+from neotask import RetryPolicy, TaskPool, TaskPoolConfig
+
+async def step(data):
+    return {"step": data["step"], "parent": data.get("__parent_result__")}
+
+with TaskPool(step, TaskPoolConfig.memory()) as pool:
+    task_ids = pool.submit_chain(
+        [
+            {"data": {"step": "fetch"}},
+            {
+                "data": {"step": "transform"},
+                "retry_policy": RetryPolicy(
+                    max_retries=3, delay=0.5, backoff="exponential", max_delay=5.0
+                ),
+            },
+        ],
+        inject_parent_result=True,
+    )
+    print(pool.explain_task(task_ids[1]))
+```
+
+- `explain_task(task_id)` 返回稳定 schema v1（只读，不含 `data/result`）：队列位置、依赖阻塞、生效重试参数与 `next_delay`、最后错误码与确定性建议；Web 详情同步展示。
+- `update_priority(task_id, priority)` 仅对 `PENDING` 任务生效（用户优先级 `0–3`），先 CAS 更新字段再尽力重排队列；不抢占 `RUNNING`。
+- **边界**：单父、线性、同存储；单机多进程（Redis）可用，不保证跨主机；Memory 仅进程内，SQLite 单写入者。不是 DAG，多父扇入与动态路由归 2.0 / NeoFlow。子任务阻塞期间仍是 `PENDING`（通过 `explain_task()` 的 `blocked` 判断）；延迟/周期入口不接受依赖与 `retry_policy`；`RetryPolicy` 不含 jitter；周期任务实例不作为依赖父。
+
+可运行示例见 `examples/33_dependency_chain.py`、`34_retry_policy.py`。完整设计与契约见 [v1.11 计划](docs/neotask-v1.11-plan.md) 与 [执行契约](docs/neotask-execution-contract.md)。
+
 ### 可靠持久化事件（v1.6，默认关闭）
 
-开启事件存储后，生命周期事件与任务状态变更在同一事务内写入；消费者按持久化位点
-续读，投递失败按指数退避重试，最终进入消费者死信而不是被丢弃：
+开启事件存储后，生命周期事件与任务状态变更在同一事务内写入；消费者按持久化位点续读，投递失败按指数退避重试，最终进入消费者死信而不是被丢弃：
 
 ```python
 from neotask import EventStoreConfig, TaskPool, TaskPoolConfig
@@ -409,25 +511,20 @@ with TaskPool(executor=my_executor, config=config) as pool:
     pool.get_metrics()["event_store"]          # 序号水位、lag、投递计数
 ```
 
-无需启动任务池即可巡检事件，也可通过操作台只读接口
-（`/api/events`、`/api/tasks/{id}/events`、SSE `/api/events/stream`）查看：
+无需启动任务池即可巡检事件，也可通过操作台只读接口（`/api/events`、`/api/tasks/{id}/events`、SSE `/api/events/stream`）查看：
 
 ```bash
 neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
 ```
 
-事件独立于任务行保留，并按自身保留策略清理；容量超限抛 `EventStoreFullError`
-而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。
-详见 [docs/neotask-v1.6-reliable-events-design.md](docs/neotask-v1.6-reliable-events-design.md)。
+事件独立于任务行保留，并按自身保留策略清理；容量超限抛 `EventStoreFullError`而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。详见 [可靠持久化事件](https://task.helpenx.com/docs/latest/event-store/)。
 
 v1.9 新增系统内部保留优先级、事件/锁/死信运维入口、诊断信息包、逻辑备份/迁移（`neotask backup|restore|migrate`）与
-单机多进程部署。参见 [docs/neotask-v1.9-plan.md](docs/neotask-v1.9-plan.md) 与
-[docs/neotask-multiprocess-deployment.md](docs/neotask-multiprocess-deployment.md)。
+单机多进程部署。参见 [版本路线图](https://task.helpenx.com/docs/latest/roadmap/) 与 [单机多进程部署](https://task.helpenx.com/docs/latest/deployment/)。
 
 ### 轻量性能自测
 
-官方基准只代表某台机器、某组参数。判断“性能是否符合我的场景”，最快的方法是用自己的
-executor 在本机跑一轮：
+官方基准只代表某台机器、某组参数。判断“性能是否符合我的场景”，最快的方法是用自己的 executor 在本机跑一轮：
 
 ```bash
 # 先确认环境：内置 5ms 演示执行器
@@ -440,9 +537,7 @@ python -m neotask.benchmark --executor my_tasks:handle --tasks 500 --concurrency
 python -m neotask.benchmark --executor my_tasks:handle --json
 ```
 
-也可以用统一 CLI 入口 `neotask --benchmark`（安装后可用，参数与上面完全一致），
-或 `python -m neotask --benchmark`。报告中会列出本次使用的任务数、并发度、预热、
-超时、预取、存储、执行器方式与任务数据模板。
+也可以用统一 CLI 入口 `neotask --benchmark`（安装后可用，参数与上面完全一致），或 `python -m neotask --benchmark`。报告中会列出本次使用的任务数、并发度、预热、超时、预取、存储、执行器方式与任务数据模板。
 
 代码中也可以直接调用（异步用 `run_benchmark_async`，同步脚本用 `run_benchmark`）：
 
@@ -455,17 +550,11 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 
 口径说明：
 
-- 延迟为 `created_at -> completed_at` 的端到端耗时（含排队），只统计成功任务，
-  p50/p95/p99 用于观察长尾。
+- 延迟为 `created_at -> completed_at` 的端到端耗时（含排队），只统计成功任务，p50/p95/p99 用于观察长尾。
 - 吞吐 =（成功 + 失败）/ 总耗时；失败单独计数，默认 `max_retries=0`，避免重试放大。
 - 固定使用 memory 存储，并关闭健康检查/指标/Reporter，只测任务执行主链路。
 - 同步执行器会自动放到线程池运行（报告中显示 `thread`），避免阻塞 Worker 事件循环。
-- 结果只反映当前机器与当前参数；横向对比请保持 `--tasks` / `--concurrency` /
-  `--payload` 一致，并加 `--warmup` 预热掉首次空闲退避。
-
-
-
-## API 参考
+- 结果只反映当前机器与当前参数；横向对比请保持 `--tasks` / `--concurrency` / `--payload` 一致，并加 `--warmup` 预热掉首次空闲退避。
 
 
 
@@ -492,6 +581,10 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.list_tasks(status=None, limit=100, offset=0)`          | 按状态列出任务（如 `"waiting"`；非法状态名抛 `ValueError`） |
 | `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 结构化字段与幂等提交：同键同参数返回原 task_id，同键不同参数抛 `IdempotencyConflictError` |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | 单任务重试覆盖（缺省继承全局配置）                            |
+| `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 重试策略（与显式 `max_retries`/`retry_delay` 冲突报错） |
+| `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 单父依赖与顺序链：父成功后释放子任务，可注入 `data["__parent_result__"]` |
+| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`） |
+| `pool.update_priority(task_id, priority)`                    | v1.11 修改 PENDING 任务优先级（用户 0–3；best-effort 重排） |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | 仅删除终态匹配任务，返回 `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | 共享截止时间并行等待；结果按输入顺序返回（缺失为 `None`），超时抛 `WaitAllTimeoutError` |
@@ -521,75 +614,29 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
 
 以下几处行为容易被误解，特此说明：
 
-- **`get_result` 与 `wait_for_result` 的区别**：`wait_for_result(task_id)` 直接返回
-  executor 的原始结果；`get_result(task_id)` 返回元数据包装字典
-  `{task_id, status, result, error, error_info, failure_reason, task_type, batch_id,
-  tags, metadata, parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
+- **`get_result` 与 `wait_for_result` 的区别**：`wait_for_result(task_id)` 直接返回 executor 的原始结果；`get_result(task_id)` 返回元数据包装字典`{task_id, status, result, error, error_info, failure_reason, task_type, batch_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
   duration_ms, created_at, completed_at}`，真实结果在 `result` 字段。
   `error_info` 为 v1.7 结构化错误（`{code, exception_type, retryable, traceback}`）。
-- **`wait_all` 返回类型（v1.7）**：返回与输入顺序一致的结果视图列表（缺失为
-  `None`，重复 ID 重复输出），替换旧的 `task_id → 结果` 字典；共享截止时间
-  超时抛 `WaitAllTimeoutError`，携带部分 `results` 与 `timed_out`。
-- **成本上报**：在执行器内调用 `neotask.report_cost(tokens_in=..., tokens_out=...,
-  api_calls=..., estimated_cost=..., currency="USD")`；进程执行器或任务结束后才拿到
-  的用量改用 `pool.report_cost(task_id, ...)`。多次上报按字段累加。任务上报过成本时，
-  `task.completed` 事件的 `data` 变为 `{"result": ..., "cost": {...}}`；未上报时保持
-  原始结果不变。
-- **业务失败与异常失败**：审核不通过、风控拒绝这类"业务判失败"应在执行器内调用
-  `neotask.report_failure("qa_failed", "score=10")` 后正常返回——NeoTask 会把任务定稿为
-  `FAILED`、记录 `failure_reason="qa_failed"`、`retry_count` 保持 0，并在 `task.failed`
-  事件里带上 `reason`；抛异常仍走原有的自动重试与死信投递。执行器之外用
-  `pool.report_failure(task_id, reason)`，它只接受 RUNNING 状态的任务。
-- **事件类型串**：生命周期事件名是带命名空间的 `task.created` / `task.started` /
-  `task.completed` / `task.failed` / `task.cancelled` / `task.retry`（而非裸 `created`），
-  建议直接使用 `pool.on_completed(...)` 等便捷方法，或用 `EventType` 常量
-  （`from neotask import EventType`）订阅。
-- **断点续跑**：异步执行器内用 `await neotask.save_checkpoint(state)` /
-  `await neotask.load_checkpoint()`；线程执行器用 `_sync` 版本；进程执行器必须用
-  `pool.save_checkpoint(task_id, state)` / `pool.load_checkpoint(task_id)`。自动重试与
+- **`wait_all` 返回类型（v1.7）**：返回与输入顺序一致的结果视图列表（缺失为 `None`，重复 ID 重复输出），替换旧的 `task_id → 结果` 字典；共享截止时间超时抛 `WaitAllTimeoutError`，携带部分 `results` 与 `timed_out`。
+- **成本上报**：在执行器内调用 `neotask.report_cost(tokens_in=..., tokens_out=..., api_calls=..., estimated_cost=..., currency="USD")`；进程执行器或任务结束后才拿到的用量改用 `pool.report_cost(task_id, ...)`。多次上报按字段累加。任务上报过成本时，`task.completed` 事件的 `data` 变为 `{"result": ..., "cost": {...}}`；未上报时保持原始结果不变。
+- **业务失败与异常失败**：审核不通过、风控拒绝这类"业务判失败"应在执行器内调用`neotask.report_failure("qa_failed", "score=10")` 后正常返回——NeoTask 会把任务定稿为`FAILED`、记录 `failure_reason="qa_failed"`、`retry_count` 保持 0，并在 `task.failed`事件里带上 `reason`；抛异常仍走原有的自动重试与死信投递。执行器之外用`pool.report_failure(task_id, reason)`，它只接受 RUNNING 状态的任务。
+- **事件类型串**：生命周期事件名是带命名空间的 `task.created` / `task.started` / `task.completed` / `task.failed` / `task.cancelled` / `task.retry`（而非裸 `created`），建议直接使用 `pool.on_completed(...)` 等便捷方法，或用 `EventType` 常量（`from neotask import EventType`）订阅。
+- **断点续跑**：异步执行器内用 `await neotask.save_checkpoint(state)` / `await neotask.load_checkpoint()`；线程执行器用 `_sync` 版本；进程执行器必须用`pool.save_checkpoint(task_id, state)` / `pool.load_checkpoint(task_id)`。自动重试与
   手动重试会把最近 checkpoint 注入 `task.data["__checkpoint__"]`；
-  `submit` / `create_pending_task` 传入 `resume_from_checkpoint=True`（需显式
-  `task_id`）也会恢复。历史版本按 `checkpoint_keep_versions`（默认 5）淘汰，
-  `get_task()["checkpoint_version"]` 体现存在性，每次写入发布 `task.checkpointed`。
-- **人工介入**：Handler 内用 `await neotask.wait_for_signal("approval")`（线程执行器
-  用 `wait_for_signal_sync`，进程执行器不支持）。任务落库为 `waiting`、释放 worker
-  槽位，不占 `ttl`、不自动重试；外部用 `pool.signal(task_id, payload)` 唤醒，只有
-  第一次 signal 生效，Handler 从最近 checkpoint 重放并直接拿到 payload。等待任务在
-  Memory / SQLite / Redis 上均可跨重启保留；设置 `waiting_timeout`（或传 `timeout=`
-  ）后超时转 `failed`，`failure_reason="waiting_timeout"`。`task.data["__signal__"]`
-  为保留键，业务不得占用。
-- **本地上下文**：`context_set` / `context_get` / `context_delete` 仅限 **Memory
-  后端**；SQLite / Redis 会抛 `UnsupportedFeatureError`，不静默降级。
-- **优雅关闭的范围**：`shutdown(graceful=True)` 只会把已入队的任务（pending + running）
-  排空后返回。未到期的延时任务、周期/Cron 调度在关闭期间**不会**被触发——请先
-  `cancel_periodic` 取消周期调度，或用 `graceful=False` 立即返回。停机时会输出摘要，
-  明确告知未触发的延时任务数与未入队的 pending 记录数；若希望停机前立即执行未到期
-  的延时任务，可设置 `drain_delayed_on_shutdown=True`（默认 `False`，保持兼容）。
-- **崩溃/重启恢复**：自动恢复只针对曾**成功入队**的任务，包括崩溃时已被预取器
-  从队列弹出、但仍为 `PENDING` 的记录。仅通过 `create_pending_task()` 落库、从未调用
-  `enqueue_task()` 入队的记录不属于队列，重启后**不会**自动执行——需显式入队。
-  SQLite 老库的历史 `PENDING` 记录默认按可恢复处理；确需保留未入队语义时，
-  请在升级前通过迁移脚本补列并将对应记录的 `restore_pending` 标记为 `0`。
-- **升级 1.0.x 的 SQLite 库**：新列与 `task_checkpoints` 表在 `start()` 阶段自动
-  补齐/创建（多实例并发启动安全），启动失败会直接抛出而不是留到首个任务。
-  若要回填历史任务的
-  `queue_wait_ms` / `duration_ms` 并建立父子索引，请先停机再执行
+  `submit` / `create_pending_task` 传入 `resume_from_checkpoint=True`（需显式`task_id`）也会恢复。历史版本按 `checkpoint_keep_versions`（默认 5）淘汰，`get_task()["checkpoint_version"]` 体现存在性，每次写入发布 `task.checkpointed`。
+- **人工介入**：Handler 内用 `await neotask.wait_for_signal("approval")`（线程执行器用 `wait_for_signal_sync`，进程执行器不支持）。任务落库为 `waiting`、释放 worker槽位，不占 `ttl`、不自动重试；外部用 `pool.signal(task_id, payload)` 唤醒，只有第一次 signal 生效，Handler 从最近 checkpoint 重放并直接拿到 payload。等待任务在 Memory / SQLite / Redis 上均可跨重启保留；设置 `waiting_timeout`（或传 `timeout=`）后超时转 `failed`，`failure_reason="waiting_timeout"`。`task.data["__signal__"]`为保留键，业务不得占用。
+- **本地上下文**：`context_set` / `context_get` / `context_delete` 仅限 **Memory 后端**；SQLite / Redis 会抛 `UnsupportedFeatureError`，不静默降级。
+- **优雅关闭的范围**：`shutdown(graceful=True)` 只会把已入队的任务（pending + running）排空后返回。未到期的延时任务、周期/Cron 调度在关闭期间**不会**被触发——请先`cancel_periodic` 取消周期调度，或用 `graceful=False` 立即返回。停机时会输出摘要，明确告知未触发的延时任务数与未入队的 pending 记录数；若希望停机前立即执行未到期的延时任务，可设置 `drain_delayed_on_shutdown=True`（默认 `False`，保持兼容）。
+- **崩溃/重启恢复**：自动恢复只针对曾**成功入队**的任务，包括崩溃时已被预取器从队列弹出、但仍为 `PENDING` 的记录。仅通过 `create_pending_task()` 落库、从未调用`enqueue_task()` 入队的记录不属于队列，重启后**不会**自动执行——需显式入队。
+  SQLite 老库的历史 `PENDING` 记录默认按可恢复处理；确需保留未入队语义时，请在升级前通过迁移脚本补列并将对应记录的 `restore_pending` 标记为 `0`。
+- **升级 1.0.x 的 SQLite 库**：新列与 `task_checkpoints` 表在 `start()` 阶段自动补齐/创建（多实例并发启动安全），启动失败会直接抛出而不是留到首个任务。
+  若要回填历史任务的`queue_wait_ms` / `duration_ms` 并建立父子索引，请先停机再执行
   `python scripts/migrate_task_metadata.py --db <路径> --apply`（不加 `--apply` 为预演）。
-- **周期任务持久化**：`enable_persistence` **默认开启**。`storage_type="sqlite"` 或
-  `"redis"` 时，interval / cron 周期任务会持久化并在重启后自动恢复，停机期间错过的槽位按
-  各任务的 `missed_policy` 处理。`storage_type="memory"` 或显式
-  `enable_persistence=False` 时无法跨重启；在这种情况下注册周期任务会输出一次明确的
-  降级告警，而不是重启后静默丢失。
-- **周期任务最小间隔**：周期任务由扫描循环驱动，粒度取决于 `SchedulerConfig.scan_interval`
-  （默认 `1.0s`）。`submit_interval` 的间隔小于 `scan_interval` 时可能漏跑；如需更高精度，
-  请调小 `scan_interval` 或启用时间轮（`enable_time_wheel=True`）。
-- **操作台与指标导出**：`neotask webui --executor 模块:函数` 启动单节点操作台——状态筛选、
-  搜索、分页与每页条数同步到 URL，列表支持批量取消/重试，详情抽屉展示事件时间线、
-  checkpoint 预览与父子任务跳转。持久化事件另外提供只读接口
-  `/api/events`、`/api/tasks/{id}/events` 与 SSE 流 `/api/events/stream`，
-  `neotask events` 可直接从事件存储巡检。加 `--metrics` 会在 `/metrics` 暴露 Prometheus 文本
-  （`--metrics-path` 可改路径）；嵌入式使用可传 `WebUIServer(..., enable_metrics=True)`，
-  或把 `MetricsExporter` 挂到自己的 FastAPI 应用。
+- **周期任务持久化**：`enable_persistence` **默认开启**。`storage_type="sqlite"` 或`"redis"` 时，interval / cron 周期任务会持久化并在重启后自动恢复，停机期间错过的槽位按各任务的 `missed_policy` 处理。`storage_type="memory"` 或显式
+  `enable_persistence=False` 时无法跨重启；在这种情况下注册周期任务会输出一次明确的降级告警，而不是重启后静默丢失。
+- **周期任务最小间隔**：周期任务由扫描循环驱动，粒度取决于 `SchedulerConfig.scan_interval`（默认 `1.0s`）。`submit_interval` 的间隔小于 `scan_interval` 时可能漏跑；如需更高精度，请调小 `scan_interval` 或启用时间轮（`enable_time_wheel=True`）。
+- **操作台与指标导出**：`neotask webui --executor 模块:函数` 启动单节点操作台——状态筛选、搜索、分页与每页条数同步到 URL，列表支持批量取消/重试，详情抽屉展示事件时间线、checkpoint 预览与父子任务跳转。持久化事件另外提供只读接口
+  `/api/events`、`/api/tasks/{id}/events` 与 SSE 流 `/api/events/stream`，`neotask events` 可直接从事件存储巡检。加 `--metrics` 会在 `/metrics` 暴露 Prometheus 文本（`--metrics-path` 可改路径）；嵌入式使用可传 `WebUIServer(..., enable_metrics=True)`，或把 `MetricsExporter` 挂到自己的 FastAPI 应用。
 
 
 ## 配置示例
@@ -719,9 +766,9 @@ Apache License 2.0 © 2026 neopen（余一叶知秋尽）
 
 ## 联系方式
 
-- 项目主页：https://github.com/neopen/neotask
-- 作者：neopen
-- 邮箱：neopen.dev@gmail.com
+- 项目：https://github.com/neopen/neotask
+- 官网：https://task.helpenx.com/
 - 文档：https://task.helpenx.com/docs/latest/
+- 邮箱：neopen.dev@gmail.com
 - 博客: https://pengline.cn/
 - 星阵万象: https://helpenx.com/

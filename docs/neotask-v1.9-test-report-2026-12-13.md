@@ -162,3 +162,7 @@ v1.9 核心实现（内部优先级、可观测/诊断/死信、归档脚本、�
 - 归档工具已改为包内 `neotask backup/restore/migrate`；`scripts/storage_*.py` 保留为兼容入口。
 - 新增真实进程集成用例验证启动、20 任务执行、聚合状态与优雅停机；CI 的 integration 步骤会覆盖 Linux `SIGTERM` 路径。
 - 剩余发布项：官网文档站同步、PR 评审与 release-please/PyPI 授权。
+
+> 2026-12-14 复核：v1.9 功能 PR #97 与 release PR #98 已合并；tag `v1.9.0`、
+> GitHub Release（非 draft / 非 prerelease）与 PyPI 1.9.0（wheel + sdist）均已发布。
+> 官网文档站同步仍需在对应站点仓库单独确认。

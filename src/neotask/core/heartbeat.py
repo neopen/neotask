@@ -11,8 +11,21 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import json
+import os
+import socket
 import time
-from typing import TYPE_CHECKING, Optional, Set, Dict, Any, List
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Set,
+)
 
 from neotask.utils import redis_compat
 
@@ -65,19 +78,26 @@ class HeartbeatManager:
     STATUS_STOPPED = "stopped"
     STATUS_RECLAIMED = "reclaimed"
 
+    #: 心跳摘要生成上限（秒）；超时只跳过本次摘要，不影响心跳
+    SUMMARY_TIMEOUT = 1.0
+
     def __init__(
             self,
             node_id: str,
             redis_url: str,  # 直接接收 Redis URL
             task_repo: TaskRepository,
             config: Optional[HeartbeatConfig] = None,
-            queue_scheduler: Optional[QueueScheduler] = None
+            queue_scheduler: Optional[QueueScheduler] = None,
+            summary_provider: Optional[
+                Callable[[], Awaitable[Mapping[str, Any]]]
+            ] = None,
     ):
         self._node_id = node_id
         self._redis_url = redis_url
         self._task_repo = task_repo
         self._config = config or HeartbeatConfig()
         self._queue_scheduler = queue_scheduler
+        self._summary_provider = summary_provider
 
         self._running = False
         self._heartbeat_task: Optional[asyncio.Task] = None
@@ -163,6 +183,8 @@ class HeartbeatManager:
         client = await self._get_client()
         key = self._node_key(self._node_id)
         await client.hset(key, "node_id", self._node_id)
+        await client.hset(key, "hostname", socket.gethostname())
+        await client.hset(key, "pid", str(os.getpid()))
         await client.hset(key, "status", self.STATUS_ACTIVE)
         await client.hset(key, "started_at", str(time.time()))
         await client.hset(key, "last_heartbeat", str(time.time()))
@@ -198,11 +220,34 @@ class HeartbeatManager:
                     key = self._node_key(self._node_id)
                     await self._client.hset(key, "last_heartbeat", str(time.time()))
                     await self._client.expire(key, int(self._config.timeout * 2))
+                    await self._write_summary()
                 await asyncio.sleep(self._config.interval)
             except asyncio.CancelledError:
                 break
             except Exception:
                 await asyncio.sleep(1)
+
+    async def _write_summary(self) -> None:
+        """写入进程摘要；失败只跳过本次摘要，不影响心跳。"""
+        if self._client is None or self._summary_provider is None:
+            return
+        try:
+            summary = await asyncio.wait_for(
+                self._summary_provider(),
+                timeout=self.SUMMARY_TIMEOUT,
+            )
+            payload = json.dumps(
+                dict(summary), ensure_ascii=False, default=str
+            )
+            key = self._node_key(self._node_id)
+            await self._client.hset(key, "summary", payload)
+            await self._client.hset(
+                key, "summary_updated_at", str(time.time())
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            debug(f"Failed to update heartbeat summary: {exc}")
 
     async def _monitor_loop(self) -> None:
         """节点监控循环"""

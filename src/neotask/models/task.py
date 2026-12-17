@@ -10,12 +10,12 @@ See LICENSE File For Details.
 @Time: 2026/4/1 18:23
 """
 
+import copy
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
-import copy
-import json
 
 from neotask.common.exceptions import InvalidPriorityError
 
@@ -124,9 +124,12 @@ class Task:
     priority: TaskPriority = TaskPriority.NORMAL
     progress: float = 0.0  # 任务进度 (0.0 - 1.0)
     progress_message: str = ""  # 进度消息
+    #: 可选阶段进度（从 1 开始）；None 表示未上报阶段
+    progress_step: Optional[int] = None
+    progress_total_steps: Optional[int] = None
     node_id: str = ""
     retry_count: int = 0
-    ttl: int = 3600
+    ttl: int = 3600  # 结果保留期（秒，终态后按完成时间计算）
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -149,12 +152,18 @@ class Task:
     max_retries: Optional[int] = None
     #: v1.7 单任务重试间隔覆盖（秒）；None 继承全局配置
     retry_delay: Optional[float] = None
+    #: v1.11 重试退避方式：空串等价 linear；可选 fixed / exponential
+    retry_backoff: str = ""
+    #: v1.11 指数退避上限（秒）；None 表示不封顶
+    retry_max_delay: Optional[float] = None
     #: v1.7 结构化错误；仅终态失败任务有值
     error_info: Optional[Dict[str, Any]] = None
     #: checkpoint 版本号，0 表示没有 checkpoint
     checkpoint_version: int = 0
-    #: 父任务 ID；仅建立关联，父子完成汇总由调用方负责
+    #: 父任务 ID；``parent_trigger="success"`` 时作为依赖父
     parent_task_id: Optional[str] = None
+    #: v1.11 父触发方式：none = 仅关联；success = 父成功后才释放执行
+    parent_trigger: str = "none"
     #: 可聚合的成本金额（多币种时按明细中的 currency 解读）
     estimated_cost: float = 0.0
     #: 成本明细 ``{tokens_in, tokens_out, api_calls, currency}``，落库为 JSON 文本
@@ -179,6 +188,8 @@ class Task:
             "priority": self.priority.value,
             "progress": self.progress,
             "progress_message": self.progress_message or "",
+            "progress_step": self.progress_step,
+            "progress_total_steps": self.progress_total_steps,
             "node_id": self.node_id or "",
             "retry_count": self.retry_count,
             "ttl": self.ttl,
@@ -195,9 +206,12 @@ class Task:
             "metadata": dict(self.metadata or {}),
             "max_retries": self.max_retries,
             "retry_delay": self.retry_delay,
+            "retry_backoff": self.retry_backoff or "",
+            "retry_max_delay": self.retry_max_delay,
             "error_info": dict(self.error_info) if self.error_info else None,
             "checkpoint_version": self.checkpoint_version,
             "parent_task_id": self.parent_task_id or "",
+            "parent_trigger": self.parent_trigger or "none",
             "estimated_cost": self.estimated_cost,
             "cost_tracking": json.dumps(self.cost_tracking) if self.cost_tracking else "",
             "queue_wait_ms": self.queue_wait_ms,
@@ -209,11 +223,21 @@ class Task:
             ),
         }
 
-    def update_progress(self, progress: float, message: str = "") -> None:
-        """更新任务进度"""
+    def update_progress(
+            self,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> None:
+        """更新任务进度；step/total_steps 未提供时保留原阶段信息。"""
         self.progress = min(1.0, max(0.0, progress))
         if message:
             self.progress_message = message
+        if step is not None:
+            self.progress_step = step
+        if total_steps is not None:
+            self.progress_total_steps = total_steps
 
     def clone(self) -> "Task":
         """返回状态一致的独立副本，供仓储隔离调用方与内部数据。
@@ -263,6 +287,14 @@ class Task:
             priority=TaskPriority(int(data.get("priority", 2))),
             progress=float(data.get("progress") or 0.0),
             progress_message=data.get("progress_message") or "",
+            progress_step=(
+                int(data["progress_step"])
+                if data.get("progress_step") is not None else None
+            ),
+            progress_total_steps=(
+                int(data["progress_total_steps"])
+                if data.get("progress_total_steps") is not None else None
+            ),
             node_id=data.get("node_id", ""),
             retry_count=int(data.get("retry_count", 0)),
             ttl=int(data.get("ttl", 3600)),
@@ -285,9 +317,15 @@ class Task:
                 float(data["retry_delay"])
                 if data.get("retry_delay") is not None else None
             ),
+            retry_backoff=data.get("retry_backoff") or "",
+            retry_max_delay=(
+                float(data["retry_max_delay"])
+                if data.get("retry_max_delay") is not None else None
+            ),
             error_info=_parse_json_field(data.get("error_info"), dict),
             checkpoint_version=int(data.get("checkpoint_version") or 0),
             parent_task_id=data.get("parent_task_id") or None,
+            parent_trigger=data.get("parent_trigger") or "none",
             estimated_cost=float(data.get("estimated_cost") or 0.0),
             cost_tracking=parse_json(data.get("cost_tracking")) or {},
             queue_wait_ms=(
@@ -356,6 +394,8 @@ class Task:
         self.node_id = ""
         self.progress = 0.0
         self.progress_message = ""
+        self.progress_step = None
+        self.progress_total_steps = None
         self.queue_wait_ms = None
         self.duration_ms = None
         self.restore_pending = False

@@ -174,7 +174,8 @@ return 1
 #: KEYS: 1=任务键 2=幂等记录键 3=优先队列 4=延迟队列 5=延迟优先级 6=创建时间索引
 #: ARGV: 1=任务 JSON 2=task_id 3=队列上限 4=优先级 5=delay 6=当前时间 7=摘要
 #:       8=记录过期时间 9=状态 10=父任务 ID 11=幂等键 12=状态索引前缀
-#:       13=父子索引前缀 14=创建索引 score 15..N=结构化查询索引集合键
+#:       13=父子索引前缀 14=创建索引 score 15=结构化查询索引键数量
+#:       16=是否入队（1/0，v1.11 阻塞依赖传 0）17..N=结构化查询索引集合键
 _SUBMIT_IDEMPOTENT_LUA_BODY = """
 local record = redis.call('GET', KEYS[2])
 if record then
@@ -192,13 +193,16 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
     return cjson.encode({-1, ''})
 end
 --EV:PRECHECK
-local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
-if size >= tonumber(ARGV[3]) then
-    return cjson.encode({0, ''})
+local enqueue = ARGV[16] == '1'
+if enqueue then
+    local size = redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
+    if size >= tonumber(ARGV[3]) then
+        return cjson.encode({0, ''})
+    end
 end
 local ok, current = pcall(cjson.decode, ARGV[1])
 if ok and type(current) == 'table' then
-    current['restore_pending'] = true
+    current['restore_pending'] = enqueue
     ARGV[1] = cjson.encode(current)
 end
 redis.call('SET', KEYS[1], ARGV[1])
@@ -207,13 +211,16 @@ if ARGV[10] ~= '' then
     redis.call('SADD', ARGV[13] .. ARGV[10], ARGV[2])
 end
 redis.call('ZADD', KEYS[6], ARGV[14], ARGV[2])
-if tonumber(ARGV[5]) > 0 then
-    redis.call('ZADD', KEYS[4], tonumber(ARGV[6]) + tonumber(ARGV[5]), ARGV[2])
-    redis.call('HSET', KEYS[5], ARGV[2], ARGV[4])
-else
-    redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+if enqueue then
+    if tonumber(ARGV[5]) > 0 then
+        redis.call('ZADD', KEYS[4], tonumber(ARGV[6]) + tonumber(ARGV[5]), ARGV[2])
+        redis.call('HSET', KEYS[5], ARGV[2], ARGV[4])
+    else
+        redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+    end
 end
-for i = 15, #ARGV do
+local index_count = tonumber(ARGV[15])
+for i = 17, 16 + index_count do
     redis.call('SADD', ARGV[i], ARGV[2])
 end
 redis.call('SET', KEYS[2], cjson.encode({
@@ -1554,14 +1561,27 @@ class RedisTaskRepository(TaskRepository):
     async def delete_expired_terminal(
             self,
             max_age_seconds: Optional[int] = None,
+            statuses: Optional[Sequence[TaskStatus]] = None,
     ) -> List[str]:
         """按终态过期索引清理，避免全量读取任务实体。
 
-        统一保留时长（``max_age_seconds > 0``）无法直接复用按 ttl 计算的
-        score，退化为基类分页扫描。
+        统一保留时长（``max_age_seconds > 0``）或状态子集无法直接复用按
+        ttl 计算的 score，退化为基类分页扫描。
         """
         if max_age_seconds and max_age_seconds > 0:
-            return await super().delete_expired_terminal(max_age_seconds)
+            return await super().delete_expired_terminal(
+                max_age_seconds, statuses
+            )
+        all_terminal = (
+            TaskStatus.SUCCESS,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        )
+        selected = tuple(statuses or all_terminal)
+        if set(selected) != set(all_terminal):
+            return await super().delete_expired_terminal(
+                max_age_seconds, statuses
+            )
 
         client = await self._get_client()
         candidates = await client.zrangebyscore(self._expiry_key, "-inf", time.time())
@@ -1876,7 +1896,14 @@ class RedisTaskRepository(TaskRepository):
         outcomes = await write_pipe.execute()
         return sum(int(outcome) == 1 for outcome in outcomes)
 
-    async def update_progress(self, task_id: str, progress: float, message: str = "") -> bool:
+    async def update_progress(
+            self,
+            task_id: str,
+            progress: float,
+            message: str = "",
+            step: Optional[int] = None,
+            total_steps: Optional[int] = None,
+    ) -> bool:
         """单条更新进度：GET + SET，避免走基类 get+save 的重复读取"""
         client = await self._get_client()
         key = self._task_key(task_id)
@@ -1892,7 +1919,12 @@ class RedisTaskRepository(TaskRepository):
         if task_dict.get("status") in _TERMINAL_STATUS_VALUES:
             return False
 
-        changes = {"progress": progress, "progress_message": message}
+        changes = {
+            "progress": progress,
+            "progress_message": message,
+            "progress_step": step,
+            "progress_total_steps": total_steps,
+        }
         outcome = await self._queue_field_update(
             client, None, task_id, task_dict, changes, guard_terminal=True
         )
@@ -1900,7 +1932,7 @@ class RedisTaskRepository(TaskRepository):
 
     async def update_progress_batch(
             self,
-            updates: Dict[str, Tuple[float, str]],
+            updates: Dict[str, Tuple],
     ) -> int:
         """批量更新进度：一次 pipeline 读 + 一次 pipeline 写
 
@@ -1929,13 +1961,21 @@ class RedisTaskRepository(TaskRepository):
                 task_dict = json.loads(raw)
             except (ValueError, TypeError):
                 continue
-            progress, message = updates[task_id]
+            values = tuple(updates[task_id])
+            progress, message = values[0], values[1]
+            step = values[2] if len(values) > 2 else None
+            total_steps = values[3] if len(values) > 3 else None
             self._queue_field_update(
                 client,
                 write_pipe,
                 task_id,
                 task_dict,
-                {"progress": progress, "progress_message": message},
+                {
+                    "progress": progress,
+                    "progress_message": message,
+                    "progress_step": step,
+                    "progress_total_steps": total_steps,
+                },
                 guard_terminal=True,
             )
 
@@ -2073,6 +2113,7 @@ class RedisTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
             push: Any = None,
             remove: Any = None,
+            enqueue: bool = True,
     ) -> Optional[IdempotencySubmitResult]:
         """单条 Lua 完成幂等判定、容量校验、任务/索引/队列/记录写入"""
         client = await self._get_client()
@@ -2102,6 +2143,8 @@ class RedisTaskRepository(TaskRepository):
             redis_key("status:"),
             redis_key("parent:"),
             _created_index_score(task_dict),
+            len(index_keys),
+            1 if enqueue else 0,
             *index_keys,
         ]
 
@@ -2328,6 +2371,7 @@ class RedisQueueRepository(QueueRepository):
         self._push_batch_capacity_script: Optional[Any] = None
         self._push_batch_atomic_script: Optional[Any] = None
         self._clear_script: Optional[Any] = None
+        self._reprioritize_script: Optional[Any] = None
 
     async def _get_client(self) -> Any:
         """Get Redis client with connection pooling."""
@@ -2610,6 +2654,37 @@ class RedisQueueRepository(QueueRepository):
 
         score = await client.zscore(self._delayed_key, task_id)
         return score is not None
+
+    async def is_delayed(self, task_id: str) -> bool:
+        """检查任务是否在延迟队列"""
+        client = await self._get_client()
+        score = await client.zscore(self._delayed_key, task_id)
+        return score is not None
+
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        """修改队列中任务优先级：即时队列覆盖分数，延迟队列更新优先级哈希。"""
+        client = await self._get_client()
+        if self._reprioritize_script is None:
+            self._reprioritize_script = client.register_script("""
+                if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+                    redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+                    return 1
+                end
+                if redis.call('ZSCORE', KEYS[2], ARGV[1]) then
+                    redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
+                    return 1
+                end
+                return 0
+            """)
+        outcome = await self._reprioritize_script(
+            keys=[
+                self._queue_key,
+                self._delayed_key,
+                self._delayed_priority_key,
+            ],
+            args=[task_id, priority],
+        )
+        return int(outcome) == 1
 
     async def pause(self) -> None:
         """暂停队列"""

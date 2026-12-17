@@ -78,7 +78,7 @@ class PeriodicTaskDefinition:
     # 执行配置
     priority: int = 2  # 优先级 0-3
     task_data: Dict[str, Any] = field(default_factory=dict)
-    ttl: int = 3600  # 任务超时时间
+    ttl: int = 3600  # 结果保留期（秒）
     group: Optional[str] = None  # 业务分组（进程内限流用）
 
     # 生命周期配置

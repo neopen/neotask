@@ -31,12 +31,24 @@ from neotask.web.app import create_app
 from neotask.web.theme import build_theme_css
 
 _DASHBOARD_TEMPLATE_PATH = Path(__file__).with_name("static") / "index.html"
+_DEADLETTERS_TEMPLATE_PATH = (
+    Path(__file__).with_name("static") / "deadletters.html"
+)
 
 
 @lru_cache(maxsize=1)
 def _load_dashboard_html() -> str:
     """读取静态页面并注入主题变量（运行时只替换前端配置）。"""
     template = _DASHBOARD_TEMPLATE_PATH.read_text(encoding="utf-8")
+    return template.replace("__THEME_CSS__", build_theme_css())
+
+
+@lru_cache(maxsize=1)
+def _load_deadletters_html() -> str:
+    """读取死信页面并注入主题变量；页面缺失时由路由返回 404。"""
+    if not _DEADLETTERS_TEMPLATE_PATH.exists():
+        return ""
+    template = _DEADLETTERS_TEMPLATE_PATH.read_text(encoding="utf-8")
     return template.replace("__THEME_CSS__", build_theme_css())
 
 
@@ -275,6 +287,17 @@ class WebUIServer:
             return []
         return [str(child) for child in children]
 
+    async def _explain_of(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """读取任务解释；后端未提供或读取失败时返回 None，不影响详情其余字段。"""
+        provider = self._optional_provider("explain_task_async")
+        if provider is None:
+            return None
+        try:
+            return await provider(task_id)
+        except Exception as exc:
+            warning("Web UI 任务解释读取失败: %s", exc)
+            return None
+
     async def _checkpoint_preview(self, task_id: str) -> Optional[Dict[str, Any]]:
         """读取最新 checkpoint 并限制预览体积，读取失败时不影响详情其余字段。"""
         provider = self._optional_provider("load_checkpoint_async")
@@ -303,6 +326,7 @@ class WebUIServer:
         normalized = self._normalize_task(task)
         normalized["children"] = await self._children_of(task_id)
         normalized["checkpoint_preview"] = await self._checkpoint_preview(task_id)
+        normalized["explain"] = await self._explain_of(task_id)
         return normalized
 
     @staticmethod
@@ -311,6 +335,19 @@ class WebUIServer:
             "at": datetime.now().astimezone().isoformat(),
             "action": action,
             "task_id": task_id,
+            "outcome": outcome,
+        }
+        if reason:
+            record["reason"] = reason
+        message = f"Web UI audit: {json.dumps(record, ensure_ascii=False)}"
+        (info if outcome == "success" else warning)(message)
+
+    @staticmethod
+    def _audit_target(action: str, target: str, outcome: str, reason: str = "") -> None:
+        record = {
+            "at": datetime.now().astimezone().isoformat(),
+            "action": action,
+            "target": target,
             "outcome": outcome,
         }
         if reason:
@@ -356,7 +393,12 @@ class WebUIServer:
         return payload
 
     def _create_app(self) -> FastAPI:
-        app = create_app(self, _load_dashboard_html(), bool(self.token))
+        app = create_app(
+            self,
+            _load_dashboard_html(),
+            bool(self.token),
+            deadletters_html=_load_deadletters_html(),
+        )
         if self.enable_metrics:
             from neotask.contrib.prometheus import MetricsExporter
 

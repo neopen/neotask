@@ -6,6 +6,20 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.11.0](https://github.com/neopen/neotask/compare/v1.10.0...v1.11.0) (2026-12-17)
+
+
+### Features (新功能)
+
+* v1.11 单父任务依赖与执行策略 ([#101](https://github.com/neopen/neotask/issues/101)) ([3b25b86](https://github.com/neopen/neotask/commit/3b25b86332fe212a3e8604a5b515752b1df37b25))
+
+## [1.10.0](https://github.com/neopen/neotask/compare/v1.9.0...v1.10.0) (2026-12-16)
+
+
+### Features (新功能)
+
+* v1.10 智能体嵌入与运维增强 ([#99](https://github.com/neopen/neotask/issues/99)) ([4e30ddf](https://github.com/neopen/neotask/commit/4e30ddf306bff88b44798115ab432020d2ed3a2a))
+
 ## [1.9.0](https://github.com/neopen/neotask/compare/v1.8.0...v1.9.0) (2026-12-14)
 
 

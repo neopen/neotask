@@ -1,6 +1,6 @@
 # NeoTask v1.10.0 实施计划（嵌入体验与本地运维）
 
-> 状态：C1–C7 已实施，全量测试通过（2026-12-15），待打包/发布
+> 状态：已发布 v1.10.0（2026-12-16；C1–C7，全量测试通过 2026-12-15）
 > 测试报告：[neotask-v1.10-test-report-2026-12-15.md](./neotask-v1.10-test-report-2026-12-15.md)
 > 范围调整：2026-12-15 取消官方 Docker/Compose/Helm 交付物；NeoTask 保持嵌入 SDK 定位，宿主应用自行容器化。
 > 版本归属：v1.10.0（minor）
@@ -424,7 +424,7 @@ LangGraph 只给 recipe/snippet，不新增依赖；FastAPI 示例使用现有 `
 - `depends_on=parent_id` 只作为 API 糖：内部写 `parent_task_id=parent_id` + `parent_trigger="success"`，不新增第二套单父字段。
 - 依赖释放、失败/取消传播、启动补偿、终态清理保护都挂在 `parent_trigger="success"` 上；复用现有父索引与 UI。
 - `submit_chain`：`parent_trigger="success"` 的链式糖；显式结果注入 key；每段自己的 retry；不做整链重跑。
-- `retry_policy`：指数退避/上限/jitter；不做按 `task_type` 的全局注册表。
+- `retry_policy`：指数退避/上限（jitter 延期评估，避免时序测试不确定）；不做按 `task_type` 的全局注册表。
 - `explain_task()`：确定性错误码/异常类型建议，不做概率式诊断。
 - `update_priority`：仅 PENDING、用户 0–3、best-effort；不抢占 RUNNING；系统内部优先级不可见。
 - 命名统一为 **Task Dependency**，不叫 DAG；多父扇入、条件边、动态路由、跨节点依赖仍归 2.0 / 伴随包。

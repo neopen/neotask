@@ -755,8 +755,12 @@ class TaskRepository(ABC):
             events: Sequence[EventDraft] = (),
             push: Optional[Callable[[str, int, float], Awaitable[bool]]] = None,
             remove: Optional[Callable[[str], Awaitable[bool]]] = None,
+            enqueue: bool = True,
     ) -> Optional[IdempotencySubmitResult]:
         """原子完成「幂等记录判定 → 建任务 → 入队 → 写记录」。
+
+        ``enqueue=False`` 用于阻塞依赖子任务：只落库（restore_pending=false）
+        与幂等记录，不参与队列容量校验、不写队列。
 
         Returns:
             None: 后端不支持原子幂等提交，调用方应走非原子回退
@@ -1091,6 +1095,14 @@ class QueueRepository(ABC):
         return 0
 
     async def contains(self, task_id: str) -> bool:
+        return False
+
+    async def is_delayed(self, task_id: str) -> bool:
+        """任务是否位于延迟队列；不支持持久化延迟的后端返回 False。"""
+        return False
+
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        """就地修改队列中任务优先级；任务不在队列则返回 False。"""
         return False
 
     async def snapshot(self) -> List[Tuple[str, int, float]]:

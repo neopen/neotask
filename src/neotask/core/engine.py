@@ -37,6 +37,7 @@ from neotask.common.exceptions import (
     WaitAllTimeoutError,
 )
 from neotask.common.logger import info, warning
+from neotask.core.dependency import DependencyManager
 from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus
@@ -300,6 +301,13 @@ class TaskEngine:
             lifecycle_manager=self._lifecycle_manager,
             queue_scheduler=self._queue_scheduler
         )
+        self._dependency_manager = DependencyManager(
+            lifecycle_manager=self._lifecycle_manager,
+            queue_scheduler=self._queue_scheduler,
+        )
+        self._lifecycle_manager.set_dependency_manager(
+            self._dependency_manager
+        )
 
         # 7. 初始化Worker池
         self._worker_pool = WorkerPool(
@@ -421,6 +429,7 @@ class TaskEngine:
                 self._queue_scheduler.restore_recovery,
                 contains=self._queue_scheduler.contains,
             )
+            await self._dependency_manager.reconcile()
 
             await self._worker_pool.start()
             await self._worker_supervisor.start()
@@ -553,6 +562,10 @@ class TaskEngine:
             idempotency_key: Optional[str] = None,
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            retry_policy: Optional[Any] = None,
     ) -> str:
         """提交任务
 
@@ -572,6 +585,10 @@ class TaskEngine:
             idempotency_key: 幂等键（v1.7）
             idempotency_ttl: 幂等记录存活时间（秒）
             executor_options: 执行器透传选项（v1.8，不透明 JSON）
+            parent_task_id: 父任务 ID；``parent_trigger="success"`` 时作为依赖父
+            parent_trigger: 父触发方式（``none`` / ``success``，v1.11）
+            depends_on: ``parent_task_id`` + ``parent_trigger="success"`` 的语法糖
+            retry_policy: 单任务重试策略（v1.11，``RetryPolicy`` 或映射）
 
         Returns:
             task_id
@@ -583,6 +600,10 @@ class TaskEngine:
             priority=priority,
             delay=delay,
             ttl=ttl,
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
+            depends_on=depends_on,
+            retry_policy=retry_policy,
             group=group,
             task_type=task_type,
             batch_id=batch_id,

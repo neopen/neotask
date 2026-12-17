@@ -30,12 +30,20 @@ from typing import (
 
 from neotask.common.constants import EventType, RequeueSource, SystemPriority
 from neotask.common.exceptions import (
+    InvalidTaskFieldError,
+    ParentTaskNotFoundError,
+    ParentTaskNotSuccessError,
     UnknownGroupError,
     UnsupportedFeatureError,
     WaitAllTimeoutError,
 )
 from neotask.common.logger import critical, debug, error, info, warning
+from neotask.core.dependency import (
+    INJECT_PARENT_RESULT_KEY,
+    DependencyManager,
+)
 from neotask.core.dispatcher import TaskDispatcher
+from neotask.core.explain import build_task_explanation
 from neotask.core.heartbeat import HeartbeatConfig, HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
@@ -47,10 +55,12 @@ from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.lock.factory import LockFactory
 from neotask.models.config import LockConfig, StorageConfig, StorageType, TaskPoolConfig
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
+from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
     normalize_submission_fields,
     resolve_group_alias,
+    resolve_parent_trigger,
 )
 from neotask.monitor.health import SystemHealthChecker
 from neotask.monitor.metrics import MetricsCollector
@@ -206,6 +216,11 @@ class TaskPool:
             queue_scheduler=self._queue_scheduler,
             node_id=self._config.node_id
         )
+        self._dependency_manager = DependencyManager(
+            lifecycle_manager=self._lifecycle,
+            queue_scheduler=self._queue_scheduler,
+        )
+        self._lifecycle.set_dependency_manager(self._dependency_manager)
 
         # 初始化Worker池
         self._worker_pool = WorkerPool(
@@ -711,6 +726,7 @@ class TaskPool:
                         contains=self._queue_scheduler.contains,
                     )
                     await self._restore_unenqueued_pending()
+                    await self._dependency_manager.reconcile()
                 await self._worker_pool.start()
                 await self._supervisor.start()
 
@@ -1061,6 +1077,9 @@ class TaskPool:
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
             rate_limit_key: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """提交任务（同步）
 
@@ -1071,6 +1090,9 @@ class TaskPool:
         （结构化字段）、``max_retries`` / ``retry_delay``（单任务重试覆盖）
         与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）。
         v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
+        v1.11 新增 ``parent_trigger`` / ``depends_on``：``depends_on=parent_id``
+        等价于 ``parent_task_id=parent_id, parent_trigger="success"``，
+        父任务成功后子任务才入队执行。
         """
         group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
@@ -1098,6 +1120,9 @@ class TaskPool:
                     else idempotency_ttl
                 ),
                 executor_options=executor_options,
+                parent_trigger=parent_trigger,
+                depends_on=depends_on,
+                retry_policy=retry_policy,
             )
         )
         return result.task_id if hasattr(result, 'task_id') else result
@@ -1122,6 +1147,9 @@ class TaskPool:
             idempotency_ttl: Optional[int] = None,
             executor_options: Optional[Mapping[str, Any]] = None,
             rate_limit_key: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """提交任务（异步）；参数语义同 :meth:`submit`。"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1149,6 +1177,9 @@ class TaskPool:
                 else idempotency_ttl
             ),
             executor_options=executor_options,
+            parent_trigger=parent_trigger,
+            depends_on=depends_on,
+            retry_policy=retry_policy,
         )
         return result.task_id if hasattr(result, 'task_id') else result
 
@@ -1194,6 +1225,143 @@ class TaskPool:
         self._ensure_running()
         return await self._dispatcher.dispatch_many(tasks, priority, ttl, group)
 
+    _CHAIN_STEP_FIELDS = (
+        "data", "priority", "ttl", "max_retries", "retry_delay",
+        "retry_policy", "tags", "metadata", "executor_options",
+    )
+
+    def submit_chain(
+            self,
+            steps: Iterable[Mapping[str, Any]],
+            *,
+            parent_task_id: Optional[str] = None,
+            inject_parent_result: bool = False,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
+            group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
+    ) -> List[str]:
+        """按顺序提交依赖链（同步）
+
+        首段可选依赖 ``parent_task_id``，后续段依赖前一段；每段独立重试。
+        ``inject_parent_result=True`` 时，父结果写入子任务
+        ``data["__parent_result__"]``。幂等键只作用于首段；命中时沿已有
+        父子链返回 task_id 列表。
+        """
+        resolved_group = resolve_group_alias(group, rate_limit_key)
+        self._check_group(resolved_group)
+        self._ensure_running()
+        return self._run_coroutine(
+            self.submit_chain_async(
+                steps,
+                parent_task_id=parent_task_id,
+                inject_parent_result=inject_parent_result,
+                idempotency_key=idempotency_key,
+                idempotency_ttl=idempotency_ttl,
+                group=resolved_group,
+            )
+        )
+
+    async def submit_chain_async(
+            self,
+            steps: Iterable[Mapping[str, Any]],
+            *,
+            parent_task_id: Optional[str] = None,
+            inject_parent_result: bool = False,
+            idempotency_key: Optional[str] = None,
+            idempotency_ttl: Optional[int] = None,
+            group: Optional[str] = None,
+            rate_limit_key: Optional[str] = None,
+    ) -> List[str]:
+        """按顺序提交依赖链（异步）；参数语义同 :meth:`submit_chain`。"""
+        resolved_group = resolve_group_alias(group, rate_limit_key)
+        self._check_group(resolved_group)
+        self._ensure_running()
+        step_list = list(steps)
+        if not step_list:
+            return []
+        normalized: List[Dict[str, Any]] = []
+        for index, step in enumerate(step_list):
+            if not isinstance(step, Mapping):
+                raise InvalidTaskFieldError(
+                    f"steps[{index}]", "must be a mapping"
+                )
+            unknown = [
+                key for key in step if key not in self._CHAIN_STEP_FIELDS
+            ]
+            if unknown:
+                raise InvalidTaskFieldError(
+                    f"steps[{index}]",
+                    f"unsupported keys: {sorted(unknown)}",
+                )
+            data = step.get("data")
+            if not isinstance(data, Mapping):
+                raise InvalidTaskFieldError(
+                    f"steps[{index}].data", "must be a JSON object"
+                )
+            normalized.append(dict(step))
+
+        ttl_default = 3600
+        idempotency_ttl = (
+            self._config.idempotency_ttl
+            if idempotency_ttl is None else idempotency_ttl
+        )
+        existing = None
+        if idempotency_key is not None:
+            existing = await self._lifecycle.get_idempotency_record(
+                idempotency_key
+            )
+            if existing is not None and existing.is_expired():
+                existing = None
+
+        task_ids: List[str] = []
+        previous = parent_task_id
+        for index, step in enumerate(normalized):
+            data = dict(step["data"])
+            if previous is not None and inject_parent_result:
+                data[INJECT_PARENT_RESULT_KEY] = True
+            kwargs: Dict[str, Any] = {
+                "priority": step.get("priority", TaskPriority.NORMAL),
+                "ttl": step.get("ttl", ttl_default),
+                "max_retries": step.get("max_retries"),
+                "retry_delay": step.get("retry_delay"),
+                "retry_policy": step.get("retry_policy"),
+                "tags": step.get("tags"),
+                "metadata": step.get("metadata"),
+                "executor_options": step.get("executor_options"),
+                "group": resolved_group,
+            }
+            if previous is not None:
+                kwargs["depends_on"] = previous
+            if index == 0 and idempotency_key is not None:
+                kwargs["idempotency_key"] = idempotency_key
+                kwargs["idempotency_ttl"] = idempotency_ttl
+            task_id = await self._dispatcher.dispatch(data=data, **kwargs)
+            task_ids.append(task_id)
+            if index == 0 and existing is not None:
+                return await self._collect_chain(task_id)
+            previous = task_id
+        return task_ids
+
+    async def _collect_chain(self, first_task_id: str) -> List[str]:
+        """沿父索引恢复已创建的链；每个父只跟随最早的依赖子任务。"""
+        task_ids = [first_task_id]
+        current = first_task_id
+        for _ in range(1000):
+            children = await self._task_repo.list_by_parent(
+                current, limit=100
+            )
+            chain = [
+                child for child in children
+                if child.parent_trigger == "success"
+            ]
+            if not chain:
+                break
+            chain.sort(key=lambda task: task.created_at)
+            current = chain[0].task_id
+            task_ids.append(current)
+        return task_ids
+
     def create_pending_task(
             self,
             data: Dict[str, Any],
@@ -1209,6 +1377,10 @@ class TaskPool:
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
             rate_limit_key: Optional[str] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
@@ -1224,6 +1396,10 @@ class TaskPool:
                 task_type=task_type, batch_id=batch_id, tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
+                parent_task_id=parent_task_id,
+                parent_trigger=parent_trigger,
+                depends_on=depends_on,
+                retry_policy=retry_policy,
             )
         )
 
@@ -1242,11 +1418,23 @@ class TaskPool:
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
             rate_limit_key: Optional[str] = None,
+            parent_task_id: Optional[str] = None,
+            parent_trigger: Optional[str] = None,
+            depends_on: Optional[str] = None,
+            retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
+        parent_task_id, parent_trigger = resolve_parent_trigger(
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
+            depends_on=depends_on,
+        )
+        await self._dispatcher.resolve_dependency_block(
+            parent_task_id, parent_trigger
+        )
         fields = normalize_submission_fields(
             task_type=task_type,
             batch_id=batch_id,
@@ -1254,6 +1442,7 @@ class TaskPool:
             metadata=metadata,
             max_retries=max_retries,
             retry_delay=retry_delay,
+            retry_policy=retry_policy,
         )
         task = await self._lifecycle.create_task(
             data=data,
@@ -1263,6 +1452,8 @@ class TaskPool:
             ttl=ttl,
             restore_pending=False,
             group=group,
+            parent_task_id=parent_task_id,
+            parent_trigger=parent_trigger,
             **fields,
         )
         if resume_from_checkpoint:
@@ -1284,6 +1475,16 @@ class TaskPool:
         if not task or task.status != TaskStatus.PENDING:
             self._forget_unenqueued(task_id)
             return False
+        if task.parent_trigger == "success" and not task.restore_pending:
+            # 依赖未释放时由父任务终态推进；父已成功则允许手动入队
+            try:
+                blocked = await self._dispatcher.resolve_dependency_block(
+                    task.parent_task_id, task.parent_trigger
+                )
+            except (ParentTaskNotFoundError, ParentTaskNotSuccessError):
+                blocked = True
+            if blocked:
+                return False
         if self._queue_scheduler.is_disabled:
             return False
         queued = await self._lifecycle.enqueue_pending_task(
@@ -1297,6 +1498,34 @@ class TaskPool:
             self._queue_scheduler.notify_tasks_available()
             self._forget_unenqueued(task_id)
         return queued
+
+    def update_priority(
+            self, task_id: str, priority: Union[int, TaskPriority]
+    ) -> bool:
+        """修改 PENDING 任务优先级（同步）
+
+        仅接受用户优先级 ``0–3``（非法值抛 ``InvalidPriorityError``），
+        不抢占 ``RUNNING`` 任务，不设置系统保留优先级。先以 CAS 更新任务
+        字段，再尝试重排队列（即时/延迟）；队列重排失败不回滚任务字段
+        （best-effort）。延后释放的阻塞子任务也只更新字段，释放时按新值入队。
+        """
+        self._ensure_running()
+        return self._run_coroutine(self.update_priority_async(task_id, priority))
+
+    async def update_priority_async(
+            self, task_id: str, priority: Union[int, TaskPriority]
+    ) -> bool:
+        """修改 PENDING 任务优先级（异步）；语义同 :meth:`update_priority`。"""
+        priority_enum = TaskPriority.coerce(priority)
+        updated = await self._lifecycle.update_task_priority(
+            task_id, priority_enum
+        )
+        if not updated:
+            return False
+        await self._queue_scheduler.reprioritize(
+            task_id, priority_enum.value
+        )
+        return True
 
     def submit_batch(
             self,
@@ -1475,6 +1704,37 @@ class TaskPool:
         """获取完整任务信息（异步）"""
         task = await self._lifecycle.get_task(task_id)
         return task.to_dict() if task else None
+
+    def explain_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """解释任务当前状态（同步）
+
+        稳定 schema（``schema_version: 1``）：状态、队列位置、依赖阻塞、
+        重试配置与下次延迟、最后错误码与确定性建议；不包含 ``data`` / ``result``。
+        任务不存在返回 ``None``。
+        """
+        return self._run_coroutine(self.explain_task_async(task_id))
+
+    async def explain_task_async(
+            self, task_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """解释任务当前状态（异步）；参数语义同 :meth:`explain_task`。"""
+        task = await self._lifecycle.get_task(task_id, refresh=True)
+        if task is None:
+            return None
+        queue_state = await self._queue_scheduler.queue_state(task_id)
+        parent_status = None
+        if task.parent_task_id:
+            parent = await self._lifecycle.get_task(
+                task.parent_task_id, refresh=True
+            )
+            parent_status = parent.status.value if parent is not None else None
+        return build_task_explanation(
+            task,
+            queue_state=queue_state,
+            parent_status=parent_status,
+            default_max_retries=self._config.max_retries,
+            default_retry_delay=self._config.retry_delay,
+        )
 
     def task_exists(self, task_id: str) -> bool:
         """检查任务是否存在（同步）"""

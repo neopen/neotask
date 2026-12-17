@@ -67,6 +67,7 @@
 - **Durable Progress Events** *(v1.6, opt-in)* - Persist throttled `task.progress` events with an independent retention window
 - **Event Inspection** *(v1.6)* - Read-only event APIs (`/api/events`, SSE stream), a `neotask events` CLI, and an `event_store` section in `get_metrics()`
 - **Agent Embedding** *(v1.10)* - `current_task()` execution context, display-oriented `snapshot()`, progress substeps, `rate_limit_key` alias, dead-letter UI, and read-only `cluster status`
+- **Task Dependency & Execution Policies** *(v1.11)* - single-parent `depends_on` / `submit_chain`, deterministic release and failure propagation, `RetryPolicy` backoff, `explain_task()`, and PENDING `update_priority()`
 
 
 
@@ -468,6 +469,38 @@ neotask storage compact --sqlite-path data/tasks.db --vacuum
 
 See [operations and diagnostics](https://task.helpenx.com/en/docs/latest/operations/) for cluster status fields, dead-letter views, compact, worker status and diagnostics bundles.
 
+### Task Dependency & Execution Policies (v1.11)
+
+A lightweight single-parent, same-store dependency primitive: `depends_on=parent_id` keeps the child unqueued until the parent succeeds; parent failure, cancellation, or a missing parent propagates deterministic error codes, and startup reconciliation covers crash windows:
+
+```python
+from neotask import RetryPolicy, TaskPool, TaskPoolConfig
+
+async def step(data):
+    return {"step": data["step"], "parent": data.get("__parent_result__")}
+
+with TaskPool(step, TaskPoolConfig.memory()) as pool:
+    task_ids = pool.submit_chain(
+        [
+            {"data": {"step": "fetch"}},
+            {
+                "data": {"step": "transform"},
+                "retry_policy": RetryPolicy(
+                    max_retries=3, delay=0.5, backoff="exponential", max_delay=5.0
+                ),
+            },
+        ],
+        inject_parent_result=True,
+    )
+    print(pool.explain_task(task_ids[1]))
+```
+
+- `explain_task(task_id)` returns a stable schema v1 (read-only, no `data`/`result`): queue position, dependency blocking, effective retry settings and `next_delay`, last error code, and deterministic suggestions; the Web detail view shows the same block.
+- `update_priority(task_id, priority)` only applies to `PENDING` tasks (user priorities `0–3`): it CAS-updates the field and then best-effort reprioritizes the queue; it never preempts `RUNNING`.
+- **Boundaries**: single parent, linear, same store; works with single-host multiprocess Redis, not guaranteed across hosts; Memory is in-process only and SQLite is single-writer. Not a DAG — multi-parent fan-in and dynamic routing belong to 2.0 / NeoFlow. Blocked children remain `PENDING` (check `blocked` from `explain_task()`); delayed/periodic entry points reject dependencies and `retry_policy`; `RetryPolicy` has no jitter; periodic task instances are not dependency parents.
+
+Runnable examples: `examples/33_dependency_chain.py`, `34_retry_policy.py`. See the [v1.11 plan](docs/neotask-v1.11-plan.md) and [execution contract](docs/neotask-execution-contract.md).
+
 ### Reliable Durable Events (v1.6, opt-in)
 
 Enable the event store to persist lifecycle events in the same transaction as state changes. Consumers resume from persisted offsets; failed deliveries are retried with backoff and finally parked in per-consumer dead letters instead of being dropped:
@@ -573,6 +606,10 @@ How the numbers are measured:
 | `pool.list_tasks(status=None, limit=100, offset=0)`          | List tasks, optionally filtered by status (e.g. `"waiting"`); unknown names raise `ValueError` |
 | `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | Per-task retry overrides (fall back to global config when omitted) |
+| `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 retry policy (conflicts with explicit `max_retries`/`retry_delay` raise) |
+| `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
+| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`) |
+| `pool.update_priority(task_id, priority)`                    | v1.11 change a `PENDING` task's user priority (0–3; best-effort queue reorder) |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | Await many tasks with one shared deadline; results follow input order (`None` for missing), timeout raises `WaitAllTimeoutError` |

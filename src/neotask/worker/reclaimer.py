@@ -23,6 +23,7 @@ from neotask.common.logger import warning
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.lock.base import TaskLock
 from neotask.lock.scanner import LockScanner, LockScannerConfig
+from neotask.models.retry import compute_retry_delay
 from neotask.models.task import Task, TaskStatus
 from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
@@ -396,7 +397,12 @@ class TaskReclaimer:
                     ):
                         return None
 
-                    delay = retry_delay * new_retry_count
+                    delay = compute_retry_delay(
+                        retry_delay,
+                        task.retry_backoff,
+                        new_retry_count,
+                        task.retry_max_delay,
+                    )
                     if reason == ReclaimReason.TIMEOUT:
                         requeue_priority = SystemPriority.TIMEOUT
                         requeue_source = RequeueSource.TIMEOUT

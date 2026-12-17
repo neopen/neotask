@@ -182,6 +182,18 @@ class DelayedQueue:
         with self._lock:
             return task_id in self._tasks
 
+    async def reprioritize(self, task_id: str, priority: int) -> bool:
+        """修改延迟队列中任务的提升优先级并保持原到期时间。"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return False
+            task.priority = priority
+            self._heap = [item for item in self._heap if item[2] != task_id]
+            heapq.heappush(self._heap, (task.execute_at, priority, task_id))
+            heapq.heapify(self._heap)
+            return True
+
     async def get_next_execution_time(self) -> Optional[float]:
         """获取下一个任务的执行时间"""
         with self._lock:

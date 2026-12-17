@@ -54,6 +54,7 @@
 - **持久化进度事件** *(v1.6，默认关闭)* - 按节流间隔落库 `task.progress`，使用独立保留期
 - **事件巡检** *(v1.6)* - 只读事件接口（`/api/events`、SSE 流）、`neotask events` 命令，以及 `get_metrics()` 的 `event_store` 段
 - **智能体嵌入** *(v1.10)* - `current_task()` 执行上下文、`snapshot()` 展示快照、进度子步骤、`rate_limit_key` 别名、事件死信 UI 与只读 `cluster status`
+- **任务依赖与执行策略** *(v1.11)* - 单父 `depends_on` / `submit_chain`、确定性释放与失败传播、`RetryPolicy` 退避、`explain_task()` 与 PENDING 优先级调整
 
 ------
 
@@ -452,6 +453,38 @@ neotask cluster status --redis-url redis://127.0.0.1:6379/2
 neotask storage compact --sqlite-path data/tasks.db --vacuum
 ```
 
+### 任务依赖与执行策略（v1.11）
+
+单父、同存储的轻量依赖原语：`depends_on=parent_id` 让子任务在父成功后才入队执行；父失败/取消/缺失会确定传播错误码，启动时自动补偿崩溃窗口：
+
+```python
+from neotask import RetryPolicy, TaskPool, TaskPoolConfig
+
+async def step(data):
+    return {"step": data["step"], "parent": data.get("__parent_result__")}
+
+with TaskPool(step, TaskPoolConfig.memory()) as pool:
+    task_ids = pool.submit_chain(
+        [
+            {"data": {"step": "fetch"}},
+            {
+                "data": {"step": "transform"},
+                "retry_policy": RetryPolicy(
+                    max_retries=3, delay=0.5, backoff="exponential", max_delay=5.0
+                ),
+            },
+        ],
+        inject_parent_result=True,
+    )
+    print(pool.explain_task(task_ids[1]))
+```
+
+- `explain_task(task_id)` 返回稳定 schema v1（只读，不含 `data/result`）：队列位置、依赖阻塞、生效重试参数与 `next_delay`、最后错误码与确定性建议；Web 详情同步展示。
+- `update_priority(task_id, priority)` 仅对 `PENDING` 任务生效（用户优先级 `0–3`），先 CAS 更新字段再尽力重排队列；不抢占 `RUNNING`。
+- **边界**：单父、线性、同存储；单机多进程（Redis）可用，不保证跨主机；Memory 仅进程内，SQLite 单写入者。不是 DAG，多父扇入与动态路由归 2.0 / NeoFlow。子任务阻塞期间仍是 `PENDING`（通过 `explain_task()` 的 `blocked` 判断）；延迟/周期入口不接受依赖与 `retry_policy`；`RetryPolicy` 不含 jitter；周期任务实例不作为依赖父。
+
+可运行示例见 `examples/33_dependency_chain.py`、`34_retry_policy.py`。完整设计与契约见 [v1.11 计划](docs/neotask-v1.11-plan.md) 与 [执行契约](docs/neotask-execution-contract.md)。
+
 ### 可靠持久化事件（v1.6，默认关闭）
 
 开启事件存储后，生命周期事件与任务状态变更在同一事务内写入；消费者按持久化位点续读，投递失败按指数退避重试，最终进入消费者死信而不是被丢弃：
@@ -548,6 +581,10 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.list_tasks(status=None, limit=100, offset=0)`          | 按状态列出任务（如 `"waiting"`；非法状态名抛 `ValueError`） |
 | `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 结构化字段与幂等提交：同键同参数返回原 task_id，同键不同参数抛 `IdempotencyConflictError` |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | 单任务重试覆盖（缺省继承全局配置）                            |
+| `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 重试策略（与显式 `max_retries`/`retry_delay` 冲突报错） |
+| `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 单父依赖与顺序链：父成功后释放子任务，可注入 `data["__parent_result__"]` |
+| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`） |
+| `pool.update_priority(task_id, priority)`                    | v1.11 修改 PENDING 任务优先级（用户 0–3；best-effort 重排） |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | 仅删除终态匹配任务，返回 `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | 共享截止时间并行等待；结果按输入顺序返回（缺失为 `None`），超时抛 `WaitAllTimeoutError` |

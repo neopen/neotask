@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-NeoTask is a pure-Python async task queue (v1.10.0 released; v1.11 in development; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
+NeoTask is a pure-Python async task queue (v1.11.0 released; v1.12 implemented, awaiting release verification; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
 
 **Package layout**: `src/neotask/` (install with `pip install -e .`).
 
@@ -45,8 +45,12 @@ neotask deadletters list --storage sqlite --sqlite-path data/tasks.db
 neotask diagnose --storage sqlite --sqlite-path data/tasks.db --output bundle.json
 neotask backup --from sqlite --sqlite-path data/tasks.db --output archive.json
 neotask migrate --from sqlite --from-sqlite-path data/tasks.db --to redis --to-redis-url redis://127.0.0.1:6379/2 --apply
+neotask storage compact --sqlite-path data/tasks.db --vacuum
 neotask worker --workers 3 --storage redis --redis-url redis://127.0.0.1:6379/2 --executor app.tasks:handle
+neotask cluster status --redis-url redis://127.0.0.1:6379/2
 ```
+
+Ops CLI implementation lives in `src/neotask/cli/commands/`; `scripts/storage_*.py` are repository compatibility wrappers; `scripts/profile_sqlite_writes.py` is the SQLite write-path profiler (report: `docs/neotask-v1.12-sqlite-write-profile.md`). `examples/` only contains numbered examples.
 
 Pre-commit hooks: `ruff`, `ruff-format`, `mypy`, `mdformat`, `trailing-whitespace`, `end-of-file-fixer`.
 
@@ -72,17 +76,20 @@ User code → TaskPool / TaskScheduler  (public API, Facade over internals)
 - **`TaskLifecycleManager`** — CRUD + state machine. Validates transitions (PENDING→RUNNING→SUCCESS/FAILED/CANCELLED). In-memory cache + `FutureManager` for result awaiting.
 - **`EventBus`** — async pub-sub. `subscribe(event_type, handler)` or `subscribe_global`. Events: `task.created`, `task.started`, `task.completed`, `task.failed`, `task.cancelled`, `task.retry`.
 - **Storage** — Repository pattern: `TaskRepository` (task CRUD) + `QueueRepository` (queue push/pop). Three impls: `Memory*`, `SQLite*`, `Redis*`. `StorageFactory.create(config)` returns both.
-- **Retry** — `RetryPolicy(max_retries, delay, backoff, max_delay)` (v1.11) maps to task fields `max_retries / retry_delay / retry_backoff / retry_max_delay`; `compute_retry_delay` implements `fixed / linear / exponential` capped by `max_delay` (no jitter, default linear). After `max_retries` exceeded, marks task FAILED.
-- **Task Dependency (v1.11)** — `parent_trigger: none | success` on `parent_task_id` (`depends_on` is sugar); blocked children are `PENDING` + `restore_pending=False` and not enqueued. `core/dependency.py:DependencyManager` releases children after parent SUCCESS (`prepare_dependency_release` CAS + optional `__parent_result__` injection, then enqueue), propagates `PARENT_FAILED / PARENT_CANCELLED / PARENT_MISSING`, reconciles on startup, and terminal cleanup keeps parents with unresolved blocked children. `submit_chain` builds linear chains with optional result injection and first-step idempotency. Single parent, same store; not a DAG; delayed/periodic/batch entries reject dependencies.
-- **Explain / priority (v1.11)** — `explain_task[_async]` returns stable schema v1 (`core/explain.py`, no `data/result`); `update_priority[_async]` is `PENDING`-only user priority 0–3 (CAS field update + best-effort `QueueRepository.reprioritize`, never preempts `RUNNING`).
-- **Internal priority (v1.9)** — signal/timeout/recovery use `SystemPriority` (-8..-1) for queue order only; `Task.priority` stays 0..3 and public entries reject other values.
-- **Single-host multiprocess (v1.9)** — `neotask worker` / `ProcessSupervisor` runs one control `TaskScheduler` + N `TaskPool` workers over shared Redis queue/locks/heartbeat. `WorkerSupervisor` in `worker/supervisor.py` is the in-process pool health checker.
+- **Retry** — `RetryPolicy(max_retries, delay, backoff, max_delay)` (v1.11) maps to task fields `max_retries / retry_delay / retry_backoff / retry_max_delay`; empty `retry_backoff` means linear. `WorkerPool._handle_task_failure` and `TaskReclaimer` compute retry delay via `models/retry.py:compute_retry_delay` (`fixed` = delay, `linear` = delay * attempt, `exponential` = delay * 2^(attempt-1), all capped by `max_delay`; no jitter). After `max_retries` exceeded, marks task FAILED.
+- **Task Dependency (v1.11)** — `parent_trigger: none | success` on the existing `parent_task_id` (`depends_on` is sugar). Blocked children are created as `PENDING` with `restore_pending=False` and are **not enqueued** (no new TaskStatus). `core/dependency.py:DependencyManager` releases children after parent SUCCESS (atomic CAS `prepare_dependency_release` marking restorable + optional `data["__parent_result__"]` injection, then enqueue) and propagates `PARENT_FAILED / PARENT_CANCELLED / PARENT_MISSING`; startup `reconcile()` covers crash windows, and terminal cleanup skips parents with unresolved blocked children. `submit_chain` chains via the same mechanism (first-step idempotency, optional result injection). Boundaries: single parent, linear, same store (single-host multiprocess Redis works); not a DAG; delayed/periodic/batch entries reject dependencies.
+- **Explain / priority (v1.11)** — `explain_task[_async]` returns stable schema v1 (`core/explain.py`, no `data/result`); `update_priority[_async]` only touches `PENDING` user priorities 0–3 (CAS field update then `QueueRepository.reprioritize`, best-effort, no preemption of `RUNNING`). Queue state distinguishes immediate/delayed via `QueueRepository.is_delayed`.
+- **Multi-task wait (v1.12)** — `core/wait.py` provides shared `wait_all_tasks` / `wait_any_task` / `build_result_view`. `TaskFuture.add_done_listener` plus `TaskLifecycleManager.completion_future` provide local completion wake-ups, coalesced through `core.wait._ReadyNotifier` so per-task notifications do not trigger O(N²) scans or per-task event-loop wakeups; memory/sqlite no longer poll storage per tick, while Redis keeps a 0.05s cross-process storage fallback (only fired-but-non-terminal tasks fall back to polling on local backends). `wait_all` contract semantics are unchanged. `wait_any[_async]` returns the first terminal task's result view (failed/cancelled count as terminal), ignores missing IDs, returns `None` for empty/all-missing input, and raises `WaitAnyTimeoutError` (`WAIT_ANY_TIMEOUT`) on timeout without cancelling tasks. `TaskScheduler` forwards `wait_all` / `wait_any`.
+- **Production presets & recipes (v1.12)** — `TaskPoolConfig.production` / `SchedulerConfig.production` accept only sqlite/redis; Redis presets set `lock_type="redis"` (TaskPoolConfig); `durable_events` stays opt-in and pins `running_persist_delay=0`; other fields keep defaults. Executor routing (via `neotask.executors` + per-task `executor_options`) and process-local fan-in (`wait_all` + normal submit) are examples/docs recipes only (`examples/35_executor_routing.py`, `36_local_fan_in.py`) — no core task field, no multi-parent dependency. SQLite write batching is profile-gated: v1.12 passed the gate and left implementation to a separate C4b plan.
+- **Internal priority (v1.9)** — `SystemPriority` (-8..-1) is used only for signal wake-up (`-3`), timeout re-dispatch (`-2`) and recovery (`-1`). It changes queue order only; `Task.priority` always stays 0..3. Public entries reject other values via `InvalidPriorityError`.
+- **Single-host multiprocess (v1.9)** — `neotask worker` / `ProcessSupervisor` runs one control `TaskScheduler` plus N `TaskPool` workers over shared Redis queue/locks/heartbeat. `WorkerSupervisor` in `worker/supervisor.py` is the in-process pool health checker and is unrelated.
 
 ## Key patterns
 
 - **Event loop ownership**: `TaskPool.start()` spawns a daemon `threading.Thread` running `asyncio.new_event_loop()`. All internal components share this loop. `TaskScheduler` borrows the pool's loop.
 - **Sync/async dual API**: Every public method has `method()` (sync, calls `_run_coroutine`) and `method_async()` (async). Sync calls use `asyncio.run_coroutine_threadsafe` targeting the pool's loop.
 - **Context manager**: `with TaskPool(...) as pool:` auto-calls `start()` and `shutdown()`.
+- **Execution context**: `WorkerPool` binds `TaskContext` around each handler; `neotask.current_task()` works in async and thread executors. `ProcessExecutor` does not propagate ContextVar, so it returns `None` there.
 - **Task ID format**: `TSK{YYMMDDHHmmssffff}{random6}` for TaskPool, `PRD_{periodic_task_id}_{slot}` for periodic executions (deterministic slot, do not parse).
-- **Config factories**: Config classes use `@classmethod` factories — e.g. `StorageConfig.sqlite(path)`, `SchedulerConfig.high_performance()`.
+- **Config factories**: Config classes use `@classmethod` factories — e.g. `StorageConfig.sqlite(path)`, `SchedulerConfig.high_performance()`, `TaskPoolConfig.production("sqlite", sqlite_path=...)` / `SchedulerConfig.production(...)`.
 - **Loop-bound storage clients**: Redis and SQLite access goes through `utils/redis_compat.py` / `utils/sqlite_compat.py`, which run every command on the process-wide dedicated loop (`utils/dedicated_loop.py`). Connection pools are reused, not recreated per command; on dedicated-loop rebuild the cached client is discarded and rebuilt.

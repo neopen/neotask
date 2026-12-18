@@ -46,6 +46,7 @@ class TaskErrorCode:
     PARENT_NOT_SUCCESS = "PARENT_NOT_SUCCESS"
     QUERY_FIELD_UNSUPPORTED = "QUERY_FIELD_UNSUPPORTED"
     WAIT_ALL_TIMEOUT = "WAIT_ALL_TIMEOUT"
+    WAIT_ANY_TIMEOUT = "WAIT_ANY_TIMEOUT"
 
 
 def truncate_traceback(text: str, max_bytes: int) -> Optional[str]:

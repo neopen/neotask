@@ -45,7 +45,7 @@ from neotask.common.error_codes import TaskErrorCode, build_error_info
 from neotask.common.exceptions import TaskAlreadyExistsError, TaskNotFoundError
 from neotask.common.logger import debug, info, is_debug_enabled, warning
 from neotask.core.checkpoint import CHECKPOINT_DATA_KEY
-from neotask.core.future import FutureManager
+from neotask.core.future import FutureManager, TaskFuture
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.models.event import EventDraft
@@ -2356,6 +2356,13 @@ class TaskLifecycleManager:
         await self._emit_event(EventType.DELETED, task_id)
 
         return True
+
+    async def completion_future(self, task_id: str) -> TaskFuture:
+        """返回（或创建）任务完成通知 future。
+
+        仅用于把本实例的完成通知作为等待唤醒信号；等待方仍须以存储中的终态为准。
+        """
+        return await self._future_manager.get(task_id)
 
     async def wait_for_task(
             self,

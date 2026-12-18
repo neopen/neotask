@@ -501,6 +501,32 @@ with TaskPool(step, TaskPoolConfig.memory()) as pool:
 
 Runnable examples: `examples/33_dependency_chain.py`, `34_retry_policy.py`. See the [v1.11 plan](docs/neotask-v1.11-plan.md) and [execution contract](docs/neotask-execution-contract.md).
 
+### Production Presets, Event-Driven Waits & Recipes (v1.12)
+
+`TaskPoolConfig.production` / `SchedulerConfig.production` return an opinionated, persistent-storage starting point:
+
+```python
+from neotask import TaskPool, TaskPoolConfig
+
+config = TaskPoolConfig.production("sqlite", sqlite_path="tasks.db")
+# Redis shared queue: lock_type="redis" is set automatically
+# redis_config = TaskPoolConfig.production("redis", redis_url="redis://127.0.0.1:6379/0")
+# Durable events stay opt-in: durable_events=True
+
+with TaskPool(handler, config) as pool:
+    ids = [pool.submit({"job": i}) for i in range(3)]
+    first = pool.wait_any(ids, timeout=30)   # first terminal result view
+    views = pool.wait_all(ids, timeout=30)   # same contract as v1.7
+```
+
+- Presets accept `sqlite` / `redis` only (memory is rejected); `durable_events=True` enables `EventStoreConfig(enabled=True)` and pins `running_persist_delay=0`; other fields keep current defaults and can be customized with `dataclasses.replace`.
+- `wait_all` now wakes from local completion notifications (memory / sqlite no longer poll storage per tick; Redis keeps a 0.05s cross-process fallback); result order, missing-ID and timeout semantics are unchanged.
+- `wait_any[_async]` returns the first terminal task's result view (failed / cancelled count as terminal), ignores missing IDs, returns `None` for empty / all-missing input, and raises `WaitAnyTimeoutError` (`WAIT_ANY_TIMEOUT`) on timeout without cancelling tasks; `TaskScheduler` forwards `wait_all` / `wait_any`.
+- **Recipes, not core**: executor routing via `neotask.executors` + per-task `executor_options` (`examples/35_executor_routing.py`), and process-local fan-in via `wait_all` + a normal submit (`examples/36_local_fan_in.py`). Core dependencies remain single-parent: no general event-aggregation engine and no multi-parent fan-in in 1.x.
+- SQLite write-path profiling ([v1.12 profile](docs/neotask-v1.12-sqlite-write-profile.md)): write-path share is ~50% of wall time and modeled batch-16 group-commit gain is 39–41%; group commit is **not** implemented in v1.12 and is left to a separate C4b plan.
+
+Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See the [v1.12 plan](docs/neotask-v1.12-plan.md).
+
 ### Reliable Durable Events (v1.6, opt-in)
 
 Enable the event store to persist lifecycle events in the same transaction as state changes. Consumers resume from persisted offsets; failed deliveries are retried with backoff and finally parked in per-consumer dead letters instead of being dropped:

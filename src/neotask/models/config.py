@@ -586,6 +586,53 @@ class TaskPoolConfig:
 
         return config
 
+    @classmethod
+    def production(
+            cls,
+            storage: Union[str, StorageType],
+            *,
+            sqlite_path: str = "/data/neotask.db",
+            redis_url: Optional[str] = None,
+            node_id: Optional[str] = None,
+            durable_events: bool = False,
+    ) -> "TaskPoolConfig":
+        """创建生产预设配置（v1.12）
+
+        仅接受持久化存储（sqlite / redis）；Redis 共享队列同步启用
+        ``lock_type="redis"``，避免多进程下进程内锁被回收器误判。持久化事件
+        默认关闭，需要可靠事件时显式传 ``durable_events=True``。其余字段保持
+        既有默认值，定制请用 ``dataclasses.replace`` 或赋值。
+        """
+        storage_type = StorageType.coerce(storage)
+        if storage_type == StorageType.MEMORY:
+            raise ValueError("production preset requires sqlite or redis storage")
+
+        event_store = (
+            EventStoreConfig(enabled=True) if durable_events else EventStoreConfig()
+        )
+        common: Dict[str, Any] = {
+            "event_store": event_store,
+            "running_persist_delay": (
+                0.0 if durable_events else DEFAULT_RUNNING_PERSIST_DELAY
+            ),
+        }
+        if node_id:
+            common["node_id"] = node_id
+
+        if storage_type == StorageType.SQLITE:
+            if not sqlite_path:
+                raise ValueError("sqlite_path must not be empty")
+            return cls(storage_type=storage_type, sqlite_path=sqlite_path, **common)
+
+        if not redis_url:
+            raise ValueError("redis_url is required for redis storage")
+        return cls(
+            storage_type=storage_type,
+            redis_url=redis_url,
+            lock_type="redis",
+            **common,
+        )
+
 
 @dataclass
 class SchedulerConfig:
@@ -725,6 +772,49 @@ class SchedulerConfig:
             enable_periodic_manager=False,
             enable_time_wheel=False,
             scan_interval=2.0
+        )
+
+    @classmethod
+    def production(
+            cls,
+            storage: Union[str, StorageType],
+            *,
+            sqlite_path: str = "/data/neotask.db",
+            redis_url: Optional[str] = None,
+            durable_events: bool = False,
+    ) -> "SchedulerConfig":
+        """创建生产预设配置（v1.12）
+
+        仅接受持久化存储（sqlite / redis）；Redis 共享队列的锁口径由
+        ``TaskScheduler`` 在组装内部 ``TaskPoolConfig`` 时自动处理（``lock_type="redis"``）。
+        持久化事件默认关闭，需要可靠事件时显式传 ``durable_events=True``。其余字段
+        保持既有默认值，定制请用 ``dataclasses.replace`` 或赋值。
+        """
+        storage_type = StorageType.coerce(storage)
+        if storage_type == StorageType.MEMORY:
+            raise ValueError("production preset requires sqlite or redis storage")
+
+        event_store = (
+            EventStoreConfig(enabled=True) if durable_events else EventStoreConfig()
+        )
+        common: Dict[str, Any] = {
+            "event_store": event_store,
+            "running_persist_delay": (
+                0.0 if durable_events else DEFAULT_RUNNING_PERSIST_DELAY
+            ),
+        }
+
+        if storage_type == StorageType.SQLITE:
+            if not sqlite_path:
+                raise ValueError("sqlite_path must not be empty")
+            return cls(storage_type=storage_type, sqlite_path=sqlite_path, **common)
+
+        if not redis_url:
+            raise ValueError("redis_url is required for redis storage")
+        return cls(
+            storage_type=storage_type,
+            redis_url=redis_url,
+            **common,
         )
 
 

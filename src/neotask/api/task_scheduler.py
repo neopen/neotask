@@ -1296,6 +1296,38 @@ class TaskScheduler:
         """等待任务完成并返回结果（异步版本）"""
         return await self._pool.wait_for_result_async(task_id, timeout)
 
+    def wait_all(
+            self,
+            task_ids: List[str],
+            timeout: Optional[float] = None,
+    ) -> List[Optional[Dict[str, Any]]]:
+        """等待全部任务结束（同步），语义同 :meth:`TaskPool.wait_all`。"""
+        return self._pool.wait_all(task_ids, timeout)
+
+    async def wait_all_async(
+            self,
+            task_ids: List[str],
+            timeout: Optional[float] = None,
+    ) -> List[Optional[Dict[str, Any]]]:
+        """等待全部任务结束（异步）；语义同 :meth:`TaskPool.wait_all_async`。"""
+        return await self._pool.wait_all_async(task_ids, timeout)
+
+    def wait_any(
+            self,
+            task_ids: List[str],
+            timeout: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """等待任一任务结束（同步），语义同 :meth:`TaskPool.wait_any`。"""
+        return self._pool.wait_any(task_ids, timeout)
+
+    async def wait_any_async(
+            self,
+            task_ids: List[str],
+            timeout: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """等待任一任务结束（异步）；语义同 :meth:`TaskPool.wait_any_async`。"""
+        return await self._pool.wait_any_async(task_ids, timeout)
+
     def get_status(self, task_id: str) -> Optional[str]:
         """获取任务状态
 

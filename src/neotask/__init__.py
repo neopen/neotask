@@ -40,6 +40,7 @@ from neotask.common.exceptions import (
     UnsupportedFeatureError,
     UnsupportedQueryError,
     WaitAllTimeoutError,
+    WaitAnyTimeoutError,
 )
 
 # Checkpoint 断点续跑
@@ -351,4 +352,5 @@ __all__ = [
     "IdempotencyConflictError",
     "UnsupportedQueryError",
     "WaitAllTimeoutError",
+    "WaitAnyTimeoutError",
 ]

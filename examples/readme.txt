@@ -40,6 +40,8 @@ NeoTask 示例索引（examples/）
 32_progress_steps.py        进度子步骤      v1.10 report_progress(step/total_steps) 与 task.progress 事件
 33_dependency_chain.py      依赖与任务链    v1.11 depends_on、submit_chain、父结果注入与 explain_task 阻塞说明
 34_retry_policy.py          重试策略        v1.11 RetryPolicy 指数退避封顶、冲突校验与 explain_task 重试说明
+35_executor_routing.py      执行器路由      v1.12 注册自定义路由执行器，按逐任务 executor_options 选择 inline/thread 策略
+36_local_fan_in.py          轻量 fan-in     v1.12 进程内等待多个父任务成功后普通提交子任务（非持久化配方）
 99_all_features.py       完整演示        即时+优先级+批量+事件+进度+统计+定时（约 7 秒）
 
 说明：

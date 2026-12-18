@@ -1,7 +1,7 @@
-# NeoTask 智能体嵌入指南（v1.10）
+# NeoTask 智能体嵌入指南（v1.12）
 
 NeoTask 是嵌入宿主进程的执行 SDK，不是独立服务。本文面向智能体/工作流宿主，说明
-v1.10 新增的等待、上下文、进度、快照与限流用法。
+v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方。
 
 > NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；容器化由宿主应用自行完成。
 > 跨节点聚合 UI、分布式令牌桶与完整 DAG 仍归 2.0 或可选伴随包。
@@ -25,6 +25,8 @@ pip install "neotask[redis]"     # Redis 队列/锁/多进程
 - [examples/32_progress_steps.py](../examples/32_progress_steps.py)
 - [examples/33_dependency_chain.py](../examples/33_dependency_chain.py)（v1.11）
 - [examples/34_retry_policy.py](../examples/34_retry_policy.py)（v1.11）
+- [examples/35_executor_routing.py](../examples/35_executor_routing.py)（v1.12）
+- [examples/36_local_fan_in.py](../examples/36_local_fan_in.py)（v1.12）
 
 ## 2. 同步与异步等待
 
@@ -56,6 +58,12 @@ def wait_sync(task_id: str):
 
 不要在 `TaskPool` 自己的事件循环线程中调用同步 API；NeoTask 会直接报错并提示使用
 `*_async`，这是为了避免自锁。
+
+### 多任务等待（v1.12）
+
+- `wait_all(task_ids, timeout=None)`：返回输入顺序一致的结果视图列表；缺失为 `None`；超时抛 `WaitAllTimeoutError`（携带部分 `results` 与 `timed_out`）。
+- `wait_any(task_ids, timeout=None)`：返回首个终态任务的结果视图；失败/取消同样视为终态并正常返回视图；缺失忽略、空或全缺失返回 `None`；超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`），不取消任务。
+- 异步端使用 `wait_all_async` / `wait_any_async`；`TaskScheduler` 同步转发同名方法。本地完成的唤醒走完成通知，memory/sqlite 不整批轮询，Redis 保留跨进程回查。
 
 ## 3. 任务上下文 `current_task()`
 
@@ -246,3 +254,85 @@ CMD ["worker", "--workers", "2", "--storage", "redis",
 
 executor 代码、Redis 连接与持久化策略由宿主负责；单机多进程仍只支持 Redis 共享队列，
 SQLite 仍是单写入者。不要基于本配方宣称 HA 或跨节点部署。
+
+## 12. 执行器路由（配方）
+
+内置 `ExecutorType.AUTO` 只在构造期按处理器形态选择（协程→async、有 `execute` 方法→
+class、其他→thread）。需要按任务选择执行方式时，用 v1.8 的执行扩展点写一个路由
+`TaskExecutor`，而不是给核心加字段：
+
+```python
+from neotask import TaskPool, TaskPoolConfig
+from neotask.executor import TaskExecutor, get_registry
+
+class RoutingExecutor(TaskExecutor):
+    async def execute_with_progress(
+        self, task_data, progress_callback=None, executor_options=None
+    ):
+        route = (executor_options or {}).get("route", "inline")
+        ...
+
+get_registry().register("host.routing", my_factory)
+config = TaskPoolConfig.memory()
+config.executor_type = "host.routing"
+pool = TaskPool(handler, config=config)
+pool.submit({"job": 1}, executor_options={"route": "thread"})
+```
+
+完整可运行版本见 `examples/35_executor_routing.py`（inline / thread 两条路由）。边界：
+
+- 路由键与策略由宿主通过逐任务 `executor_options` 约定，核心不解释其含义；
+  `WorkerPool` 仍是单 executor，逐路由并发由路由执行器内部控制；
+- `thread` 路由应复用 `ThreadExecutor`，它会复制 contextvars，`current_task()` 与进度
+  回调在处理器内可见；
+- `process` 路由需自行承担序列化约束与 `current_task()` 返回 `None` 的差异；需要资源隔离
+  或独立并发配比时，优先使用多个 `TaskPool` 或 `neotask worker` 多进程部署；
+- 路由执行器应缓存内部执行器并在 `shutdown()` 统一关闭，不要把路由策略写进核心状态机。
+
+## 13. 轻量 fan-in 配方（进程内）
+
+1.x 核心依赖原语只有单父：`depends_on` / `parent_trigger="success"` / `submit_chain`。
+需要多个前置任务全部成功后再触发下游时，宿主可以在进程内用 `wait_all`（或
+`wait_any` 做快速失败）等待父任务，再以普通 `submit` 创建子任务：
+
+```python
+def submit_when_all(pool, parent_ids, child_data, timeout=10):
+    views = pool.wait_all(parent_ids, timeout=timeout)
+    failed = [
+        pid for pid, view in zip(parent_ids, views)
+        if view is None or view["status"] != "success"
+    ]
+    if failed:
+        return {"child_id": None, "not_success": failed}
+    return {"child_id": pool.submit(child_data), "not_success": []}
+```
+
+完整可运行版本见 `examples/36_local_fan_in.py`。边界：
+
+- 仅在调用进程存活且事件循环运行期间有效；无重启恢复、无多进程/多实例一致性，
+  父任务完成后、子任务提交前进程退出会丢失下游；
+- 需要重启可恢复的单父串联继续用 `submit_chain`（v1.11）；真正的多父扇入、条件边、
+  DAG 状态机归 2.0 / NeoFlow；
+- 这是示例级配方，不新增核心 API、任务字段或状态。
+
+## 14. 生产配置预设（v1.12）
+
+```python
+from neotask import TaskPool, TaskPoolConfig, SchedulerConfig
+
+config = TaskPoolConfig.production("sqlite", sqlite_path="data/tasks.db")
+redis_config = TaskPoolConfig.production(
+    "redis", redis_url="redis://127.0.0.1:6379/0"
+)  # 自动 lock_type="redis"
+durable = TaskPoolConfig.production(
+    "sqlite", sqlite_path="data/tasks.db", durable_events=True
+)
+scheduler_config = SchedulerConfig.production(
+    "sqlite", sqlite_path="data/tasks.db"
+)
+```
+
+- 仅接受 `sqlite` / `redis`，拒绝 memory；Redis 必须提供 `redis_url`，`TaskPoolConfig.production` 会同步写 `lock_type="redis"`（`TaskScheduler` 内部自动处理）。
+- `durable_events=True` 开启 `EventStoreConfig(enabled=True)` 并固定 `running_persist_delay=0`；默认 `False` 保持持久化事件关闭（SQLite 下开启会明显增加写入成本）。
+- `node_id` 仅 `TaskPoolConfig.production` 支持，未传沿用 `hostname-pid` 自动派生。
+- 预设是显式起点：指标、健康检查、终态清理、死信、回收器、检查点、启动恢复等默认均保持开启；定制用 `dataclasses.replace(config, ...)` 或赋值。字段快照与校验见 `tests/unit/test_production_preset.py`。

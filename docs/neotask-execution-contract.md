@@ -34,6 +34,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 成本字段与聚合结构（第 11 节）
 - 幂等提交记录与参数摘要语义（第 4.1 节，v1.7）
 - 任务查询、批量清理与并行等待（第 7.1 / 7.2 节，v1.7）
+- 首个完成等待 `wait_any`（第 7.5 节，v1.12）
 - 逐任务执行策略覆盖与结构化错误（第 9 节，v1.7）
 
 **不属于契约（可自由调整）**
@@ -270,6 +271,8 @@ exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延
 - 到截止时间仍有任务未结束：抛 `WaitAllTimeoutError`（`TaskSchedulerError` 子类），
   携带 `results`（输入顺序，未结束为 `null`）与 `timed_out`（未结束的 ID 列表）；
   不取消任何任务。同步与异步入口语义一致；空列表立即返回 `[]`。
+- 实现说明（v1.12）：本地路径由 `FutureManager` 完成通知唤醒（内存 / SQLite 不再按
+  时间片整批回查）；Redis 共享队列保留 0.05s 仓储回查兜底。上述返回结构与语义不变。
 
 ### 7.2 任务查询与批量清理（v1.7）
 
@@ -328,6 +331,19 @@ exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延
   字段已更新时仍返回 `true`。阻塞或未入队的 `PENDING` 任务仅更新字段，后续释放 /
   入队时按新优先级生效。
 - 延迟任务只更新优先级记录，到期提升时按新值进入就绪队列；不新增事件。
+
+### 7.5 首个完成等待 `wait_any`（v1.12）
+
+`wait_any[_async](task_ids, timeout=None) -> 结果视图 | null`：
+
+- 返回第一个进入终态（`success` / `failed` / `cancelled`）任务的结果视图（第 7 节）；
+  失败与取消按结果视图正常返回，不抛异常。
+- 调用时已有多个终态任务：按输入顺序取第一个；并发完成先被观察到者返回（best-effort）。
+- 不存在的 `task_id` 忽略；重复 ID 去重；空输入或全部不存在时立即返回 `null`。
+- 共享截止时间：到截止仍无终态任务时抛 `WaitAnyTimeoutError`（`TaskSchedulerError`
+  子类，`code="WAIT_ANY_TIMEOUT"`），携带 `timed_out`（仍未结束且存在的唯一 ID，输入
+  顺序）与 `timeout`；不取消任何任务。同步与异步入口语义一致。
+- 实现与 7.1 一致：本地由完成通知唤醒，Redis 保留仓储回查兜底；等待期间不修改任务状态。
 
 ---
 
@@ -787,6 +803,7 @@ terminal commit → outbox → publish → target ack → mark acked
 | `INVALID_PRIORITY` | 公开入口收到 `0..3` 以外的优先级（含系统保留带） | `InvalidPriorityError`（v1.9） |
 | `QUERY_FIELD_UNSUPPORTED` | 查询未登记索引的 metadata 键 | `UnsupportedQueryError` |
 | `WAIT_ALL_TIMEOUT` | `wait_all` 超过共享截止时间 | `WaitAllTimeoutError` |
+| `WAIT_ANY_TIMEOUT` | `wait_any` 超过共享截止时间仍无终态任务（v1.12） | `WaitAnyTimeoutError` |
 
 - `retryable` 与错误码解耦：`HANDLER_ERROR` / `EXECUTOR_ERROR` 为 `true`，
   `TASK_TIMEOUT` / `WAITING_TIMEOUT` / `BUSINESS_FAILURE` 为 `false`。
@@ -813,6 +830,7 @@ terminal commit → outbox → publish → target ack → mark acked
 - [ ] 查询只用承诺的索引字段；未登记索引的 metadata 键返回明确错误，不静默全表扫描。
 - [ ] 批量清理先查询 ID 再按 ID 删除，只删终态任务，单次有上限。
 - [ ] `wait_all` 使用共享截止时间，结果顺序与输入一致，不逐任务串行等待。
+- [ ] `wait_any` 返回首个终态任务的结果视图；缺失忽略、全缺失/空返回 `null`；超时抛 `WaitAnyTimeoutError` 且不取消任务。
 - [ ] 失败分支优先读 `error_info.code`，`error` / `failure_reason` 文本仅作展示。
 - [ ] 入站消费者先把任务与入队（及 `created` 事件）持久化提交后再 ack；执行由本地队列负责，
   不在执行期保持消息未 ack。

@@ -194,10 +194,18 @@ from neotask.storage.sqlite import (
 from neotask.worker.pool import WorkerPool, WorkerStats
 from neotask.worker.supervisor import SupervisorConfig, WorkerSupervisor
 
+# HelpenX 共享契约适配层
+from neotask.contracts import (
+    CONTRACT_VERSION as HELPENX_CONTRACT_VERSION,
+    HelpenXContractAdapter,
+)
+
 __all__ = [
     # 版本
     "__version__",
     "__author__",
+    "HELPENX_CONTRACT_VERSION",
+    "HelpenXContractAdapter",
 
     # API
     "MetricsSubscription",

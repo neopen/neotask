@@ -6,6 +6,10 @@ v1.10 新增的等待、上下文、进度、快照与限流用法。
 > NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；容器化由宿主应用自行完成。
 > 跨节点聚合 UI、分布式令牌桶与完整 DAG 仍归 2.0 或可选伴随包。
 
+> 嵌入 HelpenX 智能体（PenShot、PenGen 等）时，请使用底座统一提供的
+> `HelpenXContractAdapter`，见 [HelpenX 共享契约适配层](helpenx-contract-adapter.md)；
+> 智能体不应自行实现状态、优先级、错误、人工介入与结果映射。
+
 ## 1. 安装
 
 ```bash

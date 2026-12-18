@@ -206,6 +206,28 @@ class WaitAllTimeoutError(TaskSchedulerError):
         self.code = "WAIT_ALL_TIMEOUT"
 
 
+class WaitAnyTimeoutError(TaskSchedulerError):
+    """``wait_any`` 超过共享截止时间仍无终态任务（v1.12）。
+
+    Args:
+        timed_out: 仍未结束的 task_id 列表（输入顺序、去重）
+        timeout: 本次共享截止时间
+    """
+
+    def __init__(
+            self,
+            timed_out: list,
+            timeout: Optional[float],
+    ):
+        super().__init__(
+            f"wait_any timed out after {timeout}s; "
+            f"{len(timed_out)} task(s) still pending"
+        )
+        self.timed_out = timed_out
+        self.timeout = timeout
+        self.code = "WAIT_ANY_TIMEOUT"
+
+
 class ParentTaskNotFoundError(TaskSchedulerError):
     """依赖父任务不存在（v1.11）
 

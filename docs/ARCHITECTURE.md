@@ -246,6 +246,13 @@ graph LR
 
 跨节点等待：`LifecycleManager.wait_for_task` 采用“Future 通知 + 0.2s 时间片仓储回查”，远端节点写入的终态会被及时拾取，不会等满 `timeout`。
 
+多任务等待（v1.12）：`core/wait.py` 的 `wait_all_tasks` / `wait_any_task` 复用 `FutureManager`
+完成通知作为本地唤醒信号（`TaskFuture.add_done_listener`），并通过 `_ReadyNotifier`
+合并跨线程唤醒，避免逐任务切换事件循环与整批扫描。memory / sqlite 执行均在本实例内完成，
+不再按时间片整批回查仓储；仅在通知已触发但存储仍非终态时对个别任务退化回查。Redis 共享
+队列可能由其它进程完成任务，保留 0.05s 仓储回查兜底。`wait_all` 返回契约不变；`wait_any`
+返回首个终态任务结果视图，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）。
+
 ### 智能体嵌入上下文与运维入口（v1.10）
 
 | 能力 | 说明 |
@@ -450,6 +457,7 @@ result = pool.wait_for_result(task_id)
 | `wait_for_result(task_id, timeout=300)`                     | 同步等待任务完成           |
 | `wait_for_result_async(task_id, timeout)`                   | 异步等待任务完成           |
 | `wait_all(task_ids, timeout)`                               | 等待所有任务完成           |
+| `wait_any(task_ids, timeout)`                               | 等待首个终态任务，返回其视图（v1.12） |
 | `get_status(task_id)`                                       | 获取任务状态               |
 | `get_result(task_id)`                                       | 获取任务结果               |
 | `get_task(task_id)`                                         | 获取完整任务信息           |
@@ -492,6 +500,7 @@ result = pool.wait_for_result(task_id)
 | `resume_periodic(task_id)`                                   | 恢复周期任务        |
 | `get_periodic_tasks()`                                       | 获取所有周期任务    |
 | `wait_for_result(task_id, timeout)`                          | 等待任务完成        |
+| `wait_all(task_ids, timeout)` / `wait_any(task_ids, timeout)` | 转发 TaskPool 的多任务等待（v1.12） |
 | `get_status(task_id)`                                        | 获取任务状态        |
 | `get_result(task_id)`                                        | 获取任务结果        |
 | `cancel(task_id)`                                            | 取消任务            |

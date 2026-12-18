@@ -191,6 +191,10 @@ if __name__ == "__main__":
 | 08 | `08_periodic.py` | 周期任务管理 |
 | 09 | `09_retry_and_cancel.py` | 重试策略和取消 |
 | 10 | `10_task_query.py` | 状态查询和统计 |
+| 33 | `33_dependency_chain.py` | 单父依赖与任务链（v1.11） |
+| 34 | `34_retry_policy.py` | 重试策略（v1.11） |
+| 35 | `35_executor_routing.py` | 执行器路由配方（v1.12） |
+| 36 | `36_local_fan_in.py` | 进程内轻量 fan-in 配方（v1.12） |
 | 99 | `99_all_features.py` | 全功能演示 |
 
 ## 向用户询问

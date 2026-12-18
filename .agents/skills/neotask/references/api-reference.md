@@ -28,8 +28,10 @@ TaskPool(executor=None, config=None)
 |---|---|---|
 | `wait_for_result(task_id, timeout=300)` | `Any` | Block until task completes |
 | `wait_for_result_async(task_id, ...)` | `Any` | Async wait |
-| `wait_all(task_ids, timeout=300)` | `Dict[str, Any]` | Wait for all tasks |
-| `wait_all_async(task_ids, ...)` | `Dict[str, Any]` | Async wait all |
+| `wait_all(task_ids, timeout=None)` | `List[Dict \| None]` | Wait for all tasks (input order, shared deadline) |
+| `wait_all_async(task_ids, timeout=None)` | `List[Dict \| None]` | Async wait all |
+| `wait_any(task_ids, timeout=None)` | `Dict \| None` | First terminal task result view; `None` if empty/all missing; timeout raises `WaitAnyTimeoutError` (v1.12) |
+| `wait_any_async(task_ids, timeout=None)` | `Dict \| None` | Async wait any (v1.12) |
 
 ### Querying
 

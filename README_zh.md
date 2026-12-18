@@ -485,6 +485,32 @@ with TaskPool(step, TaskPoolConfig.memory()) as pool:
 
 可运行示例见 `examples/33_dependency_chain.py`、`34_retry_policy.py`。完整设计与契约见 [v1.11 计划](docs/neotask-v1.11-plan.md) 与 [执行契约](docs/neotask-execution-contract.md)。
 
+### 生产预设、事件驱动等待与扩展配方（v1.12）
+
+`TaskPoolConfig.production` / `SchedulerConfig.production` 提供显式的生产起点配置：
+
+```python
+from neotask import TaskPool, TaskPoolConfig
+
+config = TaskPoolConfig.production("sqlite", sqlite_path="tasks.db")
+# Redis 共享队列会自动设置 lock_type="redis"
+# redis_config = TaskPoolConfig.production("redis", redis_url="redis://127.0.0.1:6379/0")
+# 持久化事件默认关闭，需要时显式 durable_events=True
+
+with TaskPool(handler, config) as pool:
+    ids = [pool.submit({"job": i}) for i in range(3)]
+    first = pool.wait_any(ids, timeout=30)   # 首个终态任务的结果视图
+    views = pool.wait_all(ids, timeout=30)   # 与 v1.7 相同的契约与返回结构
+```
+
+- 预设仅接受 `sqlite` / `redis`（拒绝 memory）；`durable_events=True` 开启 `EventStoreConfig(enabled=True)` 并固定 `running_persist_delay=0`；其余字段保持既有默认，可用 `dataclasses.replace` 定制。
+- `wait_all` 本地由完成通知唤醒（memory / sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查兜底）；返回顺序、缺失 `null`、共享截止与超时语义不变。
+- `wait_any[_async]` 返回首个终态任务的结果视图（失败/取消同样视为终态并正常返回视图），缺失 ID 忽略，空输入或全部缺失返回 `None`，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
+- **配方而非核心**：执行器路由通过 `neotask.executors` 注册表与逐任务 `executor_options`（`examples/35_executor_routing.py`）；进程内轻量 fan-in 用 `wait_all` 后普通提交（`examples/36_local_fan_in.py`）。核心依赖仍为单父：不做通用事件聚合引擎，1.x 不做多父 fan-in。
+- SQLite 写路径剖析（[v1.12 报告](docs/neotask-v1.12-sqlite-write-profile.md)）：写路径约占墙钟 50%，B=16 合并事务模型预计提升 39%–41%；**v1.12 不实现** group commit，另立 C4b 实施计划评审。
+
+可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
+
 ### 可靠持久化事件（v1.6，默认关闭）
 
 开启事件存储后，生命周期事件与任务状态变更在同一事务内写入；消费者按持久化位点续读，投递失败按指数退避重试，最终进入消费者死信而不是被丢弃：

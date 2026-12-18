@@ -35,7 +35,6 @@ from neotask.common.exceptions import (
     ParentTaskNotSuccessError,
     UnknownGroupError,
     UnsupportedFeatureError,
-    WaitAllTimeoutError,
 )
 from neotask.common.logger import critical, debug, error, info, warning
 from neotask.core.dependency import (
@@ -46,6 +45,12 @@ from neotask.core.dispatcher import TaskDispatcher
 from neotask.core.explain import build_task_explanation
 from neotask.core.heartbeat import HeartbeatConfig, HeartbeatManager
 from neotask.core.lifecycle import TaskLifecycleManager
+from neotask.core.wait import (
+    WAIT_POLL_INTERVAL,
+    build_result_view,
+    wait_all_tasks,
+    wait_any_task,
+)
 from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
 from neotask.distributed.node import NodeManager
 from neotask.event.bus import EventBus, TaskEvent
@@ -1601,75 +1606,52 @@ class TaskPool:
             timeout: Optional[float] = None,
     ) -> List[Optional[Dict[str, Any]]]:
         """等待全部任务结束（异步）；语义同 :meth:`wait_all`。"""
-        if not task_ids:
-            return []
+        return await wait_all_tasks(
+            self._lifecycle,
+            task_ids,
+            timeout,
+            cross_process_poll_interval=self._wait_cross_process_interval(),
+        )
 
-        views: List[Optional[Dict[str, Any]]] = [None] * len(task_ids)
-        pending: Dict[str, List[int]] = {}
-        for index, task_id in enumerate(task_ids):
-            pending.setdefault(task_id, []).append(index)
+    def wait_any(
+            self,
+            task_ids: List[str],
+            timeout: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """等待任一任务结束（同步），返回第一个终态任务的结果视图。
 
-        loop = asyncio.get_running_loop()
-        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+        - 调用时已有多个终态任务：按输入顺序取第一个；并发完成先观察到者返回
+        - 不存在的任务忽略；空输入或全部不存在时立即返回 ``None``
+        - 超过共享截止 ``timeout`` 仍无终态任务时抛 :class:`WaitAnyTimeoutError`
+          （不取消任何任务）
+        """
+        return self._run_coroutine(self.wait_any_async(task_ids, timeout))
 
-        while pending:
-            pending_ids = list(pending)
-            fetched = await asyncio.gather(*(
-                self._lifecycle.get_task(task_id, refresh=True)
-                for task_id in pending_ids
-            ))
-            for task_id, task in zip(pending_ids, fetched):
-                indexes = pending.get(task_id)
-                if indexes is None:
-                    continue
-                if task is None:
-                    pending.pop(task_id)
-                    continue
-                if task.status.is_terminal():
-                    view = self._result_view(task)
-                    for index in indexes:
-                        views[index] = view
-                    pending.pop(task_id)
+    async def wait_any_async(
+            self,
+            task_ids: List[str],
+            timeout: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """等待任一任务结束（异步）；语义同 :meth:`wait_any`。"""
+        return await wait_any_task(
+            self._lifecycle,
+            task_ids,
+            timeout,
+            cross_process_poll_interval=self._wait_cross_process_interval(),
+        )
 
-            if not pending:
-                break
-
-            remaining = None if deadline is None else deadline - loop.time()
-            if remaining is not None and remaining <= 0:
-                raise WaitAllTimeoutError(
-                    results=list(views),
-                    timed_out=list(pending),
-                    timeout=timeout,
-                )
-            await asyncio.sleep(
-                0.05 if remaining is None else min(0.05, remaining)
-            )
-        return views
+    def _wait_cross_process_interval(self) -> Optional[float]:
+        """Redis 共享队列可能由其它进程完成任务，等待需保留仓储轮询兜底。"""
+        if self._config.storage_type == StorageType.REDIS:
+            return WAIT_POLL_INTERVAL
+        return None
 
     # ========== 任务查询 API ==========
 
     @staticmethod
     def _result_view(task: Task) -> Dict[str, Any]:
         """契约第 7 节结果视图（不含 data / priority / 重试策略等内部字段）"""
-        return {
-            "task_id": task.task_id,
-            "status": task.status.value,
-            "result": task.result,
-            "error": task.error,
-            "error_info": dict(task.error_info) if task.error_info else None,
-            "failure_reason": task.failure_reason,
-            "task_type": task.task_type,
-            "batch_id": task.batch_id,
-            "tags": list(task.tags or []),
-            "metadata": dict(task.metadata or {}),
-            "parent_task_id": task.parent_task_id,
-            "estimated_cost": task.estimated_cost,
-            "cost_tracking": task.cost_tracking,
-            "queue_wait_ms": task.queue_wait_ms,
-            "duration_ms": task.duration_ms,
-            "created_at": task.created_at.isoformat() if task.created_at else None,
-            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
-        }
+        return build_result_view(task)
 
     def get_status(self, task_id: str) -> Optional[str]:
         """获取任务状态（同步）"""

@@ -56,7 +56,8 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.8.0 | 执行扩展点与吞吐治理             | 已发布（2026-12-13）       |
 | v1.9.0 | 生产运维、调度增强与多进程部署   | 已发布（2026-12-14，见 v1.9 计划） |
 | v1.10.0 | 嵌入体验与本地运维              | 已发布（2026-12-16）       |
-| v1.11.0 | 单父任务依赖与执行策略          | 已实施（2026-12-16，C1–C8），待发布，见 v1.11 计划 |
+| v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
+| v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已实施（2026-12-18，C1–C6），待发布，见 v1.12 计划 |
 | v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 后移                     |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
@@ -936,6 +937,29 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 - `retry_policy`、`explain_task()`、PENDING 限定的 `update_priority`。
 - 命名统一为 **Task Dependency**，不叫 DAG；多父扇入、条件边、动态路由、跨节点依赖仍归 2.0 / 伴随包。
 
+## 七点六之三、v1.12.0 — 生产配置预设、事件驱动等待与扩展配方
+
+> 实施计划：[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
+
+**状态**：代码、示例、剖析报告与文档已实施（2026-12-18，C1–C6），待全量测试与发布验证。
+
+**目标**：在不扩展单节点执行面边界的前提下补齐生产嵌入体验与等待能力：
+
+- **生产预设**：`TaskPoolConfig.production` / `SchedulerConfig.production` 仅接受 sqlite / redis；
+  Redis 预设自动设置 `lock_type="redis"`；`durable_events` 可选开启持久化事件（默认关闭）；
+  其余字段保持既有默认，定制用 `dataclasses.replace`。
+- **等待增强**：`wait_all` 本地由 `FutureManager` 完成通知唤醒（memory / sqlite 不再整批轮询，
+  Redis 保留 0.05s 跨进程回查，契约语义不变）；新增 `wait_any[_async]` 与
+  `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）；`TaskScheduler` 转发 `wait_all` / `wait_any`。
+- **扩展配方（不进核心）**：执行器路由示例（`neotask.executors` 注册表 + `TaskExecutor`，按逐任务
+  `executor_options` 选择 inline/thread）；进程内轻量 fan-in 示例（`wait_all` 后普通提交，
+  明确非持久化、非多进程边界）。
+- **SQLite 写批处理先剖析后决策**：[neotask-v1.12-sqlite-write-profile.md](./neotask-v1.12-sqlite-write-profile.md)
+  显示默认场景写路径占比 50.02%–51.54%、B=16 预计吞吐提升 39.23%–40.70%，门槛通过；
+  v1.12 不改写路径，另立 C4b 实施计划评审。
+- **边界**：核心依赖仍单父；不做通用事件聚合引擎、核心多父 fan-in、核心逐任务执行器字段；
+  默认不启用持久化事件；不发布 Docker / Compose / Helm。
+
 ## 七点七、伴随组件 neotask-sandbox 1.0 — 沙箱资源核心（可选）
 
 **目标**：让宿主在处理模型生成代码或命令、第三方文件、外部工具输出等不可信内容时，
@@ -1128,9 +1152,9 @@ HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端�
 ## 九、文档同步要求
 
 - 线协议变更先改 [neotask-execution-contract.md](./neotask-execution-contract.md)，再改实现。
-- 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.7.0 已发布；v1.7.1 为
-  分布式锁可靠性加固；v1.8 为执行扩展点与吞吐治理；v1.9 为生产运维、调度增强与多进程部署；
-  v2.0 为 NeoFlow 执行面接入；沙箱为可选伴随组件 `neotask-sandbox`，独立版本）。
+- 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.11.0 已发布；v1.12 为生产预设、
+  事件驱动等待与扩展配方；v2.0 为 NeoFlow 执行面接入；沙箱为可选伴随组件 `neotask-sandbox`，
+  独立版本）。
 - 每个发布版本同步 `examples/readme.txt` 索引与 CHANGELOG（由 release-please 生成）。
 
 ---
@@ -1208,6 +1232,10 @@ HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端�
 
 - 系统内部优先级（保留、不对用户开放）、可观测性与运维收尾、单机多进程部署；
   三者分别验收，仍限定单节点边界。
+
+**v1.12 生产预设、事件驱动等待与扩展配方（已实施 2026-12-18）**：
+
+- C1–C6 已实现并验证；C4 剖析门槛通过，SQLite group commit 另立 C4b 实施计划评审。
 
 **可选伴随组件 neotask-sandbox（按需启动）**：
 

@@ -9,7 +9,7 @@ description: 轻量级 Python 异步任务队列管理器 — 帮助用户编写
 
 NeoTask 是一个纯 Python 实现的轻量级异步任务队列调度系统。无需部署 Redis/PostgreSQL 等外部服务（基础依赖仅 aiosqlite、croniter），最低支持 Python 3.10。适用于 AI 生成任务、文件处理、定时报表、延迟通知等场景。
 
-**版本**: 1.11.0 | **作者**: neopen | **许可证**: Apache-2.0
+**版本**: 1.12.0 | **作者**: neopen | **许可证**: Apache-2.0
 
 ## 核心入口
 
@@ -206,6 +206,27 @@ with TaskPool(stage, TaskPoolConfig.memory()) as pool:
 - `RetryPolicy(max_retries, delay, backoff, max_delay)`：`fixed` = delay，`linear` = delay * attempt（默认，兼容旧行为），`exponential` = delay * 2^(attempt-1)，全部受 `max_delay` 封顶；无 jitter；与显式 `max_retries`/`retry_delay` 冲突抛 `InvalidTaskFieldError`。
 - 单父、线性、同存储：单机多进程 Redis 可用，不保证跨主机；Memory 仅进程内，SQLite 单写入者；不是 DAG。延迟/周期入口不接受依赖与 `retry_policy`，周期任务实例不可作为依赖父。
 - 阻塞子任务仍计入 `PENDING`，用 `explain_task(task_id)["dependency"]["blocked"]` 判断。
+
+### 生产预设与等待（v1.12）
+
+```python
+from neotask import TaskPool, TaskPoolConfig, SchedulerConfig
+
+config = TaskPoolConfig.production("sqlite", sqlite_path="data/tasks.db")
+# Redis 预设自动 lock_type="redis"；持久化事件需显式 durable_events=True
+# redis_cfg = TaskPoolConfig.production("redis", redis_url="redis://127.0.0.1:6379/0")
+# scheduler_config = SchedulerConfig.production("sqlite", sqlite_path="data/tasks.db")
+
+with TaskPool(handler, config) as pool:
+    ids = [pool.submit({"job": i}) for i in range(3)]
+    first = pool.wait_any(ids, timeout=30)   # 首个终态任务的结果视图，空/全缺失为 None
+    views = pool.wait_all(ids, timeout=30)   # 与 v1.7 契约一致
+```
+
+- `production` 仅接受 `sqlite` / `redis`（拒绝 memory）；`durable_events=True` 开启持久化事件并固定 `running_persist_delay=0`；其余字段保持默认，用 `dataclasses.replace` 定制。
+- `wait_all` 本地由完成通知唤醒（memory/sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查），返回结构与超时语义不变。
+- `wait_any[_async]`：返回首个终态任务的结果视图（失败/取消同样正常返回视图）；缺失忽略、空/全缺失返回 `None`；超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
+- 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
 
 ### 统计与监控
 
@@ -616,6 +637,7 @@ server.stop()
 - 超时范围：1-3600 秒
 - 优先级范围：0-3（0 最高，3 最低；v1.9 系统保留带不对用户开放）
 - 任务依赖：单父、线性、同存储；不提供多父扇入 / 条件边 / 跨节点 DAG
+- 多任务等待：`wait_all` / `wait_any` 仅等待终态；`wait_any` 超时抛 `WaitAnyTimeoutError` 且不取消任务；不做通用事件聚合引擎
 - 最大延迟：30 天
 
 ## 向用户询问

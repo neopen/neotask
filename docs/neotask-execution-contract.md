@@ -36,6 +36,8 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 任务查询、批量清理与并行等待（第 7.1 / 7.2 节，v1.7）
 - 首个完成等待 `wait_any`（第 7.5 节，v1.12）
 - 逐任务执行策略覆盖与结构化错误（第 9 节，v1.7）
+- 规划中（v1.13 草案，未冻结）：流式结果回收（拟第 7.6 节）、成本/Token 预算护栏、
+  重试分类与智能体实践；以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 评审结论为准
 
 **不属于契约（可自由调整）**
 
@@ -344,6 +346,10 @@ exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延
   子类，`code="WAIT_ANY_TIMEOUT"`），携带 `timed_out`（仍未结束且存在的唯一 ID，输入
   顺序）与 `timeout`；不取消任何任务。同步与异步入口语义一致。
 - 实现与 7.1 一致：本地由完成通知唤醒，Redis 保留仓储回查兜底；等待期间不修改任务状态。
+
+> v1.13 规划草案（未冻结）：拟新增 7.6 流式结果回收 `iter_results` / `as_completed`、
+> 任务级预算字段与 `BUDGET_EXCEEDED`、`NON_RETRYABLE_ERROR` 与可重试业务失败。超时异常、
+> 错误码与字段细节待计划 D1–D6 评审收口后写入本节，未冻结前不进入实现。
 
 ---
 
@@ -808,6 +814,8 @@ terminal commit → outbox → publish → target ack → mark acked
 - `retryable` 与错误码解耦：`HANDLER_ERROR` / `EXECUTOR_ERROR` 为 `true`，
   `TASK_TIMEOUT` / `WAITING_TIMEOUT` / `BUSINESS_FAILURE` 为 `false`。
 - 错误码是稳定枚举，新增只追加；`error` / `failure_reason` 文本可本地化，错误码不可。
+- v1.13 规划草案拟追加 `BUDGET_EXCEEDED`（预算越界）与 `NON_RETRYABLE_ERROR`（不可重试异常）；
+  流式等待超时错误码（D1）与重试分类细节待评审，未冻结前不在本表生效。
 
 ## 14. 实现检查清单
 

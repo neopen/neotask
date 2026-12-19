@@ -228,6 +228,17 @@ with TaskPool(handler, config) as pool:
 - `wait_any[_async]`：返回首个终态任务的结果视图（失败/取消同样正常返回视图）；缺失忽略、空/全缺失返回 `None`；超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
 - 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
 
+### 规划中（v1.13 草案，未实现）
+
+规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下 API 均不可用：
+
+- 流式回收 `iter_results[_async]` / `as_completed`（复用本地完成通知，Redis 保留 0.05s 回查兜底）；
+- 任务级预算护栏 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结（协作式，不打断在途调用）；
+- 重试分类 `NonRetryableError` 与 `report_failure(..., retryable=...)`；
+- 智能体实践文档与示例 37–39。
+
+当前请继续使用 `wait_all` / `wait_any` 与 `report_failure` 的既有能力，不要生成上述未实现 API 的代码。
+
 ### 统计与监控
 
 ```python

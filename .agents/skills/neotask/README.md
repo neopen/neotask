@@ -16,6 +16,10 @@ Helps Claude write, explain, and debug code that uses the `neotask` library. Cov
 - Production config presets (`TaskPoolConfig.production` / `SchedulerConfig.production`),
   event-driven `wait_all` + `wait_any`, and executor-routing / process-local fan-in recipes (v1.12)
 
+**Planned (v1.13 draft, not implemented)**: streaming results (`iter_results` / `as_completed`),
+per-task budget guard, retry classification and agent practice examples — see
+`docs/neotask-v1.13-plan.md`; APIs are not available until the plan is reviewed and implemented.
+
 ## When this skill triggers
 
 Invoke when the user is working with `neotask` code and needs help with:

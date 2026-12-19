@@ -527,6 +527,16 @@ with TaskPool(handler, config) as pool:
 
 Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See the [v1.12 plan](docs/neotask-v1.12-plan.md).
 
+### Planned: Streaming, Budget Guard, Retry Classification & Agent Practices (v1.13 draft)
+
+> Planning draft only (2026-12-19) — not implemented and no API is frozen yet; starts after v1.12.0 is released. See the [v1.13 plan](docs/neotask-v1.13-plan.md).
+
+- **Streaming results**: `iter_results[_async]` / `as_completed` sharing the v1.12 completion-notification fast path, plus an internal `get_many` repository batch read for Redis/SQLite wait fallbacks; `wait_all` / `wait_any` contracts stay unchanged.
+- **Budget guard (opt-in)**: per-task `max_cost` / `max_tokens`; exceeding the cap fails the task with `BUDGET_EXCEEDED` without retries. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
+- **Retry classification**: `NonRetryableError` and `report_failure(..., retryable=...)` to choose between the retry chain and immediate final failure.
+- **Agent practices**: streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation in `agent-embedding.md`, plus examples 37–39.
+- Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
+
 ### Reliable Durable Events (v1.6, opt-in)
 
 Enable the event store to persist lifecycle events in the same transaction as state changes. Consumers resume from persisted offsets; failed deliveries are retried with backoff and finally parked in per-consumer dead letters instead of being dropped:

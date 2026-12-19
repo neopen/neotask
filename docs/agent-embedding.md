@@ -1,7 +1,8 @@
 # NeoTask 智能体嵌入指南（v1.12）
 
 NeoTask 是嵌入宿主进程的执行 SDK，不是独立服务。本文面向智能体/工作流宿主，说明
-v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方。
+v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方；
+v1.13 草案规划见 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)（尚未实现）。
 
 > NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；容器化由宿主应用自行完成。
 > 跨节点聚合 UI、分布式令牌桶与完整 DAG 仍归 2.0 或可选伴随包。
@@ -336,3 +337,16 @@ scheduler_config = SchedulerConfig.production(
 - `durable_events=True` 开启 `EventStoreConfig(enabled=True)` 并固定 `running_persist_delay=0`；默认 `False` 保持持久化事件关闭（SQLite 下开启会明显增加写入成本）。
 - `node_id` 仅 `TaskPoolConfig.production` 支持，未传沿用 `hostname-pid` 自动派生。
 - 预设是显式起点：指标、健康检查、终态清理、死信、回收器、检查点、启动恢复等默认均保持开启；定制用 `dataclasses.replace(config, ...)` 或赋值。字段快照与校验见 `tests/unit/test_production_preset.py`。
+
+## 15. 规划中：智能体执行闭环（v1.13 草案，未实现）
+
+以下能力尚在评审，当前版本不可用，细节以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 为准：
+
+- **流式回收**：`iter_results[_async]` / `as_completed` 按完成顺序逐条产出结果视图，
+  复用本地完成通知快路径；`wait_all` / `wait_any` 保持不变。
+- **预算护栏**：任务级可选 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结；
+  协作式判定，不强制中断在途模型调用。
+- **重试分类**：`NonRetryableError` 与 `report_failure(..., retryable=...)`，让宿主按错误
+  类别选择重试或立即终态。
+- **实践章节与示例**：流式消费、预算、重试分类、产物引用、取消边界、追踪透传六类实践
+  以及 `examples/37`–`39` 将在实施时补齐。

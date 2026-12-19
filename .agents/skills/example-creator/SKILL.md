@@ -197,6 +197,10 @@ if __name__ == "__main__":
 | 36 | `36_local_fan_in.py` | 进程内轻量 fan-in 配方（v1.12） |
 | 99 | `99_all_features.py` | 全功能演示 |
 
+> 规划中（v1.13 草案，未创建）：`37_streaming_results.py`（流式回收）、
+> `38_budget_guard.py`（预算护栏）、`39_retry_classification.py`（重试分类）；
+> 详见 `docs/neotask-v1.13-plan.md`，实施前不要创建或索引这些文件。
+
 ## 向用户询问
 
 创建新示例前确认：

@@ -253,6 +253,11 @@ graph LR
 队列可能由其它进程完成任务，保留 0.05s 仓储回查兜底。`wait_all` 返回契约不变；`wait_any`
 返回首个终态任务结果视图，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）。
 
+规划中（v1.13 草案，未实现）：在 `core/wait.py` 上追加流式 `iter_results` / `as_completed`，
+仓储新增可选内部批量读取 `get_many`；另规划任务级 `max_cost` / `max_tokens` 预算护栏、
+`NonRetryableError` 与可重试 `report_failure`。详见
+[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)，评审前不改变现有接口。
+
 ### 智能体嵌入上下文与运维入口（v1.10）
 
 | 能力 | 说明 |
@@ -756,6 +761,7 @@ timeline
 | Web UI 监控面板（可选 extra） | ✅ 已交付 | `web/` |
 | 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已交付（v1.3） | `core/signal.py`、`core/lifecycle.py` |
 | 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
+| 流式结果回收 / 预算护栏 / 重试分类 | 🚧 规划草案（v1.13，待评审） | 见 `neotask-v1.13-plan.md` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 
 ------

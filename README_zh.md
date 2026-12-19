@@ -511,6 +511,16 @@ with TaskPool(handler, config) as pool:
 
 可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
 
+### 规划中：流式回收、预算护栏、重试分类与智能体实践（v1.13 草案）
+
+> 目前仅为规划草案（2026-12-19），未实现、未冻结 API；需在 v1.12.0 发布收口后开工。详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
+
+- **流式结果回收**：`iter_results[_async]` / `as_completed` 复用 v1.12 完成通知快路径，仓储新增内部批量读取 `get_many` 降低 Redis/SQLite 等待回查往返；`wait_all` / `wait_any` 契约不变。
+- **预算护栏（可选开启）**：任务级 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结任务；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
+- **重试分类**：新增 `NonRetryableError` 与 `report_failure(..., retryable=...)`，区分可重试与不可重试失败，复用既有重试/死信链路。
+- **智能体实践**：`agent-embedding.md` 补充流式消费、预算、重试分类、产物引用、取消边界与追踪透传，并新增示例 37–39。
+- 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
+
 ### 可靠持久化事件（v1.6，默认关闭）
 
 开启事件存储后，生命周期事件与任务状态变更在同一事务内写入；消费者按持久化位点续读，投递失败按指数退避重试，最终进入消费者死信而不是被丢弃：

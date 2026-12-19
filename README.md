@@ -527,10 +527,10 @@ with TaskPool(handler, config) as pool:
 
 Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See the [v1.12 plan](docs/neotask-v1.12-plan.md).
 
-### Streaming Results & Budget Guard (v1.13 C1–C2) & Planned Retry Classification (C3–C4 draft)
+### Streaming Results, Budget Guard & Retry Classification (v1.13 C1–C3) & Planned Agent Practices (C4 draft)
 
-> Streaming results (`iter_results_async` / `as_completed`) and the budget guard (`max_cost` / `max_tokens`) are implemented (v1.13 C1–C2, 2026-12-19).
-> Retry classification and agent practices/examples 37–39 are still planning drafts with no frozen API; see the [v1.13 plan](docs/neotask-v1.13-plan.md).
+> Streaming results (`iter_results_async` / `as_completed`), the budget guard (`max_cost` / `max_tokens`) and retry classification (`NonRetryableError` / `report_failure(..., retryable=True)`) are implemented (v1.13 C1–C3, 2026-12-19).
+> Agent practices/examples 37–39 are still a planning draft; see the [v1.13 plan](docs/neotask-v1.13-plan.md).
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # sync iterator (external threads)
@@ -542,7 +542,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # async generator
 - **Streaming results**: `iter_results_async(task_ids, timeout=None)` (async generator; `TaskPool`, `TaskScheduler`, `TaskEngine`) and `as_completed(task_ids, timeout=None)` (sync iterator; `TaskPool`, `TaskScheduler`; raises `RuntimeError` inside the pool event-loop thread). Dedupe preserving input order, ignore missing IDs, end immediately on empty/all-missing input; already-terminal tasks yield first in input order, then the rest in completion order; failed/cancelled also yield views. Shared deadline timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`, fields `completed` / `timed_out` / `timeout`) without cancelling tasks; closing an early-exited stream releases all completion listeners. Shares the v1.12 completion-notification fast path; Redis keeps the 0.05s cross-process fallback backed by an internal `get_many` repository batch read (memory direct, SQLite chunked `IN`, Redis chunked `MGET`, batch size 500; not public API). `wait_all` / `wait_any` contracts stay unchanged.
 - **Budget guard (opt-in, C2 implemented)**: per-task `max_cost` / `max_tokens`, validated on submit and persisted (rejects bool, negative values, NaN/Inf and wrong types with `InvalidTaskFieldError`; old SQLite databases add the columns automatically). Evaluated at the single `TaskLifecycleManager.apply_cost` point with a strict `>` comparison (equal to the cap does not trigger); exceeding it fails the task with `FAILED` + `BUDGET_EXCEEDED` (`retryable=false`, `failure_reason="budget_exceeded"`), keeps accumulated cost, and skips auto-retries and dead letters. Cost reports to terminal tasks append cost without changing state/errors. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
 - **Budget helpers (C2 implemented)**: inside a handler, `neotask.remaining_budget()` returns a read-only snapshot (async / thread; `None` without a budget or outside execution context; process executors report via `pool.report_cost`, which triggers the same check). `explain_task` adds an optional `budget` section only when a budget cap is configured, keeping `schema_version: 1`; result views add no budget fields.
-- **Retry classification (C3 draft)**: `NonRetryableError` and `report_failure(..., retryable=...)` to choose between the retry chain and immediate final failure.
+- **Retry classification (C3 implemented)**: raising `NonRetryableError` from a handler finalizes the task as `FAILED` (`error_info.code="NON_RETRYABLE_ERROR"`, `retryable=false`, `failure_reason=null`) with no retry, no dead letter and unchanged `retry_count`. `neotask.report_failure(reason, detail="", *, retryable=False)` keeps its default behavior; `retryable=True` enters the existing auto-retry/backoff chain with `error_info.code="BUSINESS_FAILURE"` / `retryable=true` and preserved `failure_reason`, moves to the existing dead letter on exhaustion, and clears `failure_reason` on a successful retry. `pool.report_failure[_async]` remains direct-failure only (no `retryable` parameter, since the parent process cannot guarantee executor state or lock semantics). `explain_task` adds a deterministic `NON_RETRYABLE_ERROR` suggestion and the HelpenX contract maps it to `PERMANENT / retryable=false`.
 - **Agent practices (C4 draft)**: streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation in `agent-embedding.md`, plus examples 37–39.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
 
@@ -638,7 +638,8 @@ How the numbers are measured:
 | `pool.get_status(task_id)`                                   | Get status                                                   |
 | `pool.cancel(task_id)`                                       | Cancel task                                                  |
 | `pool.task_exists(task_id)`                                  | Check whether a task id is taken (idempotent resubmit)       |
-| `pool.report_failure(task_id, reason, detail="")`            | Fail a running task with a business reason (skips auto-retry) |
+| `pool.report_failure(task_id, reason, detail="")`            | Fail a running task with a business reason (skips auto-retry; no `retryable` parameter) |
+| `neotask.report_failure(reason, detail="", *, retryable=False)` / `neotask.NonRetryableError` | v1.13 C3 handler-side failure classification: default direct failure; `retryable=True` uses the retry/dead-letter chain; raising `NonRetryableError` skips retries and dead letters (`NON_RETRYABLE_ERROR`) |
 | `pool.submit(data, parent_task_id=parent_id)`                | Submit a child task associated with a parent                 |
 | `pool.get_children(task_id)` / `pool.get_parent(task_id)`    | Query the parent-child relation                              |
 | `pool.report_cost(task_id, tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | Add cost usage to a task and emit `task.cost_reported` |
@@ -724,6 +725,16 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   the `task.failed` event. From outside the executor use
   `pool.report_failure(task_id, reason)`, which only accepts a running task.
   Raising an exception keeps the existing retry + dead-letter behaviour.
+- **Retry classification (v1.13 C3)**: three failure modes — ordinary
+  exceptions retry until exhaustion and then move to the dead letter;
+  `raise NonRetryableError("...")` finalizes the task as `FAILED`
+  (`error_info.code="NON_RETRYABLE_ERROR"`, `retryable=false`, no retry, no dead
+  letter, unchanged `retry_count`), suitable for validation or content-policy
+  rejections; `neotask.report_failure(reason, detail="", retryable=True)` enters
+  the existing retry/dead-letter chain (`error_info.code="BUSINESS_FAILURE"`,
+  `retryable=true`, `failure_reason` preserved), suitable for transient
+  upstream business failures such as 429/5xx. A successful retry clears
+  `failure_reason`; `pool.report_failure[_async]` does not accept `retryable`.
 - **Event keys**: lifecycle event types are namespaced as `task.created` /
   `task.started` / `task.completed` / `task.failed` / `task.cancelled` / `task.retry`
   (not bare `created`). Prefer the `pool.on_completed(...)` helpers, or subscribe

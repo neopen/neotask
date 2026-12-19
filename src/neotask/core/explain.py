@@ -178,6 +178,11 @@ def _build_suggestions(
             "task exceeded its budget limit; raise max_cost/max_tokens or "
             "reduce usage before retrying manually"
         )
+    elif code == TaskErrorCode.NON_RETRYABLE_ERROR:
+        suggestions.append(
+            "task failed with a non-retryable error; fix the input or cause "
+            "before resubmitting"
+        )
 
     if task.status == TaskStatus.FAILED or task.status == TaskStatus.CANCELLED:
         if last_error["retryable"] and retry["next_delay"] is None:
@@ -196,6 +201,7 @@ def _build_suggestions(
                 TaskErrorCode.PARENT_RESULT_INVALID,
                 TaskErrorCode.WAITING_TIMEOUT,
                 TaskErrorCode.BUDGET_EXCEEDED,
+                TaskErrorCode.NON_RETRYABLE_ERROR,
             )
         ):
             suggestions.append(

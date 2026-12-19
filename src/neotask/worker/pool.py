@@ -22,6 +22,7 @@ from neotask.common.error_codes import (
     TaskErrorCode,
     build_error_info,
 )
+from neotask.common.exceptions import NonRetryableError
 from neotask.common.logger import debug, error, is_debug_enabled, warning
 from neotask.core.budget import (
     build_budget_snapshot,
@@ -673,12 +674,28 @@ class WorkerPool:
                     )
 
                     if recorder.triggered:
-                        # 业务级失败：按登记原因收尾，不进入自动重试链路
-                        await self._fail_business(
-                            task_id, recorder, worker_id,
-                            cost_recorder.payload() or None,
-                            lock_fence=lock_fence,
-                        )
+                        if recorder.retryable:
+                            # 可重试业务失败：复用系统自动重试与死信链路
+                            await self._handle_task_failure(
+                                task_id,
+                                recorder.message,
+                                current_retry,
+                                worker_id,
+                                cost_recorder.payload() or None,
+                                error_info=build_error_info(
+                                    TaskErrorCode.BUSINESS_FAILURE,
+                                    retryable=True,
+                                ),
+                                failure_reason=recorder.reason,
+                                lock_fence=lock_fence,
+                            )
+                        else:
+                            # 业务级失败：按登记原因收尾，不进入自动重试链路
+                            await self._fail_business(
+                                task_id, recorder, worker_id,
+                                cost_recorder.payload() or None,
+                                lock_fence=lock_fence,
+                            )
                         return
 
                     cost = cost_recorder.payload() or None
@@ -773,6 +790,15 @@ class WorkerPool:
                         lock_fence=lock_fence,
                         requeue_priority=SystemPriority.TIMEOUT,
                         requeue_source=RequeueSource.TIMEOUT,
+                    )
+
+                except NonRetryableError as e:
+                    await self._fail_non_retryable(
+                        task_id,
+                        e,
+                        worker_id,
+                        cost_recorder.payload() or None,
+                        lock_fence=lock_fence,
                     )
 
                 except Exception as e:
@@ -883,6 +909,43 @@ class WorkerPool:
         except Exception as save_err:
             warning(
                 f"Failed to persist business failure for task {task_id} "
+                f"(storage closing?): {save_err}"
+            )
+        if failed:
+            self._worker_stats[worker_id].failed_tasks += 1
+
+    async def _fail_non_retryable(
+            self,
+            task_id: str,
+            exc: NonRetryableError,
+            worker_id: int,
+            cost: Optional[Dict[str, Any]] = None,
+            lock_fence: Optional[int] = None,
+    ) -> None:
+        """``NonRetryableError`` 直接终结：不重试、不进死信、不消耗重试计数。"""
+        error_msg = str(exc)
+        error(f"Task {task_id} failed with non-retryable error: {error_msg}")
+        cost_applied = await self._persist_cost(
+            task_id, cost, lock_fence=lock_fence
+        )
+        failed = False
+        try:
+            failed = await self._lifecycle.fail_task(
+                task_id,
+                error_msg,
+                cost=cost,
+                cost_applied=cost_applied,
+                error_info=build_error_info(
+                    TaskErrorCode.NON_RETRYABLE_ERROR,
+                    exception=exc,
+                    retryable=False,
+                    max_traceback_bytes=self._error_traceback_max_bytes,
+                ),
+                lock_fence=lock_fence,
+            )
+        except Exception as save_err:
+            warning(
+                f"Failed to persist non-retryable failure for task {task_id} "
                 f"(storage closing?): {save_err}"
             )
         if failed:

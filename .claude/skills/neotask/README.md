@@ -19,10 +19,11 @@ Helps Claude write, explain, and debug code that uses the `neotask` library. Cov
   batch reads (v1.13 C1)
 - Per-task budget guard (`max_cost` / `max_tokens`), `BUDGET_EXCEEDED`,
   `explain_task` budget section and `remaining_budget()` (v1.13 C2)
+- Retry classification: `NonRetryableError` (`NON_RETRYABLE_ERROR`), `report_failure(..., retryable=True)`
+  with `BUSINESS_FAILURE` retry/dead-letter chain and `explain_task` suggestion (v1.13 C3)
 
-**Planned (v1.13 C3–C4 draft, not implemented)**: retry classification and agent practice
-examples — see `docs/neotask-v1.13-plan.md`; these APIs are not available until the plan is
-reviewed and implemented.
+**Planned (v1.13 C4 draft, not implemented)**: agent practice docs and examples 37–39 — see
+`docs/neotask-v1.13-plan.md`; these are not available until implemented.
 
 ## When this skill triggers
 

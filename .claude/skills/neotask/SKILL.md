@@ -239,16 +239,28 @@ async def call_model(data):
 
 pool.submit({"prompt": "..."}, max_cost=0.5, max_tokens=10_000)
 ```
+- 重试分类（v1.13 C3）：异常分三档——普通异常按 `HANDLER_ERROR`（`retryable=true`）走自动重试直到耗尽进死信；执行体抛 `NonRetryableError` 直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=None`，不重试、不进死信、`retry_count` 不变）；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变（`BUSINESS_FAILURE`、`retryable=false`、零重试零死信），`retryable=True` 时进入既有自动重试/退避与死信链路并保留 `failure_reason`（重试成功清除）。`pool.report_failure[_async]` / `TaskScheduler.report_failure[_async]` 不提供 `retryable` 参数（仅直接终态）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
+
+```python
+from neotask import NonRetryableError, report_failure
+
+async def call_model(data):
+    if not data.get("prompt"):
+        raise NonRetryableError("invalid prompt")
+    if data.get("upstream_busy"):
+        report_failure("upstream_busy", "429", retryable=True)
+        return {"retried": True}
+    return {"ok": True}
+```
 - 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
 
-### 规划中（v1.13 C3–C4 草案，未实现）
+### 规划中（v1.13 C4 草案，未实现）
 
-流式回收（C1）与预算护栏（C2）已可用，见上文“生产预设与等待（v1.12）”的对应条目。规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下 API 均不可用：
+流式回收（C1）、预算护栏（C2）与重试分类（C3）已可用，见上文“生产预设与等待（v1.12）”的对应条目。规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下内容尚未创建：
 
-- 重试分类 `NonRetryableError` 与 `report_failure(..., retryable=...)`；
-- 智能体实践文档与示例 37–39。
+- 智能体实践文档与示例 37–39（分别对应已实现的 C1/C2/C3 能力）。
 
-当前请使用已有的 `wait_all` / `wait_any` / `iter_results_async` / `as_completed`、`max_cost` / `max_tokens`、`remaining_budget()` 与 `report_failure` 既有能力，不要生成上述未实现 API 的代码。
+当前请使用已有的 `wait_all` / `wait_any` / `iter_results_async` / `as_completed`、`max_cost` / `max_tokens`、`remaining_budget()`、`NonRetryableError` 与 `report_failure(..., retryable=...)` 能力，不要生成尚未创建的示例文件。
 
 ### 统计与监控
 

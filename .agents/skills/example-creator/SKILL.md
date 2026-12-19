@@ -198,8 +198,8 @@ if __name__ == "__main__":
 | 99 | `99_all_features.py` | 全功能演示 |
 
 > 未创建：`37_streaming_results.py`（流式回收）、`38_budget_guard.py`（预算护栏）、
-> `39_retry_classification.py`（重试分类）。C1 流式回收与 C2 预算护栏已实现，C3 重试分类
-> 仍为草案；37–39 示例按计划在 C4 补齐，创建前先确认 `docs/neotask-v1.13-plan.md` 状态。
+> `39_retry_classification.py`（重试分类）。C1 流式回收、C2 预算护栏与 C3 重试分类已实现，
+> C4 智能体实践与示例尚未实施；37–39 示例按计划在 C4 补齐，创建前先确认 `docs/neotask-v1.13-plan.md` 状态。
 
 ## 向用户询问
 

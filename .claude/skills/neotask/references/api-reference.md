@@ -43,7 +43,7 @@ TaskPool(executor=None, config=None)
 | `get_result(task_id)` | `Dict \| None` | Full result dict |
 | `get_task(task_id)` | `Dict \| None` | Full task info |
 | `task_exists(task_id)` | `bool` | Check existence |
-| `explain_task(task_id)` | `Dict \| None` | Read-only explanation (schema v1; includes optional `budget` when a cap is configured, v1.13 C2) |
+| `explain_task(task_id)` | `Dict \| None` | Read-only explanation (schema v1; includes optional `budget` when a cap is configured, v1.13 C2; deterministic `NON_RETRYABLE_ERROR` suggestion, v1.13 C3) |
 
 ### Cost & Budget
 
@@ -58,6 +58,16 @@ TaskPool(executor=None, config=None)
 - `max_cost` (non-negative finite number) and `max_tokens` (non-negative int, cumulative `tokens_in + tokens_out`) are optional per-task caps; invalid values (bool, negative, NaN/Inf, wrong type) raise `InvalidTaskFieldError`.
 - Exceeding a cap (strict `>`) finalizes over-budget non-terminal tasks as `FAILED` with `error_info.code="BUDGET_EXCEEDED"`, `retryable=False`, `failure_reason="budget_exceeded"`; accumulated cost is kept, with no auto-retry and no dead letter. Terminal tasks only append cost and keep state / errors unchanged.
 - Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight calls. Process executors report via `pool.report_cost`, which goes through the same check. `submit_many` / `submit_chain` / `create_pending_task` and `TaskScheduler` submit entries also accept the budget fields.
+
+### Failures & Retries
+
+| Method / exception | Returns | Description |
+|---|---|---|
+| `pool.report_failure(task_id, reason, detail="")` / `report_failure_async(...)` | `bool` | Finalize a `RUNNING` task with a business reason (direct failure, no auto-retry, no dead letter; no `retryable` parameter) |
+| `neotask.report_failure(reason, detail="", *, retryable=False)` | `bool` | Handler-side failure registration: default direct failure (`error_info.code="BUSINESS_FAILURE"`, `retryable=False`, no retry/dead letter); `retryable=True` enters the existing retry/backoff chain and dead letter on exhaustion with `BUSINESS_FAILURE` / `retryable=True` and preserved `failure_reason` (v1.13 C3) |
+| `neotask.NonRetryableError` | `Exception` subclass | Raise from a handler to finalize directly with `error_info.code="NON_RETRYABLE_ERROR"`, `retryable=False`, `failure_reason=None`, unchanged `retry_count`, no retry and no dead letter (v1.13 C3) |
+
+- Retry classification: ordinary exceptions retry (`HANDLER_ERROR`, `retryable=True`); `NonRetryableError` skips retries and dead letters; `report_failure(..., retryable=True)` reuses the retry/dead-letter chain while keeping `BUSINESS_FAILURE`. A successful retry clears `failure_reason`. Process executors cannot see the failure ContextVar, so the parent process uses `pool.report_failure` (direct failure only).
 
 ### Management
 
@@ -129,7 +139,7 @@ TaskScheduler(executor=None, config=None)
 
 ### Delegated Methods (to TaskPool)
 
-`submit`, `wait_for_result`, `wait_all`, `wait_any`, `iter_results_async`, `as_completed`, `get_status`, `get_result`, `get_task`, `cancel`, `delete`, `retry`, `get_stats`, `pause`, `resume`, `clear_queue`, `on_created`, `on_started`, `on_completed`, `on_failed`, `on_cancelled`, `report_cost`, `get_cost_summary`, `explain_task`
+`submit`, `wait_for_result`, `wait_all`, `wait_any`, `iter_results_async`, `as_completed`, `get_status`, `get_result`, `get_task`, `cancel`, `delete`, `retry`, `get_stats`, `pause`, `resume`, `clear_queue`, `on_created`, `on_started`, `on_completed`, `on_failed`, `on_cancelled`, `report_failure`, `report_cost`, `get_cost_summary`, `explain_task`
 
 ---
 

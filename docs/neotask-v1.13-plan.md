@@ -1,6 +1,6 @@
 # NeoTask v1.13.0 实施计划（流式回收、预算护栏、重试分类与智能体实践）
 
-> 状态：部分实施（C1–C2 已完成，C3–C4 待评审）
+> 状态：部分实施（C1–C3 已完成，C4 待评审）
 > 版本归属：v1.13.0（minor）
 > 前置版本：v1.12.0（已发布；dev 基线 `e4ce4f4` 及其后合并）
 > 范围来源：用户 2026-12-19 要求评估“完善 1.12 或新增 1.13，为智能体、NeoFlow 等应用提供轻量、便捷且全面的 AI 场景基础服务”，并确认“根据建议执行”
@@ -19,7 +19,7 @@
 
 - C1 已完成（2026-12-19）：`TaskRepository.get_many` 三后端与默认回退、`TaskLifecycleManager.get_many` 接入等待回查；`iter_results_async` / `as_completed`、`WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）；D1/D2/D6 按推荐落地；测试 `test_storage_get_many.py`、`test_wait_stream.py`；契约 7.6 与文档入口已同步
 - C2 已完成（2026-12-19）：任务级 `max_cost` / `max_tokens` 字段与校验、Memory/SQLite/Redis 持久化与 SQLite 老库自动补列；`TaskLifecycleManager.apply_cost` 单点强制执行（严格大于，越界 `FAILED` / `BUDGET_EXCEEDED` / `failure_reason="budget_exceeded"` / `retryable=False`，不重试、不进死信，保留成本，终态仅追加）；Worker 成功/失败/重试/取消统一经 `_persist_cost` 落库，进程执行器 `pool.report_cost` 同样生效；D3 `remaining_budget()` 只读快照、D4 `explain_task` 可选 `budget` 段（`schema_version` 保持 1）；契约 7.7、错误码表与文档入口已同步；测试 `tests/unit/test_budget_guard.py`（45 passed / 1 Redis skipped）
-- C3 未开始（待评审）
+- C3 已完成（2026-12-19）：新增 `NonRetryableError`（`NON_RETRYABLE_ERROR`，`retryable=False`）Worker 直接终结分支；`report_failure(reason, detail="", *, retryable=False)` 与 `BusinessFailure.retryable`，`retryable=True` 走既有 `_handle_task_failure` 重试/死信链路并保留 `BUSINESS_FAILURE` 错误码与 `failure_reason`；按 D5 仅执行体内支持重试（`TaskPool.report_failure[_async]` 不开放 `retryable` 参数）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=False`；测试 `tests/unit/test_retry_classification.py`（14 passed，含关联回归 129 passed / 2 skipped）；契约、错误码表与文档入口已同步
 - C4 未开始（待评审）
 
 ## 1. 目标与非目标
@@ -34,9 +34,9 @@
    与 Redis 跨进程回查复用，降低 O(N)/tick 往返次数（不改变 call 次数语义）。
 3. **预算护栏（opt-in）**：任务级可选 `max_cost` / `max_tokens`；累计成本越过上限时以
    `BUDGET_EXCEEDED`（非重试）终结任务，不自动重试、不进死信；终态任务追加成本不改写终态。
-4. **重试分类**：新增 `NonRetryableError` 与 `report_failure(..., retryable=True)`（以及
-   `pool.report_failure[_async]` 对应参数），让宿主按错误类别决定是否进入既有重试链路，
-   不再只有“全部重试”与“业务失败全不重试”两档。
+4. **重试分类**：新增 `NonRetryableError` 与 `report_failure(..., retryable=True)`，
+   让宿主按错误类别决定是否进入既有重试链路，不再只有“全部重试”与“业务失败全不重试”两档
+   （按 D5，重试业务失败仅支持执行体内登记，`pool.report_failure[_async]` 不开放 `retryable` 参数）。
 5. **智能体实践收口**：`agent-embedding.md` 补充流式消费、预算、重试分类、产物引用、
    取消边界、追踪透传六类实践；新增 `examples/37_streaming_results.py`、
    `examples/38_budget_guard.py`、`examples/39_retry_classification.py` 并更新示例索引。
@@ -167,7 +167,7 @@ cross_process_poll_interval)`：
     `schema_version` 仍为 `1`。
   - 持久化事件沿用既有 `task.failed` 事件（`reason="budget_exceeded"`），不新增事件类型。
 
-### 3.3 C3：重试分类
+### 3.3 C3：重试分类（已实施 2026-12-19）
 
 - 新增 `NonRetryableError(Exception)`（`common/exceptions.py`，`code="NON_RETRYABLE_ERROR"`）；
   Worker 在 `except Exception` 之前捕获，写入
@@ -185,6 +185,22 @@ cross_process_poll_interval)`：
   `NON_RETRYABLE_ERROR` 与 `BUDGET_EXCEEDED` 追加明确建议（检查输入/放宽预算后重新提交）。
 - 取消/超时/锁丢失等既有 `retryable` 口径不变；`NonRetryableError` 不改变 `BaseException`
   折算逻辑。
+- 实施补充（2026-12-19）：
+  - `NonRetryableError` 为 `Exception` 子类，类属性 `code="NON_RETRYABLE_ERROR"`，已从
+    `neotask` 顶层导出；Worker 在 `_fail_non_retryable` 中先经 `_persist_cost` 落库成本，
+    再直接 `fail_task`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=False`、
+    `failure_reason=None`、`retry_count` 不变、不投递死信，沿用 `task.failed` 事件）。
+  - `BusinessFailure.record(..., retryable=...)` 首次登记生效且保留 `retryable`；Worker 在
+    `recorder.retryable=True` 时调用 `_handle_task_failure`（`error_info=BUSINESS_FAILURE`、
+    `retryable=True`、`failure_reason=recorder.reason`），重试耗尽进入既有死信；
+    重试成功时 `complete_task` 清除 `failure_reason`。
+  - D5 按推荐落地：`TaskPool.report_failure[_async]` / `TaskScheduler.report_failure[_async]`
+    签名保持不开放 `retryable` 参数，父进程/编排层仍只能直接终态；执行体内
+    `report_failure(retryable=True)` 支持重试（async / thread 可见）。
+  - `explain_task` 对 `NON_RETRYABLE_ERROR` 输出
+    `task failed with a non-retryable error; fix the input or cause before resubmitting`，
+    不再附加通用非重试提示；可重试业务失败耗尽沿用既有重试耗尽建议。
+  - HelpenX 契约将 `NON_RETRYABLE_ERROR` 映射为 `PERMANENT / retryable=False`。
 
 ### 3.4 C4：智能体实践（文档 + 示例，不改核心）
 
@@ -234,7 +250,7 @@ cross_process_poll_interval)`：
 | D2 | 同步 `as_completed` 在事件循环线程内调用行为 | 抛 `RuntimeError` 明确提示改用异步版本，避免死锁 |
 | D3 | 是否提供执行体内预算查询辅助（如 `neotask.budget_remaining()` / `check_budget()`） | 可选辅助 `remaining_budget()` 返回只读快照，不强制取消；若评审认为范围偏大则仅文档说明在调用间上报（已实施：`remaining_budget()`） |
 | D4 | `explain_task` 预算段与 schema 版本 | 保持 `schema_version: 1`，追加可选 `budget` 键（`max_cost`/`max_tokens`/当前用量/`exceeded`），纯追加不破坏既有消费者（已实施：仅配置预算上限时出现） |
-| D5 | `TaskPool.report_failure` 是否支持 `retryable=True` 重新入队 | 不开放（父进程无法保证执行器状态与锁语义）；仅执行体内 `report_failure(retryable=True)` 支持重试，文档说明差异 |
+| D5 | `TaskPool.report_failure` 是否支持 `retryable=True` 重新入队 | 不开放（父进程无法保证执行器状态与锁语义）；仅执行体内 `report_failure(retryable=True)` 支持重试，文档说明差异（已实施：公开方法签名不新增 `retryable`） |
 | D6 | 批量读取是否进入公开 API | 否，仅内部仓储原语；公开等待/流式 API 自动受益 |
 
 延后项（不在 v1.13 实施）：
@@ -261,8 +277,11 @@ cross_process_poll_interval)`：
   SQLite 老库迁移补列、explain `budget` 段（已实现，并补充 `remaining_budget()`、
   `submit`/`submit_many`/`submit_batch`/`submit_chain` 往返、`TaskScheduler` 参数转发、
   HelpenX 契约映射与 durable events 顺序用例）。
-- C3：`tests/unit/test_retry_classification.py`——`NonRetryableError` 零重试、`report_failure`
-  默认与 `retryable=True` 重试到耗尽进死信、`retry_count` 与错误码、explain 建议。
+- C3：`tests/unit/test_retry_classification.py`——`NonRetryableError` 零重试、`retry_count`
+  不变、`NON_RETRYABLE_ERROR` 错误码与成本落库、预算冲突保持 `BUDGET_EXCEEDED`、BaseException
+  口径不变、线程执行器、`report_failure` 默认与 `retryable=True` 重试到耗尽进死信、重试成功
+  清除失败原因、可重试业务失败遇预算越界停止重试、公开方法无 `retryable` 参数、explain 建议与
+  HelpenX 映射（已实现，14 用例）。
 - 示例：37–39 在真实 sqlite/memory 上运行断言输出。
 
 ### 集成与性能
@@ -310,14 +329,14 @@ cross_process_poll_interval)`：
 
 ## 9. 文档更新清单
 
-- [x] `docs/neotask-v1.13-plan.md` 状态与实施进度（C1–C2 已完成，C3–C4 待评审）
+- [x] `docs/neotask-v1.13-plan.md` 状态与实施进度（C1–C3 已完成，C4 待评审）
 - [x] `docs/neotask-execution-contract.md`：7.6 流式等待、7.7 预算护栏与 §11 成本说明、错误码表
-      （`WAIT_STREAM_TIMEOUT`、`BUDGET_EXCEEDED` 已生效；`NON_RETRYABLE_ERROR` 待 C3）、
+      （`WAIT_STREAM_TIMEOUT`、`BUDGET_EXCEEDED`、`NON_RETRYABLE_ERROR` 已生效）、
       任务字段/结果视图说明、检查清单
-- [x] `docs/neotask-roadmap.md`：v1.13 行与章节、v1.12 发布状态（C1–C2 已实施）
-- [ ] `docs/agent-embedding.md`：智能体实践六节、v1.13 标题（C1 等待与 C2 预算说明已同步，C4 实践待补）
-- [x] `docs/ARCHITECTURE.md`：`core/wait.py` 流式能力、仓储 `get_many`、`core/budget.py` 与预算执行点、API 表
-- [x] `README.md` / `README_zh.md`：v1.13 C1–C2 功能与边界条目
-- [x] `AGENTS.md` / `CLAUDE.md`：版本现状、等待/预算/重试说明
-- [ ] `.agents` / `.claude` skills 与 `examples/readme.txt`（C1–C2 能力已同步 skills；37–39 示例索引待 C4）
+- [x] `docs/neotask-roadmap.md`：v1.13 行与章节、v1.12 发布状态（C1–C3 已实施）
+- [ ] `docs/agent-embedding.md`：智能体实践六节、v1.13 标题（C1 等待、C2 预算、C3 重试分类说明已同步，C4 实践待补）
+- [x] `docs/ARCHITECTURE.md`：`core/wait.py` 流式能力、仓储 `get_many`、`core/budget.py` 与预算执行点、重试分类与 API 表
+- [x] `README.md` / `README_zh.md`：v1.13 C1–C3 功能与边界条目
+- [x] `AGENTS.md` / `CLAUDE.md`：版本现状、等待/预算/重试分类说明
+- [ ] `.agents` / `.claude` skills 与 `examples/readme.txt`（C1–C3 能力已同步 skills；37–39 示例索引待 C4）
 - [x] `docs/neotask-v2.0-plan.md` 前置条件按 v1.13 收口结果复核（未引用 v1.13 C2 草案，无需修改）

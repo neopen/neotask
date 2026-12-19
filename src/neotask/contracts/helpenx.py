@@ -319,6 +319,7 @@ _ERROR_CATEGORY_BY_CODE: dict[str, tuple[str, bool]] = {
     TaskErrorCode.WAITING_TIMEOUT: ("TIMEOUT", False),
     TaskErrorCode.HANDLER_ERROR: ("INTERNAL", True),
     TaskErrorCode.BUSINESS_FAILURE: ("PERMANENT", False),
+    TaskErrorCode.NON_RETRYABLE_ERROR: ("PERMANENT", False),
     TaskErrorCode.BUDGET_EXCEEDED: ("PERMANENT", False),
     TaskErrorCode.EXECUTOR_ERROR: ("INTERNAL", True),
     TaskErrorCode.PARENT_FAILED: ("PERMANENT", False),

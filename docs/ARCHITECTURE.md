@@ -277,8 +277,19 @@ SQLite 老库启动时自动 `ALTER TABLE ADD COLUMN`。`core/lifecycle.py:apply
 可见，process 不可见，无预算或上下文外返回 `None`）；`core/explain.py` 仅在配置预算时附加
 可选 `budget` 段（`schema_version` 仍为 1）。契约见 §7.7。
 
-规划中（v1.13 草案，未实现，C3–C4）：`NonRetryableError` 与可重试 `report_failure`、
-智能体实践与示例 37–39。详见
+重试分类（v1.13 C3）：`common/exceptions.py` 新增 `NonRetryableError`（`code="NON_RETRYABLE_ERROR"`，
+顶层导出），Worker 在 `except Exception` 之前经 `_fail_non_retryable` 捕获：先经 `_persist_cost`
+落库成本，再直接 `fail_task`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=False`、
+`failure_reason=None`），不重试、不进死信、不消耗 `retry_count`；预算越界时保持 `BUDGET_EXCEEDED`
+终态。`core/failure.py:BusinessFailure` 记录 `retryable` 标志，`report_failure(reason, detail="", *,
+retryable=False)` 默认仍走 `_fail_business`（零重试、零死信）；`retryable=True` 时 Worker 调用
+`_handle_task_failure`，以 `BUSINESS_FAILURE`（`retryable=True`）、保留 `failure_reason` 进入既有
+自动重试/退避与死信链路，重试成功由 `complete_task` 清除 `failure_reason`。按 D5，
+`TaskPool.report_failure[_async]` / `TaskScheduler.report_failure[_async]` 不开放 `retryable` 参数，
+仅接受 `RUNNING` 并直接终态。`core/explain.py` 为 `NON_RETRYABLE_ERROR` 输出确定性建议，
+`contracts/helpenx.py` 将其映射为 `PERMANENT / retryable=False`。
+
+规划中（v1.13 草案，未实现，C4）：智能体实践文档与示例 37–39。详见
 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
 
 ### 智能体嵌入上下文与运维入口（v1.10）
@@ -497,8 +508,9 @@ result = pool.wait_for_result(task_id)
 | `delete(task_id)`                                           | 删除任务                   |
 | `retry(task_id, delay=0)`                                   | 重试失败的任务             |
 | `submit_chain(steps, parent_task_id=None, inject_parent_result=False)` | 顺序提交单父依赖链（v1.11） |
-| `explain_task(task_id)`                                     | 只读任务解释 schema v1（v1.11；配置预算时含可选 `budget` 段，v1.13 C2） |
+| `explain_task(task_id)`                                     | 只读任务解释 schema v1（v1.11；配置预算时含可选 `budget` 段，v1.13 C2；`NON_RETRYABLE_ERROR` 建议，v1.13 C3） |
 | `neotask.remaining_budget()`                                 | 执行体内预算只读快照（v1.13 C2；async / thread 可见，无预算或上下文外返回 `None`） |
+| `neotask.report_failure(reason, detail="", *, retryable=False)` / `NonRetryableError` | 执行体内重试分类（v1.13 C3；默认直接失败，`retryable=True` 走重试/死信，抛 `NonRetryableError` 零重试零死信）；`pool.report_failure[_async]` 不提供 `retryable` |
 | `update_priority(task_id, priority)`                        | 修改 PENDING 任务优先级 0–3（v1.11） |
 | `signal(task_id, payload=None)`                             | 唤醒 waiting 任务（先到先得） |
 | `signal_async(task_id, payload=None)`                       | 异步唤醒 waiting 任务      |
@@ -792,7 +804,8 @@ timeline
 | 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
 | 流式结果回收 `iter_results_async` / `as_completed` | ✅ 已交付（v1.13 C1） | `core/wait.py`、`api/task_pool.py`、`api/task_scheduler.py`、`core/engine.py` |
 | 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`worker/pool.py`、`core/explain.py` |
-| 重试分类 / 智能体实践 | 🚧 规划草案（v1.13 C3–C4，待评审） | 见 `neotask-v1.13-plan.md` |
+| 重试分类 `NonRetryableError` / `report_failure(..., retryable=True)` | ✅ 已交付（v1.13 C3） | `common/exceptions.py`、`core/failure.py`、`worker/pool.py`、`core/explain.py`、`contracts/helpenx.py` |
+| 智能体实践文档 / 示例 37–39 | 🚧 规划草案（v1.13 C4，待评审） | 见 `neotask-v1.13-plan.md` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 
 ------

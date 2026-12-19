@@ -2,8 +2,8 @@
 
 NeoTask 是嵌入宿主进程的执行 SDK，不是独立服务。本文面向智能体/工作流宿主，说明
 v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方，
-以及 v1.13 C1 已实现的流式结果回收与 C2 已实现的预算护栏；v1.13 剩余项（重试分类、
-智能体实践与示例）仍为草案，见 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
+以及 v1.13 C1 已实现的流式结果回收、C2 已实现的预算护栏与 C3 已实现的重试分类；
+v1.13 剩余项（智能体实践与示例）仍为草案，见 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
 
 > NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；容器化由宿主应用自行完成。
 > 跨节点聚合 UI、分布式令牌桶与完整 DAG 仍归 2.0 或可选伴随包。
@@ -123,6 +123,36 @@ with TaskPool(call_model, TaskPoolConfig.memory()) as pool:
 - `explain_task` 仅在配置任一预算上限时附加可选 `budget` 段，`schema_version` 仍为 `1`；
   `BUDGET_EXCEEDED` 提供确定性建议；结果视图不新增预算字段。SQLite 老库自动补列，
   Memory / Redis 无需迁移。
+
+### 重试分类（v1.13 C3）
+
+```python
+from neotask import NonRetryableError, report_failure
+
+async def call_model(data):
+    if not data.get("prompt"):
+        raise NonRetryableError("invalid prompt")          # 零重试、零死信
+    if data.get("upstream_busy"):
+        report_failure("upstream_busy", "429", retryable=True)  # 进入重试/死信链路
+        return {"retried": True}
+    return {"ok": True}
+```
+
+- 三档失败语义：
+  - 普通异常：`HANDLER_ERROR`（`retryable=true`），按 `max_retries` / 退避重试，耗尽进死信；
+  - `NonRetryableError`：直接 `FAILED`，`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、
+    `failure_reason=null`，不重试、不进死信、`retry_count` 不变；用于输入校验失败、内容策略拒绝等；
+  - `neotask.report_failure(reason, detail="", retryable=True)`：保留
+    `error_info.code="BUSINESS_FAILURE"`、`retryable=true` 与 `failure_reason=reason`，走既有重试/退避，
+    重试耗尽进入现有死信，重试成功清除 `failure_reason`；用于上游 429/5xx 等临时性业务失败。
+- 默认 `report_failure(reason, detail)` / `retryable=False` 行为与 v1.12 一致：直接 `FAILED`、
+  `failure_reason=reason`、`BUSINESS_FAILURE`（`retryable=false`）、零重试、零死信。
+- async / thread 执行器可在执行体内使用 `report_failure(retryable=True)` 与 `NonRetryableError`；
+  进程执行器不透传失败登记 ContextVar，父进程仍用 `pool.report_failure(task_id, reason)` 直接终态。
+- 按 D5，`TaskPool.report_failure[_async]` / `TaskScheduler.report_failure[_async]` 不开放
+  `retryable` 参数：父进程无法保证执行器状态与锁语义，因此不提供从外部触发重试的入口。
+- `explain_task` 对 `NON_RETRYABLE_ERROR` 输出检查输入/原因后重新提交的确定性建议；
+  HelpenX 契约映射为 `PERMANENT / retryable=false`。
 
 ## 3. 任务上下文 `current_task()`
 
@@ -396,12 +426,11 @@ scheduler_config = SchedulerConfig.production(
 - `node_id` 仅 `TaskPoolConfig.production` 支持，未传沿用 `hostname-pid` 自动派生。
 - 预设是显式起点：指标、健康检查、终态清理、死信、回收器、检查点、启动恢复等默认均保持开启；定制用 `dataclasses.replace(config, ...)` 或赋值。字段快照与校验见 `tests/unit/test_production_preset.py`。
 
-## 15. 规划中：智能体执行闭环（v1.13 C3–C4 草案，未实现）
+## 15. 规划中：智能体实践与示例（v1.13 C4 草案，未实现）
 
-流式结果回收（C1）与预算护栏（C2）已在上面第 2 节提供。以下剩余能力尚在评审，
-当前版本不可用，细节以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 为准：
+流式结果回收（C1）、预算护栏（C2）与重试分类（C3）已在上面第 2 节提供。
+以下剩余实践章节与示例尚在评审，当前版本尚未新增，细节以
+[neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 为准：
 
-- **重试分类**：`NonRetryableError` 与 `report_failure(..., retryable=...)`，让宿主按错误
-  类别选择重试或立即终态。
 - **实践章节与示例**：流式消费、预算、重试分类、产物引用、取消边界、追踪透传六类实践
-  以及 `examples/37`–`39` 将在实施时补齐（37/38 对应已实现的 C1/C2，39 对应 C3）。
+  以及 `examples/37`–`39` 将在实施时补齐（37/38/39 分别对应已实现的 C1/C2/C3）。

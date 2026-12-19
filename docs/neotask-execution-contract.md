@@ -37,8 +37,9 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 首个完成等待 `wait_any`（第 7.5 节，v1.12）
 - 流式结果回收 `iter_results_async` / `as_completed`（第 7.6 节，v1.13 C1）
 - 任务级成本 / Token 预算护栏与执行体内 `remaining_budget()`（第 7.7 / 11 节，v1.13 C2）
+- 重试分类 `NonRetryableError` 与 `report_failure(..., retryable=True)`（第 9 / 13 节，v1.13 C3）
 - 逐任务执行策略覆盖与结构化错误（第 9 节，v1.7）
-- 规划中（v1.13 草案，未冻结，C3–C4）：重试分类与智能体实践；
+- 规划中（v1.13 草案，未冻结，C4）：智能体实践与示例 37–39；
   以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 评审结论为准
 
 **不属于契约（可自由调整）**
@@ -340,7 +341,8 @@ v1.13 预算字段：`max_cost` 为非负有限数字（拒绝 `bool`、负数�
 | `suggestions` | array[string] | 确定性规则文案（依赖阻塞/父状态、延迟与排队、等待信号、运行中、错误码、重试耗尽/不可重试等），不做概率诊断 |
 
 `budget` 为 additive 可选字段，`schema_version` 仍为 `1`；`BUDGET_EXCEEDED` 的
-`suggestions` 给出确定性建议（提高 `max_cost` / `max_tokens` 或减少用量后手动重试）。
+`suggestions` 给出确定性建议（提高 `max_cost` / `max_tokens` 或减少用量后手动重试）；
+`NON_RETRYABLE_ERROR` 给出检查输入/原因后重新提交的确定性建议，且不再附加通用非重试提示。
 
 ### 7.4 优先级调整 `update_priority()`（v1.11）
 
@@ -413,8 +415,9 @@ v1.13 预算字段：`max_cost` 为非负有限数字（拒绝 `bool`、负数�
 - 兼容：结果视图（第 7 节）不新增预算键；SQLite 老库自动补列，Memory / Redis 无需迁移；
   未配置预算的任务行为与 v1.12 相同。
 
-> v1.13 规划草案（未冻结，C3–C4）：重试分类（`NON_RETRYABLE_ERROR` 与可重试业务失败）
-> 与智能体实践文档 / 示例。细节待计划评审收口后写入，未冻结前不进入实现。
+> v1.13 规划草案（未冻结，C4）：智能体实践文档 / 示例。重试分类（`NON_RETRYABLE_ERROR`、
+> 可重试业务失败与 `report_failure(..., retryable=True)`）已随 C3 生效，见第 9 / 13 节；
+> C4 细节待计划评审收口后写入，未冻结前不进入实现。
 
 ---
 
@@ -538,8 +541,10 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 | 场景 | 结果 |
 | :--- | :--- |
 | Handler 抛异常 | 状态回 `pending`，`retry_delay * retry_count` 延迟后重试；超过 `max_retries` 转 `failed` |
-| `neotask.report_failure(reason)` 后正常返回 | 直接 `failed`，`failure_reason=reason`，不自动重试 |
-| `pool.report_failure(task_id, reason)` | 同上，仅接受 `RUNNING` 任务 |
+| Handler 抛 `NonRetryableError`（v1.13 C3） | 直接 `failed`，`error_info.code=NON_RETRYABLE_ERROR`、`retryable=false`，`failure_reason=null`；不重试、不进死信，`retry_count` 不变 |
+| `neotask.report_failure(reason)` 后正常返回 | 直接 `failed`，`failure_reason=reason`，`error_info.code=BUSINESS_FAILURE`、`retryable=false`，不自动重试、不进死信 |
+| `neotask.report_failure(reason, retryable=True)` 后正常返回（v1.13 C3） | 走既有自动重试链路（受 `max_retries` / 退避控制），`error_info.code=BUSINESS_FAILURE`、`retryable=true`，保留 `failure_reason=reason`；重试耗尽后转 `failed` 并进入死信；重试成功清除 `failure_reason` |
+| `pool.report_failure(task_id, reason)` | 同上默认（非重试）行为，仅接受 `RUNNING` 任务；不提供 `retryable` 参数（执行体内登记才可重试） |
 | 超时（`ttl`） | 按普通失败进入重试策略；重试耗尽后 `failed`。重派入队使用系统保留优先级带 |
 | 人工等待（`wait_for_signal`） | `running` → `waiting`，释放 worker 槽位，不完成 future；等待期间不参与 `ttl` 与自动重试 |
 | `signal` 唤醒 | `waiting` → `pending` → 重新执行 Handler；先到先得，重复 signal 无效；重新入队使用系统保留优先级带 |
@@ -868,7 +873,8 @@ terminal commit → outbox → publish → target ack → mark acked
 | `TASK_TIMEOUT` | 执行超过 `ttl` | `error_info` |
 | `WAITING_TIMEOUT` | 等待信号超时 | `error_info`；`failure_reason` 仍为 `waiting_timeout` |
 | `HANDLER_ERROR` | Handler 抛异常，重试耗尽 | `error_info` |
-| `BUSINESS_FAILURE` | `report_failure` 判定的业务失败 | `error_info` |
+| `BUSINESS_FAILURE` | `report_failure` 判定的业务失败（默认 `retryable=false`；`retryable=true` 时进入重试链路） | `error_info` |
+| `NON_RETRYABLE_ERROR` | Handler 抛 `NonRetryableError`（v1.13 C3） | `error_info`（`retryable=false`，不重试、不进死信） |
 | `BUDGET_EXCEEDED` | 任务成本或 Token 超过任务级预算上限（v1.13 C2） | `error_info`；`failure_reason` 为 `budget_exceeded` |
 | `EXECUTOR_ERROR` | 执行器异常终止（线程/进程崩溃） | `error_info` |
 | `PARENT_FAILED` | 依赖父任务失败（v1.11） | `error_info` |
@@ -887,10 +893,11 @@ terminal commit → outbox → publish → target ack → mark acked
 | `WAIT_STREAM_TIMEOUT` | `iter_results_async` / `as_completed` 超过共享截止时间仍有未终态任务（v1.13） | `WaitStreamTimeoutError` |
 
 - `retryable` 与错误码解耦：`HANDLER_ERROR` / `EXECUTOR_ERROR` 为 `true`，
-  `TASK_TIMEOUT` / `WAITING_TIMEOUT` / `BUSINESS_FAILURE` / `BUDGET_EXCEEDED` 为 `false`。
+  `TASK_TIMEOUT` / `WAITING_TIMEOUT` / `BUDGET_EXCEEDED` / `NON_RETRYABLE_ERROR` 为 `false`；
+  `BUSINESS_FAILURE` 默认 `false`，`report_failure(..., retryable=True)` 时为 `true`。
 - 错误码是稳定枚举，新增只追加；`error` / `failure_reason` 文本可本地化，错误码不可。
-- `WAIT_STREAM_TIMEOUT` 与 `BUDGET_EXCEEDED` 已随 v1.13 C1/C2 生效；v1.13 规划草案拟追加
-  `NON_RETRYABLE_ERROR`（不可重试异常），重试分类细节待评审，未冻结前不在本表生效。
+- `WAIT_STREAM_TIMEOUT`、`BUDGET_EXCEEDED` 与 `NON_RETRYABLE_ERROR` 已随 v1.13 C1/C2/C3 生效；
+  v1.13 C4 仅剩智能体实践文档与示例 37–39，不再新增任务错误码。
 
 ## 14. 实现检查清单
 
@@ -916,6 +923,7 @@ terminal commit → outbox → publish → target ack → mark acked
 - [ ] `wait_any` 返回首个终态任务的结果视图；缺失忽略、全缺失/空返回 `null`；超时抛 `WaitAnyTimeoutError` 且不取消任务。
 - [ ] `iter_results_async` / `as_completed` 按完成顺序逐条产出结果视图（已终态先按输入顺序）；缺失忽略、重复去重；超时抛 `WaitStreamTimeoutError` 且不取消任务；提前退出时关闭流释放 listener。
 - [ ] 预算越界按 `error_info.code == "BUDGET_EXCEEDED"` / `failure_reason == "budget_exceeded"` 识别（严格大于触发，不重试、不进死信，已累计成本保留）；终态任务追加成本不改写终态；预算不保证中断在途调用。
+- [ ] 重试分类：`NonRetryableError` 按 `error_info.code == "NON_RETRYABLE_ERROR"` / `retryable == false` 识别（`retry_count` 不变、不进死信）；`report_failure(..., retryable=True)` 按 `error_info.code == "BUSINESS_FAILURE"` 且 `retryable == true` 识别并走既有重试/死信；`pool.report_failure[_async]` 仅支持直接失败。
 - [ ] 失败分支优先读 `error_info.code`，`error` / `failure_reason` 文本仅作展示。
 - [ ] 入站消费者先把任务与入队（及 `created` 事件）持久化提交后再 ack；执行由本地队列负责，
   不在执行期保持消息未 ack。

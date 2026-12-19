@@ -62,6 +62,17 @@ class TaskAlreadyExistsError(TaskSchedulerError):
         self.task_id = task_id
 
 
+class NonRetryableError(Exception):
+    """任务处理函数抛出的不可重试异常（v1.13 C3）。
+
+    Worker 捕获后直接以 ``error_info.code="NON_RETRYABLE_ERROR"``
+    （``retryable=False``）终结任务：不进入自动重试、不投递死信，也不消耗
+    ``retry_count``。适用于输入校验失败、内容策略拒绝等重试无意义的场景。
+    """
+
+    code = "NON_RETRYABLE_ERROR"
+
+
 class InvalidPriorityError(TaskSchedulerError, ValueError):
     """公开入口收到非法优先级（系统保留带不对用户开放）。"""
 

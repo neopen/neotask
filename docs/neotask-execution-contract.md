@@ -35,9 +35,10 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 幂等提交记录与参数摘要语义（第 4.1 节，v1.7）
 - 任务查询、批量清理与并行等待（第 7.1 / 7.2 节，v1.7）
 - 首个完成等待 `wait_any`（第 7.5 节，v1.12）
+- 流式结果回收 `iter_results_async` / `as_completed`（第 7.6 节，v1.13 C1）
 - 逐任务执行策略覆盖与结构化错误（第 9 节，v1.7）
-- 规划中（v1.13 草案，未冻结）：流式结果回收（拟第 7.6 节）、成本/Token 预算护栏、
-  重试分类与智能体实践；以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 评审结论为准
+- 规划中（v1.13 草案，未冻结，C2–C4）：成本/Token 预算护栏、重试分类与智能体实践；
+  以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 评审结论为准
 
 **不属于契约（可自由调整）**
 
@@ -347,9 +348,30 @@ exponential`（默认 `linear`），第 `attempt` 次重试（从 1 开始）延
   顺序）与 `timeout`；不取消任何任务。同步与异步入口语义一致。
 - 实现与 7.1 一致：本地由完成通知唤醒，Redis 保留仓储回查兜底；等待期间不修改任务状态。
 
-> v1.13 规划草案（未冻结）：拟新增 7.6 流式结果回收 `iter_results` / `as_completed`、
-> 任务级预算字段与 `BUDGET_EXCEEDED`、`NON_RETRYABLE_ERROR` 与可重试业务失败。超时异常、
-> 错误码与字段细节待计划 D1–D6 评审收口后写入本节，未冻结前不进入实现。
+### 7.6 流式结果回收 `iter_results_async` / `as_completed`（v1.13 C1）
+
+- `iter_results_async(task_ids, timeout=None)` 异步迭代结果视图：`TaskPool`、
+  `TaskScheduler`、`TaskEngine` 提供（`TaskEngine` 为纯异步入口，无同步迭代版本）。
+- `as_completed(task_ids, timeout=None)` 同步迭代结果视图：`TaskPool` 提供，
+  `TaskScheduler` 转发；在 `TaskPool` 事件循环线程（任务执行体）内调用抛
+  `RuntimeError`，提示改用 `iter_results_async`，避免死锁。
+- 输入去重保序；不存在的 `task_id` 忽略（不产出、不报错）；空输入或全部不存在时直接结束。
+- 调用时已终态的任务按输入顺序先产出；其余任务按完成顺序产出结果视图（第 7 节）；
+  每个唯一 `task_id` 恰好产出一次；失败 / 取消同样产出视图，不抛异常。
+- 共享截止时间：到期仍有未终态任务时抛 `WaitStreamTimeoutError`
+  （`TaskSchedulerError` 子类，`code="WAIT_STREAM_TIMEOUT"`），携带 `completed`
+  （已产出数量）、`timed_out`（仍未结束且存在的唯一 ID，输入顺序）与 `timeout`；
+  已产出的视图不回滚，且不取消任何任务。
+- 清理约定：关闭异步生成器（`await stream.aclose()`）或同步流（`stream.close()`，
+  也支持 `with` 上下文）时移除全部完成监听器，不泄漏 future 引用；提前 `break` 时
+  消费方应显式关闭流。同步与异步入口超时与结果语义一致。
+- 实现与 7.1 / 7.5 一致：本地由完成通知唤醒，memory / sqlite 不整批轮询，Redis 保留
+  0.05s 跨进程仓储回查兜底；等待回查内部使用 `TaskRepository.get_many` 批量读取
+  （内部原语，非公开 API），不改变 `wait_all` / `wait_any` 契约。
+
+> v1.13 规划草案（未冻结，C2–C4）：任务级预算字段与 `BUDGET_EXCEEDED`、
+> `NON_RETRYABLE_ERROR` 与可重试业务失败、智能体实践文档与示例。细节待计划
+> D3–D5 等评审收口后写入，未冻结前不进入实现。
 
 ---
 
@@ -810,12 +832,13 @@ terminal commit → outbox → publish → target ack → mark acked
 | `QUERY_FIELD_UNSUPPORTED` | 查询未登记索引的 metadata 键 | `UnsupportedQueryError` |
 | `WAIT_ALL_TIMEOUT` | `wait_all` 超过共享截止时间 | `WaitAllTimeoutError` |
 | `WAIT_ANY_TIMEOUT` | `wait_any` 超过共享截止时间仍无终态任务（v1.12） | `WaitAnyTimeoutError` |
+| `WAIT_STREAM_TIMEOUT` | `iter_results_async` / `as_completed` 超过共享截止时间仍有未终态任务（v1.13） | `WaitStreamTimeoutError` |
 
 - `retryable` 与错误码解耦：`HANDLER_ERROR` / `EXECUTOR_ERROR` 为 `true`，
   `TASK_TIMEOUT` / `WAITING_TIMEOUT` / `BUSINESS_FAILURE` 为 `false`。
 - 错误码是稳定枚举，新增只追加；`error` / `failure_reason` 文本可本地化，错误码不可。
-- v1.13 规划草案拟追加 `BUDGET_EXCEEDED`（预算越界）与 `NON_RETRYABLE_ERROR`（不可重试异常）；
-  流式等待超时错误码（D1）与重试分类细节待评审，未冻结前不在本表生效。
+- `WAIT_STREAM_TIMEOUT` 已随 v1.13 C1 生效；v1.13 规划草案拟追加 `BUDGET_EXCEEDED`
+  （预算越界）与 `NON_RETRYABLE_ERROR`（不可重试异常），重试分类细节待评审，未冻结前不在本表生效。
 
 ## 14. 实现检查清单
 
@@ -839,6 +862,7 @@ terminal commit → outbox → publish → target ack → mark acked
 - [ ] 批量清理先查询 ID 再按 ID 删除，只删终态任务，单次有上限。
 - [ ] `wait_all` 使用共享截止时间，结果顺序与输入一致，不逐任务串行等待。
 - [ ] `wait_any` 返回首个终态任务的结果视图；缺失忽略、全缺失/空返回 `null`；超时抛 `WaitAnyTimeoutError` 且不取消任务。
+- [ ] `iter_results_async` / `as_completed` 按完成顺序逐条产出结果视图（已终态先按输入顺序）；缺失忽略、重复去重；超时抛 `WaitStreamTimeoutError` 且不取消任务；提前退出时关闭流释放 listener。
 - [ ] 失败分支优先读 `error_info.code`，`error` / `failure_reason` 文本仅作展示。
 - [ ] 入站消费者先把任务与入队（及 `created` 事件）持久化提交后再 ack；执行由本地队列负责，
   不在执行期保持消息未 ack。

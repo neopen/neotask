@@ -253,10 +253,19 @@ graph LR
 队列可能由其它进程完成任务，保留 0.05s 仓储回查兜底。`wait_all` 返回契约不变；`wait_any`
 返回首个终态任务结果视图，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）。
 
-规划中（v1.13 草案，未实现）：在 `core/wait.py` 上追加流式 `iter_results` / `as_completed`，
-仓储新增可选内部批量读取 `get_many`；另规划任务级 `max_cost` / `max_tokens` 预算护栏、
-`NonRetryableError` 与可重试 `report_failure`。详见
-[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)，评审前不改变现有接口。
+流式结果回收（v1.13 C1）：`core/wait.py` 另有 `iter_results_async`，与 `wait_all_tasks` /
+`wait_any_task` 共享 `_ReadyNotifier`、`FutureManager` 完成通知与 `_fetch_tasks` 回查；
+`TaskPool` / `TaskScheduler` 提供 `iter_results_async`（异步生成器）与 `as_completed`
+（同步迭代，后台在 pool loop 运行异步流并通过线程安全队列回传，在 pool 事件循环线程内
+调用抛 `RuntimeError`）；`TaskEngine` 仅提供 `iter_results_async`。超时抛
+`WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`），不取消任务；提前关闭流清理完成监听器。
+仓储新增内部可选原语 `TaskRepository.get_many(ids)`（默认逐条回退，memory 直接查，
+SQLite / Redis 按 `get_many_chunk_size=500` 分块 `IN` / `MGET`），`TaskLifecycleManager.get_many`
+接入等待回查，返回等长列表并保留重复 / 缺失位置；`wait_all` / `wait_any` 契约不变。
+
+规划中（v1.13 草案，未实现，C2–C4）：任务级 `max_cost` / `max_tokens` 预算护栏、
+`NonRetryableError` 与可重试 `report_failure`、智能体实践与示例 37–39。详见
+[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
 
 ### 智能体嵌入上下文与运维入口（v1.10）
 
@@ -463,6 +472,8 @@ result = pool.wait_for_result(task_id)
 | `wait_for_result_async(task_id, timeout)`                   | 异步等待任务完成           |
 | `wait_all(task_ids, timeout)`                               | 等待所有任务完成           |
 | `wait_any(task_ids, timeout)`                               | 等待首个终态任务，返回其视图（v1.12） |
+| `iter_results_async(task_ids, timeout)`                     | 异步流式等待，按完成顺序逐条产出结果视图（v1.13 C1） |
+| `as_completed(task_ids, timeout)`                           | 同步流式等待（跨线程队列）；事件循环线程内调用抛 `RuntimeError`（v1.13 C1） |
 | `get_status(task_id)`                                       | 获取任务状态               |
 | `get_result(task_id)`                                       | 获取任务结果               |
 | `get_task(task_id)`                                         | 获取完整任务信息           |
@@ -506,6 +517,7 @@ result = pool.wait_for_result(task_id)
 | `get_periodic_tasks()`                                       | 获取所有周期任务    |
 | `wait_for_result(task_id, timeout)`                          | 等待任务完成        |
 | `wait_all(task_ids, timeout)` / `wait_any(task_ids, timeout)` | 转发 TaskPool 的多任务等待（v1.12） |
+| `iter_results_async(task_ids, timeout)` / `as_completed(task_ids, timeout)` | 转发 TaskPool 的流式等待（v1.13 C1） |
 | `get_status(task_id)`                                        | 获取任务状态        |
 | `get_result(task_id)`                                        | 获取任务结果        |
 | `cancel(task_id)`                                            | 取消任务            |
@@ -761,7 +773,8 @@ timeline
 | Web UI 监控面板（可选 extra） | ✅ 已交付 | `web/` |
 | 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已交付（v1.3） | `core/signal.py`、`core/lifecycle.py` |
 | 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
-| 流式结果回收 / 预算护栏 / 重试分类 | 🚧 规划草案（v1.13，待评审） | 见 `neotask-v1.13-plan.md` |
+| 流式结果回收 `iter_results_async` / `as_completed` | ✅ 已交付（v1.13 C1） | `core/wait.py`、`api/task_pool.py`、`api/task_scheduler.py`、`core/engine.py` |
+| 预算护栏 / 重试分类 / 智能体实践 | 🚧 规划草案（v1.13 C2–C4，待评审） | 见 `neotask-v1.13-plan.md` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 
 ------

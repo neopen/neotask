@@ -1,8 +1,9 @@
-# NeoTask 智能体嵌入指南（v1.12）
+# NeoTask 智能体嵌入指南（v1.12–v1.13）
 
 NeoTask 是嵌入宿主进程的执行 SDK，不是独立服务。本文面向智能体/工作流宿主，说明
-v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方；
-v1.13 草案规划见 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)（尚未实现）。
+v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方，
+以及 v1.13 C1 已实现的流式结果回收；v1.13 剩余项（预算护栏、重试分类、智能体实践与示例）
+仍为草案，见 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
 
 > NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；容器化由宿主应用自行完成。
 > 跨节点聚合 UI、分布式令牌桶与完整 DAG 仍归 2.0 或可选伴随包。
@@ -65,6 +66,21 @@ def wait_sync(task_id: str):
 - `wait_all(task_ids, timeout=None)`：返回输入顺序一致的结果视图列表；缺失为 `None`；超时抛 `WaitAllTimeoutError`（携带部分 `results` 与 `timed_out`）。
 - `wait_any(task_ids, timeout=None)`：返回首个终态任务的结果视图；失败/取消同样视为终态并正常返回视图；缺失忽略、空或全缺失返回 `None`；超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`），不取消任务。
 - 异步端使用 `wait_all_async` / `wait_any_async`；`TaskScheduler` 同步转发同名方法。本地完成的唤醒走完成通知，memory/sqlite 不整批轮询，Redis 保留跨进程回查。
+
+### 流式结果回收（v1.13 C1）
+
+- `iter_results_async(task_ids, timeout=None)`：异步生成器，按完成顺序逐条产出结果视图；
+  调用时已终态的任务先按输入顺序产出，之后每个任务完成即产出。`TaskPool`、`TaskScheduler`、
+  `TaskEngine` 提供（`TaskEngine` 仅异步）。
+- `as_completed(task_ids, timeout=None)`：同步迭代版本，`TaskPool` 与 `TaskScheduler` 提供；
+  在 `TaskPool` 事件循环线程（任务执行体）内调用抛 `RuntimeError`，此时改用
+  `iter_results_async`。
+- 两个 API 均去重保序、忽略缺失 ID、空/全缺失直接结束；失败/取消同样产出视图；
+  `timeout` 为共享截止时间，到期抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`，携带
+  `completed` / `timed_out` / `timeout`），不取消任务。提前退出时请关闭流
+  （异步 `await stream.aclose()`，同步 `stream.close()` 或 `with`），以释放完成监听器。
+- 本地唤醒复用 v1.12 完成通知快路径；Redis 保留 0.05s 跨进程回查，内部使用仓储批量读取
+  `get_many` 降低往返（非公开 API）。`wait_all` / `wait_any` 契约保持不变。
 
 ## 3. 任务上下文 `current_task()`
 
@@ -338,12 +354,11 @@ scheduler_config = SchedulerConfig.production(
 - `node_id` 仅 `TaskPoolConfig.production` 支持，未传沿用 `hostname-pid` 自动派生。
 - 预设是显式起点：指标、健康检查、终态清理、死信、回收器、检查点、启动恢复等默认均保持开启；定制用 `dataclasses.replace(config, ...)` 或赋值。字段快照与校验见 `tests/unit/test_production_preset.py`。
 
-## 15. 规划中：智能体执行闭环（v1.13 草案，未实现）
+## 15. 规划中：智能体执行闭环（v1.13 C2–C4 草案，未实现）
 
-以下能力尚在评审，当前版本不可用，细节以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 为准：
+流式结果回收已在上面第 2 节的“流式结果回收（v1.13 C1）”中提供。以下剩余能力尚在评审，
+当前版本不可用，细节以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 为准：
 
-- **流式回收**：`iter_results[_async]` / `as_completed` 按完成顺序逐条产出结果视图，
-  复用本地完成通知快路径；`wait_all` / `wait_any` 保持不变。
 - **预算护栏**：任务级可选 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结；
   协作式判定，不强制中断在途模型调用。
 - **重试分类**：`NonRetryableError` 与 `report_failure(..., retryable=...)`，让宿主按错误

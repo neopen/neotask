@@ -504,21 +504,29 @@ with TaskPool(handler, config) as pool:
 ```
 
 - 预设仅接受 `sqlite` / `redis`（拒绝 memory）；`durable_events=True` 开启 `EventStoreConfig(enabled=True)` 并固定 `running_persist_delay=0`；其余字段保持既有默认（`worker_concurrency=10`、`max_retries=3`、`idempotency_ttl=86400`、默认 `sqlite_path` 等），可用 `dataclasses.replace` 定制——它是起点配置，不自动降低并发或调整重试/TTL。`durable_events=True` 有明显写入开销（剖析报告中 SQLite 吞吐约减半），按需开启。
-- `wait_all` 本地由完成通知唤醒（memory / sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查兜底）；返回顺序、缺失 `null`、共享截止与超时语义不变。它本身就是批量聚合 API（结果视图列表），但不是流式 API：没有 `as_completed`/逐条产出，需要“每完成一条即处理”时再基于 `task.completed` 自封装。Redis 下 0.05s 兜底会回查全部未结束任务，数千任务批量等待时建议分组或结合事件订阅。
+- `wait_all` 本地由完成通知唤醒（memory / sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查兜底）；返回顺序、缺失 `null`、共享截止与超时语义不变。它本身就是批量聚合 API（结果视图列表）；需要“每完成一条即处理”时使用下文的流式 `iter_results_async` / `as_completed`。Redis 下 0.05s 兜底会回查全部未结束任务，数千任务批量等待时建议分组或结合事件订阅。
 - `wait_any[_async]` 返回首个终态任务的结果视图（失败/取消同样视为终态并正常返回视图），缺失 ID 忽略，空输入或全部缺失返回 `None`，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
 - **配方而非核心**：执行器路由通过 `neotask.executors` 注册表与逐任务 `executor_options`（`examples/35_executor_routing.py`），核心不解释 `executor_options`，路由键与稳定性由宿主注册的工厂决定；CPU 密集型任务可直接设 `executor_type="process"` 使用内置 `ProcessExecutor`（不传 ContextVar，处理器与参数需可序列化），无需路由配方；进程内轻量 fan-in 用 `wait_all` 后普通提交（`examples/36_local_fan_in.py`）。核心依赖仍为单父：不做通用事件聚合引擎，1.x 不做多父 fan-in。
 - SQLite 写路径剖析（[v1.12 报告](docs/neotask-v1.12-sqlite-write-profile.md)）：写路径约占墙钟 50%，B=16 合并事务模型预计提升 39%–41%；**v1.12 不实现** group commit，另立 C4b 实施计划评审。生产预设不会降低并发，高并发写需自行调低 `worker_concurrency` 或切换 Redis；`submit_many` 可减少事务数（900→601），但报告中 p95 延迟由 49ms 升至 2570ms，延迟敏感场景慎用。
 
 可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
 
-### 规划中：流式回收、预算护栏、重试分类与智能体实践（v1.13 草案）
+### 流式结果回收（v1.13 C1）与规划中的预算护栏 / 重试分类（C2–C4 草案）
 
-> 目前仅为规划草案（2026-12-19），未实现、未冻结 API；需在 v1.12.0 发布收口后开工。详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
+> 流式结果回收（`iter_results_async` / `as_completed`）已实现（v1.13 C1，2026-12-19）。
+> 预算护栏、重试分类与智能体实践/示例 37–39 仍为规划草案，未冻结 API；详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
 
-- **流式结果回收**：`iter_results[_async]` / `as_completed` 复用 v1.12 完成通知快路径，仓储新增内部批量读取 `get_many` 降低 Redis/SQLite 等待回查往返；`wait_all` / `wait_any` 契约不变。
-- **预算护栏（可选开启）**：任务级 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结任务；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
-- **重试分类**：新增 `NonRetryableError` 与 `report_failure(..., retryable=...)`，区分可重试与不可重试失败，复用既有重试/死信链路。
-- **智能体实践**：`agent-embedding.md` 补充流式消费、预算、重试分类、产物引用、取消边界与追踪透传，并新增示例 37–39。
+```python
+for view in pool.as_completed(ids, timeout=30):        # 同步迭代（外部线程调用）
+    handle(view)                                       # 按完成顺序逐条产出
+async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
+    handle(view)
+```
+
+- **流式结果回收**：`iter_results_async(task_ids, timeout=None)`（异步生成器，`TaskPool` / `TaskScheduler` / `TaskEngine`）与 `as_completed(task_ids, timeout=None)`（同步迭代，`TaskPool` / `TaskScheduler`；在 pool 事件循环线程内调用抛 `RuntimeError`）。输入去重保序，缺失 ID 忽略，空/全缺失立即结束；调用时已终态任务先按输入顺序产出，其余按完成顺序产出，失败/取消同样产出视图。共享截止时间超时抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`，携带 `completed` / `timed_out` / `timeout`）且不取消任务；提前退出时关闭流可释放全部完成监听器。复用 v1.12 完成通知快路径，Redis 保留 0.05s 跨进程回查，并由内部 `get_many` 仓储批量读取支撑（memory 直查、SQLite 分块 `IN`、Redis 分块 `MGET`，每批 500；非公开 API）；`wait_all` / `wait_any` 契约不变。
+- **预算护栏（可选开启，C2 草案）**：任务级 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结任务；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
+- **重试分类（C3 草案）**：新增 `NonRetryableError` 与 `report_failure(..., retryable=...)`，区分可重试与不可重试失败，复用既有重试/死信链路。
+- **智能体实践（C4 草案）**：`agent-embedding.md` 补充流式消费、预算、重试分类、产物引用、取消边界与追踪透传，并新增示例 37–39。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
 
 ### 可靠持久化事件（v1.6，默认关闭）
@@ -624,6 +632,8 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | 仅删除终态匹配任务，返回 `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | 共享截止时间并行等待；结果按输入顺序返回（缺失为 `None`），超时抛 `WaitAllTimeoutError` |
+| `pool.iter_results_async(task_ids, timeout=None)`            | 异步生成器，按完成顺序逐条产出结果视图；超时抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）且不取消任务（v1.13） |
+| `pool.as_completed(task_ids, timeout=None)`                  | 同步迭代结果视图（完成顺序；外部线程调用，pool 事件循环线程内抛 `RuntimeError`）；提前退出请关闭流（v1.13） |
 | `pool.get_idempotency_record(key)` / `pool.purge_idempotency_records(before=None)` | 查询或清理幂等记录 |
 | `pool.on_progress(handler)`                                  | 订阅进度事件                                                 |
 | `scheduler.submit_delayed(data, delay_seconds)`              | 提交延时任务                                                 |

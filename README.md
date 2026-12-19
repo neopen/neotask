@@ -520,21 +520,29 @@ with TaskPool(handler, config) as pool:
 ```
 
 - Presets accept `sqlite` / `redis` only (memory is rejected); `durable_events=True` enables `EventStoreConfig(enabled=True)` and pins `running_persist_delay=0`; other fields keep current defaults (`worker_concurrency=10`, `max_retries=3`, `idempotency_ttl=86400`, default `sqlite_path`, etc.) and can be customized with `dataclasses.replace` — this is a starting point, not full production tuning, and it does not lower concurrency. Durable events add measurable write overhead (SQLite throughput roughly halves in the profile), so enable only when needed.
-- `wait_all` now wakes from local completion notifications (memory / sqlite no longer poll storage per tick; Redis keeps a 0.05s cross-process fallback); result order, missing-ID and timeout semantics are unchanged. It is the batch aggregation API (ordered list of result views) but not a streaming API: there is no `as_completed` / incremental yield; wrap `task.completed` yourself only when you need per-task handling. On Redis the 0.05s fallback re-checks all unfinished tasks, so for thousands of tasks prefer grouped waits or event subscription.
+- `wait_all` now wakes from local completion notifications (memory / sqlite no longer poll storage per tick; Redis keeps a 0.05s cross-process fallback); result order, missing-ID and timeout semantics are unchanged. It is the batch aggregation API (ordered list of result views); for per-task streaming use `iter_results_async` / `as_completed` below. On Redis the 0.05s fallback re-checks all unfinished tasks, so for thousands of tasks prefer grouped waits or event subscription.
 - `wait_any[_async]` returns the first terminal task's result view (failed / cancelled count as terminal), ignores missing IDs, returns `None` for empty / all-missing input, and raises `WaitAnyTimeoutError` (`WAIT_ANY_TIMEOUT`) on timeout without cancelling tasks; `TaskScheduler` forwards `wait_all` / `wait_any`.
 - **Recipes, not core**: executor routing via `neotask.executors` + per-task `executor_options` (`examples/35_executor_routing.py`) — core never interprets `executor_options`, and routing keys/stability depend on the host-registered factory; CPU-bound work can set `executor_type="process"` directly to use the built-in `ProcessExecutor` (no ContextVar propagation; handler and data must be serializable) without any routing recipe. Process-local fan-in uses `wait_all` + a normal submit (`examples/36_local_fan_in.py`). Core dependencies remain single-parent: no general event-aggregation engine and no multi-parent fan-in in 1.x.
 - SQLite write-path profiling ([v1.12 profile](docs/neotask-v1.12-sqlite-write-profile.md)): write-path share is ~50% of wall time and modeled batch-16 group-commit gain is 39–41%; group commit is **not** implemented in v1.12 and is left to a separate C4b plan. The production preset does not reduce concurrency — lower `worker_concurrency` yourself or switch to Redis for write-heavy workloads; `submit_many` cuts transactions (900→601) but p95 latency rises from 49ms to 2570ms in the profile, so use it with care for latency-sensitive work.
 
 Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See the [v1.12 plan](docs/neotask-v1.12-plan.md).
 
-### Planned: Streaming, Budget Guard, Retry Classification & Agent Practices (v1.13 draft)
+### Streaming Results (v1.13 C1) & Planned Budget Guard / Retry Classification (C2–C4 draft)
 
-> Planning draft only (2026-12-19) — not implemented and no API is frozen yet; starts after v1.12.0 is released. See the [v1.13 plan](docs/neotask-v1.13-plan.md).
+> Streaming results (`iter_results_async` / `as_completed`) are implemented (v1.13 C1, 2026-12-19).
+> Budget guard, retry classification and agent practices/examples 37–39 are still planning drafts with no frozen API; see the [v1.13 plan](docs/neotask-v1.13-plan.md).
 
-- **Streaming results**: `iter_results[_async]` / `as_completed` sharing the v1.12 completion-notification fast path, plus an internal `get_many` repository batch read for Redis/SQLite wait fallbacks; `wait_all` / `wait_any` contracts stay unchanged.
-- **Budget guard (opt-in)**: per-task `max_cost` / `max_tokens`; exceeding the cap fails the task with `BUDGET_EXCEEDED` without retries. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
-- **Retry classification**: `NonRetryableError` and `report_failure(..., retryable=...)` to choose between the retry chain and immediate final failure.
-- **Agent practices**: streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation in `agent-embedding.md`, plus examples 37–39.
+```python
+for view in pool.as_completed(ids, timeout=30):        # sync iterator (external threads)
+    handle(view)                                       # yields in completion order
+async for view in pool.iter_results_async(ids, timeout=30):  # async generator
+    handle(view)
+```
+
+- **Streaming results**: `iter_results_async(task_ids, timeout=None)` (async generator; `TaskPool`, `TaskScheduler`, `TaskEngine`) and `as_completed(task_ids, timeout=None)` (sync iterator; `TaskPool`, `TaskScheduler`; raises `RuntimeError` inside the pool event-loop thread). Dedupe preserving input order, ignore missing IDs, end immediately on empty/all-missing input; already-terminal tasks yield first in input order, then the rest in completion order; failed/cancelled also yield views. Shared deadline timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`, fields `completed` / `timed_out` / `timeout`) without cancelling tasks; closing an early-exited stream releases all completion listeners. Shares the v1.12 completion-notification fast path; Redis keeps the 0.05s cross-process fallback backed by an internal `get_many` repository batch read (memory direct, SQLite chunked `IN`, Redis chunked `MGET`, batch size 500; not public API). `wait_all` / `wait_any` contracts stay unchanged.
+- **Budget guard (opt-in, C2 draft)**: per-task `max_cost` / `max_tokens`; exceeding the cap fails the task with `BUDGET_EXCEEDED` without retries. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
+- **Retry classification (C3 draft)**: `NonRetryableError` and `report_failure(..., retryable=...)` to choose between the retry chain and immediate final failure.
+- **Agent practices (C4 draft)**: streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation in `agent-embedding.md`, plus examples 37–39.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
 
 ### Reliable Durable Events (v1.6, opt-in)
@@ -649,6 +657,8 @@ How the numbers are measured:
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | Await many tasks with one shared deadline; results follow input order (`None` for missing), timeout raises `WaitAllTimeoutError` |
+| `pool.iter_results_async(task_ids, timeout=None)`            | Async generator yielding result views in completion order; timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`) without cancelling tasks (v1.13) |
+| `pool.as_completed(task_ids, timeout=None)`                  | Sync iterator yielding result views in completion order (external threads; raises `RuntimeError` on the pool event-loop thread); close the stream when breaking early (v1.13) |
 | `pool.get_idempotency_record(key)` / `pool.purge_idempotency_records(before=None)` | Inspect or clean idempotency records |
 | `pool.on_progress(handler)`                                  | Subscribe to progress events                                 |
 | `scheduler.submit_delayed(data, delay_seconds)`              | Delayed task                                                 |

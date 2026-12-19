@@ -1,8 +1,8 @@
 # NeoTask v1.13.0 实施计划（流式回收、预算护栏、重试分类与智能体实践）
 
-> 状态：草案（待评审，未开工）
-> 版本归属：v1.13.0（minor，待 v1.12.0 发布后开工）
-> 前置版本：v1.12.0（dev 基线 `e4ce4f4`，含 v1.12 边界补注 `3b79a91`，待发布）
+> 状态：部分实施（C1 已完成，C2–C4 待评审）
+> 版本归属：v1.13.0（minor）
+> 前置版本：v1.12.0（已发布；dev 基线 `e4ce4f4` 及其后合并）
 > 范围来源：用户 2026-12-19 要求评估“完善 1.12 或新增 1.13，为智能体、NeoFlow 等应用提供轻量、便捷且全面的 AI 场景基础服务”，并确认“根据建议执行”
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)、[agent-embedding.md](./agent-embedding.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)、[neotask-v2.0-plan.md](./neotask-v2.0-plan.md)、[AGENTS.md](../AGENTS.md)
 > 边界：维持单节点/SDK 嵌入定位；不新增控制面、跨节点分布式原语或多父依赖；不做模型网关、产物存储或 LLM SDK
@@ -17,16 +17,16 @@
 
 ## 实施进度
 
-- C1 未开始
-- C2 未开始
-- C3 未开始
-- C4 未开始
+- C1 已完成（2026-12-19）：`TaskRepository.get_many` 三后端与默认回退、`TaskLifecycleManager.get_many` 接入等待回查；`iter_results_async` / `as_completed`、`WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）；D1/D2/D6 按推荐落地；测试 `test_storage_get_many.py`、`test_wait_stream.py`；契约 7.6 与文档入口已同步
+- C2 未开始（待评审）
+- C3 未开始（待评审）
+- C4 未开始（待评审）
 
 ## 1. 目标与非目标
 
 ### 目标（P0）
 
-1. **流式结果回收**：新增异步流式 `iter_results[_async]` 与同步迭代 `as_completed`，
+1. **流式结果回收**：新增异步流式 `iter_results_async` 与同步迭代 `as_completed`（TaskEngine 仅异步），
    任务完成即产出结果视图，复用 `core/wait.py` 的 `_ReadyNotifier` +
    `FutureManager` 完成通知，本地路径不整批回查存储；Redis 跨进程保留 0.05s 回查兜底。
 2. **仓储批量读取（内部可选原语）**：`TaskRepository.get_many(ids)` 默认逐条回退，
@@ -74,7 +74,7 @@
 #### 3.1.1 公共 API
 
 ```python
-# TaskPool / TaskEngine 同步与异步成对提供；TaskScheduler 转发
+# TaskPool 同步 + 异步；TaskScheduler 转发；TaskEngine 仅异步（无同步 API）
 async def iter_results_async(
     task_ids: Sequence[str],
     timeout: Optional[float] = None,
@@ -86,7 +86,7 @@ def as_completed(
 ) -> Iterator[Dict[str, Any]]: ...
 ```
 
-语义（契约 7.6，待评审确认）：
+语义（契约 7.6，已实施；D1/D2 按推荐落地）：
 
 - 输入去重保序；不存在的任务 ID 忽略（不产出、不报错）；空输入或全部不存在直接结束。
 - 调用时已终态的任务按输入顺序先产出，之后按完成顺序产出其余任务的结果视图；
@@ -94,7 +94,9 @@ def as_completed(
 - 失败/取消同样视为终态并产出，不抛异常（与 `wait_all` 一致）。
 - `timeout` 为整次迭代共享截止时间；到期仍有未终态任务时抛超时异常，
   已产出的视图不回滚、不取消任务；异常携带已完成数量/未结束 ID 见 D1。
-- 消费者提前 `break` / 关闭异步生成器时清理所有 done listener，不泄漏 future 引用。
+- 消费者提前 `break` / 关闭异步生成器时清理所有 done listener，不泄漏 future 引用；
+  异步侧建议配合 `try/finally: await stream.aclose()`（或直接关闭生成器），同步侧在
+  `finally` 调用 `stream.close()`（也支持 `with` 上下文）。
 
 同步 `as_completed` 通过 `_run_coroutine` 驱动？同步迭代跨线程收集需避免事件循环内阻塞：
 实现为后台在 pool loop 上运行异步生成器并线程安全队列回传，或以 `TaskPool` 自带的
@@ -121,7 +123,7 @@ cross_process_poll_interval)`：
 - `MemoryTaskRepository`：缓存/字典直接查；
 - `SQLiteTaskRepository`：`SELECT * FROM tasks WHERE task_id IN (...)` 每批 ≤ 500
   （低于 SQLite 参数上限），保持现有关闭游标约束，回填为与输入等长列表；
-- `RedisTaskRepository`：`MGET` 一次取回，反序列化；缺失键返回 `None`；
+- `RedisTaskRepository`：`MGET` 分块取回（与 SQLite 共用 `get_many_chunk_size=500`），反序列化；缺失键返回 `None`；
 - 重复 ID 按位置重复返回；不触碰缓存（由 lifecycle 刷新逻辑决定回填）。
 
 ### 3.2 C2：预算护栏（opt-in）
@@ -285,8 +287,8 @@ cross_process_poll_interval)`：
   不误计失败统计、不重复投递事件/死信。
 - `iter_results` 同步封装涉及跨线程队列与事件循环线程归属，需要防止死锁与生成器未关闭
   导致 listener 泄漏；测试覆盖提前退出。
-- `get_many` 在 Redis 下 `MGET` 大结果集可能放大单次响应，需分块（如 ≤200）或沿用单条
-  回退阈值；SQLite `IN` 受变量上限约束必须分块。
+- `get_many` 在 Redis 下 `MGET` 大结果集可能放大单次响应，已按共用 `get_many_chunk_size=500`
+  分块（SQLite `IN` 同样受变量上限约束必须分块）。
 - 新增任务字段涉及 SQLite 列迁移与序列化兼容；`clone` 易漏字段，需单测覆盖。
 - 重试分类改动触碰 worker 失败收尾的核心分支：`report_failure(retryable=True)` 必须走
   `_handle_task_failure` 而不是 `_fail_business`，且保留 `failure_reason` 与成本落库。
@@ -294,12 +296,12 @@ cross_process_poll_interval)`：
 
 ## 9. 文档更新清单
 
-- [ ] `docs/neotask-v1.13-plan.md` 状态与实施进度（评审后更新）
+- [x] `docs/neotask-v1.13-plan.md` 状态与实施进度（C1 已完成，C2–C4 待评审）
 - [ ] `docs/neotask-execution-contract.md`：7.6 流式等待、错误码表
-      （`WAIT_STREAM_TIMEOUT` 若采纳、`NON_RETRYABLE_ERROR`、`BUDGET_EXCEEDED`）、
+      （`WAIT_STREAM_TIMEOUT` 已随 C1 生效；`NON_RETRYABLE_ERROR`、`BUDGET_EXCEEDED` 待 C2/C3）、
       任务字段/结果视图说明、检查清单
 - [ ] `docs/neotask-roadmap.md`：v1.13 行与章节、v1.12 发布状态
-- [ ] `docs/agent-embedding.md`：智能体实践六节、v1.13 标题
+- [ ] `docs/agent-embedding.md`：智能体实践六节、v1.13 标题（C1 等待说明已同步）
 - [ ] `docs/ARCHITECTURE.md`：`core/wait.py` 流式能力、仓储 `get_many`、API 表
 - [ ] `README.md` / `README_zh.md`：v1.13 功能与边界条目
 - [ ] `AGENTS.md` / `CLAUDE.md`：版本现状、等待/预算/重试说明

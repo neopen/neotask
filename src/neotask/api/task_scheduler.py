@@ -18,12 +18,15 @@ import uuid
 from datetime import datetime, timedelta
 from typing import (
     Any,
+    AsyncGenerator,
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
+    Sequence,
     Union,
 )
 
@@ -1327,6 +1330,27 @@ class TaskScheduler:
     ) -> Optional[Dict[str, Any]]:
         """等待任一任务结束（异步）；语义同 :meth:`TaskPool.wait_any_async`。"""
         return await self._pool.wait_any_async(task_ids, timeout)
+
+    async def iter_results_async(
+            self,
+            task_ids: Sequence[str],
+            timeout: Optional[float] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """流式等待任务结束（异步）；语义同 :meth:`TaskPool.iter_results_async`。"""
+        stream = self._pool.iter_results_async(task_ids, timeout)
+        try:
+            async for view in stream:
+                yield view
+        finally:
+            await stream.aclose()
+
+    def as_completed(
+            self,
+            task_ids: Sequence[str],
+            timeout: Optional[float] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """流式等待任务结束（同步迭代）；语义同 :meth:`TaskPool.as_completed`。"""
+        return self._pool.as_completed(task_ids, timeout)
 
     def get_status(self, task_id: str) -> Optional[str]:
         """获取任务状态

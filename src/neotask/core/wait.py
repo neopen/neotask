@@ -15,14 +15,20 @@ import threading
 from typing import (
     TYPE_CHECKING,
     Any,
+    AsyncGenerator,
     Callable,
     Dict,
     List,
     Optional,
+    Sequence,
     Set,
 )
 
-from neotask.common.exceptions import WaitAllTimeoutError, WaitAnyTimeoutError
+from neotask.common.exceptions import (
+    WaitAllTimeoutError,
+    WaitAnyTimeoutError,
+    WaitStreamTimeoutError,
+)
 from neotask.models.task import Task
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
@@ -402,3 +408,140 @@ async def wait_any_task(
             future.remove_done_listener(notify)
         waiters.clear()
     return None
+
+
+async def iter_results_async(
+    lifecycle: "TaskLifecycleManager",
+    task_ids: Sequence[str],
+    timeout: Optional[float] = None,
+    *,
+    cross_process_poll_interval: Optional[float] = None,
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """流式等待任务进入终态，逐条产出结果视图（契约 7.6）。
+
+    - 输入去重保序；缺失 ID 忽略；空输入或全部缺失直接结束
+    - 调用时已终态的任务按输入顺序先产出，其余按完成顺序产出
+    - 失败/取消同样产出，不抛异常；每个唯一 task_id 恰好产出一次
+    - 共享截止时间；超时抛 :class:`WaitStreamTimeoutError`，不取消任务
+    - 消费者提前退出或关闭生成器时清理全部完成监听器
+    """
+    order = list(dict.fromkeys(task_ids))
+    if not order:
+        return
+
+    pending: Set[str] = set(order)
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+    notifier = _ReadyNotifier(loop)
+    notify = notifier.notify
+    waiters: Dict[str, TaskFuture] = {}
+    spent: Set[str] = set()
+    completed = 0
+
+    async def _register(task_id: str) -> None:
+        if task_id in waiters or task_id in spent:
+            return
+        future = await lifecycle.completion_future(task_id)
+        waiters[task_id] = future
+        future.add_done_listener(notify)
+
+    async def _refresh(ids: List[str]) -> List[Dict[str, Any]]:
+        ids = [task_id for task_id in dict.fromkeys(ids) if task_id in pending]
+        if not ids:
+            return []
+        fetched = await _fetch_tasks(lifecycle, ids)
+        views: List[Dict[str, Any]] = []
+        for task_id, task in zip(ids, fetched):
+            if task_id not in pending:
+                continue
+            if task is None:
+                pending.discard(task_id)
+                _drop_waiter(waiters, spent, task_id, notify)
+                continue
+            if task.status.is_terminal():
+                view = build_result_view(task)
+                pending.discard(task_id)
+                _drop_waiter(waiters, spent, task_id, notify)
+                views.append(view)
+                continue
+            future = waiters.get(task_id)
+            if future is not None and future.is_completed:
+                _drop_waiter(waiters, spent, task_id, notify)
+                spent.add(task_id)
+        return views
+
+    def _poll_interval() -> Optional[float]:
+        if cross_process_poll_interval is not None:
+            return cross_process_poll_interval
+        if spent:
+            return WAIT_POLL_INTERVAL
+        return None
+
+    def _timed_out_ids() -> List[str]:
+        return [task_id for task_id in order if task_id in pending]
+
+    try:
+        for task_id in order:
+            await _register(task_id)
+        for view in await _refresh(order):
+            completed += 1
+            yield view
+
+        while pending:
+            ready = [
+                task_id
+                for task_id in notifier.take_ready()
+                if task_id in pending and task_id not in spent
+            ]
+            if ready:
+                for view in await _refresh(ready):
+                    completed += 1
+                    yield view
+                continue
+
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise WaitStreamTimeoutError(
+                    completed=completed,
+                    timed_out=_timed_out_ids(),
+                    timeout=timeout,
+                )
+            interval = _poll_interval()
+            if interval is None:
+                window = remaining
+            elif remaining is None:
+                window = interval
+            else:
+                window = min(interval, remaining)
+
+            ready = [
+                task_id
+                for task_id in await notifier.wait_ready(window)
+                if task_id in pending and task_id not in spent
+            ]
+            if ready:
+                for view in await _refresh(ready):
+                    completed += 1
+                    yield view
+                continue
+
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise WaitStreamTimeoutError(
+                    completed=completed,
+                    timed_out=_timed_out_ids(),
+                    timeout=timeout,
+                )
+            if interval is not None:
+                if cross_process_poll_interval is not None:
+                    poll_ids = [task_id for task_id in order if task_id in pending]
+                else:
+                    poll_ids = [task_id for task_id in order if task_id in spent]
+                for view in await _refresh(poll_ids):
+                    completed += 1
+                    yield view
+    finally:
+        notifier.close()
+        for future in waiters.values():
+            future.remove_done_listener(notify)
+        waiters.clear()

@@ -226,18 +226,18 @@ with TaskPool(handler, config) as pool:
 - `production` 仅接受 `sqlite` / `redis`（拒绝 memory）；`durable_events=True` 开启持久化事件并固定 `running_persist_delay=0`；其余字段保持默认，用 `dataclasses.replace` 定制。
 - `wait_all` 本地由完成通知唤醒（memory/sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查），返回结构与超时语义不变。
 - `wait_any[_async]`：返回首个终态任务的结果视图（失败/取消同样正常返回视图）；缺失忽略、空/全缺失返回 `None`；超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
+- 流式回收（v1.13 C1）：`iter_results_async(task_ids, timeout=None)`（异步生成器，`TaskPool` / `TaskScheduler` / `TaskEngine`）与 `as_completed(task_ids, timeout=None)`（同步迭代，`TaskPool` / `TaskScheduler`；pool 事件循环线程内调用抛 `RuntimeError`）按完成顺序逐条产出结果视图；去重保序、缺失忽略、失败/取消同样产出视图；共享截止超时抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）且不取消任务；提前退出请关闭流释放监听器。`wait_all` / `wait_any` 契约不变。
 - 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
 
-### 规划中（v1.13 草案，未实现）
+### 规划中（v1.13 C2–C4 草案，未实现）
 
-规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下 API 均不可用：
+流式回收（C1）已可用，见上文“生产预设与等待（v1.12）”的流式回收条目。规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下 API 均不可用：
 
-- 流式回收 `iter_results[_async]` / `as_completed`（复用本地完成通知，Redis 保留 0.05s 回查兜底）；
 - 任务级预算护栏 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结（协作式，不打断在途调用）；
 - 重试分类 `NonRetryableError` 与 `report_failure(..., retryable=...)`；
 - 智能体实践文档与示例 37–39。
 
-当前请继续使用 `wait_all` / `wait_any` 与 `report_failure` 的既有能力，不要生成上述未实现 API 的代码。
+当前请使用已有的 `wait_all` / `wait_any` / `iter_results_async` / `as_completed` 与 `report_failure` 既有能力，不要生成上述未实现 API 的代码。
 
 ### 统计与监控
 

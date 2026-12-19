@@ -47,6 +47,7 @@ class TaskErrorCode:
     QUERY_FIELD_UNSUPPORTED = "QUERY_FIELD_UNSUPPORTED"
     WAIT_ALL_TIMEOUT = "WAIT_ALL_TIMEOUT"
     WAIT_ANY_TIMEOUT = "WAIT_ANY_TIMEOUT"
+    WAIT_STREAM_TIMEOUT = "WAIT_STREAM_TIMEOUT"
 
 
 def truncate_traceback(text: str, max_bytes: int) -> Optional[str]:

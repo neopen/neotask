@@ -12,6 +12,7 @@ See LICENSE File For Details.
 
 import asyncio
 import inspect
+import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -19,13 +20,17 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
 from typing import (
     Any,
+    AsyncGenerator,
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
+    Sequence,
     Union,
+    cast,
 )
 
 from neotask.common.constants import EventType, RequeueSource, SystemPriority
@@ -50,6 +55,9 @@ from neotask.core.wait import (
     build_result_view,
     wait_all_tasks,
     wait_any_task,
+)
+from neotask.core.wait import (
+    iter_results_async as _iter_results_async,
 )
 from neotask.distributed.coordinator import Coordinator, CoordinatorConfig
 from neotask.distributed.node import NodeManager
@@ -116,6 +124,125 @@ class MetricsSubscription:
         except RuntimeError:
             # 事件循环已关闭，任务随循环一起结束
             pass
+
+
+class _SyncResultStream:
+    """同步迭代桥接：在 TaskPool 事件循环消费异步生成器，经线程安全队列回传。
+
+    ``close()`` 会取消后台生产者任务并等待异步生成器清理完成，避免提前退出时
+    遗留完成监听器或后台协程。
+    """
+
+    def __init__(
+            self,
+            async_iter_factory: Callable[..., AsyncGenerator[Dict[str, Any], None]],
+            task_ids: Sequence[str],
+            timeout: Optional[float],
+            *,
+            loop: asyncio.AbstractEventLoop,
+            loop_thread: Optional[threading.Thread],
+    ):
+        self._async_iter_factory = async_iter_factory
+        self._task_ids = list(task_ids)
+        self._timeout = timeout
+        self._loop = loop
+        self._loop_thread = loop_thread
+        self._queue: queue.Queue[tuple] = queue.Queue()
+        self._lock = threading.Lock()
+        self._task: Optional[asyncio.Task] = None
+        self._started = False
+        self._closed = False
+        self._done = threading.Event()
+
+    def __iter__(self) -> "_SyncResultStream":
+        return self
+
+    def __enter__(self) -> "_SyncResultStream":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close(wait=False)
+        except BaseException:
+            pass
+
+    def _start(self) -> None:
+        self._started = True
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self._closed = True
+            self._done.set()
+            raise RuntimeError("TaskPool not started. Call start() first.")
+
+        def _schedule() -> None:
+            task = loop.create_task(self._consume())
+            with self._lock:
+                if self._closed:
+                    task.cancel()
+                else:
+                    self._task = task
+
+        try:
+            loop.call_soon_threadsafe(_schedule)
+        except RuntimeError as exc:
+            self._closed = True
+            self._done.set()
+            raise RuntimeError("TaskPool stopped while starting result stream") from exc
+
+    async def _consume(self) -> None:
+        agen = self._async_iter_factory(self._task_ids, self._timeout)
+        try:
+            async for view in agen:
+                if self._closed:
+                    break
+                self._queue.put(("item", view))
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            if not self._closed:
+                self._queue.put(("error", exc))
+        finally:
+            try:
+                await agen.aclose()
+            except BaseException:
+                pass
+            if not self._closed:
+                self._queue.put(("done", None))
+            self._done.set()
+
+    def __next__(self) -> Dict[str, Any]:
+        if self._closed:
+            raise StopIteration
+        if not self._started:
+            self._start()
+        kind, payload = self._queue.get()
+        if kind == "item":
+            return cast(Dict[str, Any], payload)
+        if kind == "error":
+            self._closed = True
+            raise payload
+        self._closed = True
+        raise StopIteration
+
+    def close(self, wait: bool = True) -> None:
+        with self._lock:
+            self._closed = True
+            task = self._task
+        if task is None:
+            self._done.set()
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+        if wait:
+            timeout = 1.0 if loop is not None and loop.is_running() else 0.1
+            self._done.wait(timeout=timeout)
 
 
 class TaskPool:
@@ -1638,6 +1765,59 @@ class TaskPool:
             task_ids,
             timeout,
             cross_process_poll_interval=self._wait_cross_process_interval(),
+        )
+
+    async def iter_results_async(
+            self,
+            task_ids: Sequence[str],
+            timeout: Optional[float] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """流式等待任务结束，按完成顺序逐条产出结果视图（异步）。
+
+        - 输入去重保序；缺失 ID 忽略；空输入或全部缺失直接结束
+        - 调用时已终态的任务按输入顺序先产出，其余按完成顺序产出
+        - 失败/取消同样产出结果视图，不抛异常
+        - ``timeout`` 为整次迭代共享截止时间，超时抛
+          :class:`WaitStreamTimeoutError`（不取消任务）
+        - 提前退出 / 关闭生成器时清理全部完成监听器
+        """
+        stream = _iter_results_async(
+            self._lifecycle,
+            task_ids,
+            timeout,
+            cross_process_poll_interval=self._wait_cross_process_interval(),
+        )
+        try:
+            async for view in stream:
+                yield view
+        finally:
+            await stream.aclose()
+
+    def as_completed(
+            self,
+            task_ids: Sequence[str],
+            timeout: Optional[float] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """流式等待任务结束（同步迭代）；语义同 :meth:`iter_results_async`。
+
+        不允许在 TaskPool 事件循环线程（任务执行体）内调用，否则抛
+        ``RuntimeError``；任务内请使用 ``iter_results_async``。
+        """
+        loop = self._loop
+        loop_thread = self._loop_thread
+        if loop is None or loop.is_closed():
+            raise RuntimeError("TaskPool not started. Call start() first.")
+        if threading.current_thread() is loop_thread:
+            raise RuntimeError(
+                "TaskPool sync API cannot be called from inside a task running "
+                "on the pool's event loop; use iter_results_async instead."
+            )
+        return _SyncResultStream(
+            self.iter_results_async,
+            task_ids,
+            timeout,
+            loop=loop,
+            loop_thread=loop_thread,
         )
 
     def _wait_cross_process_interval(self) -> Optional[float]:

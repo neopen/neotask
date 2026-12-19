@@ -228,6 +228,31 @@ class WaitAnyTimeoutError(TaskSchedulerError):
         self.code = "WAIT_ANY_TIMEOUT"
 
 
+class WaitStreamTimeoutError(TaskSchedulerError):
+    """流式结果回收（``iter_results_async`` / ``as_completed``）超过共享截止时间（v1.13）。
+
+    Args:
+        completed: 超时前已产出的结果视图数量
+        timed_out: 仍未结束且存在的唯一 task_id 列表（输入顺序）
+        timeout: 本次共享截止时间
+    """
+
+    def __init__(
+            self,
+            completed: int,
+            timed_out: list,
+            timeout: Optional[float],
+    ):
+        super().__init__(
+            f"stream results timed out after {timeout}s; "
+            f"{completed} completed, {len(timed_out)} task(s) still pending"
+        )
+        self.completed = completed
+        self.timed_out = timed_out
+        self.timeout = timeout
+        self.code = "WAIT_STREAM_TIMEOUT"
+
+
 class ParentTaskNotFoundError(TaskSchedulerError):
     """依赖父任务不存在（v1.11）
 

@@ -14,11 +14,13 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import (
     Any,
+    AsyncGenerator,
     Dict,
     Iterable,
     List,
     Mapping,
     Optional,
+    Sequence,
     Union,
 )
 
@@ -44,6 +46,9 @@ from neotask.core.wait import (
     build_result_view,
     wait_all_tasks,
     wait_any_task,
+)
+from neotask.core.wait import (
+    iter_results_async as _iter_results_async,
 )
 from neotask.event.bus import EventBus
 from neotask.event.durable import DurableEventDispatcher
@@ -871,6 +876,25 @@ class TaskEngine:
             timeout,
             cross_process_poll_interval=self._wait_cross_process_interval(),
         )
+
+    async def iter_results_async(
+            self,
+            task_ids: Sequence[str],
+            timeout: Optional[float] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """流式等待任务结束，按完成顺序逐条产出结果视图（异步）。"""
+        assert self._lifecycle_manager is not None
+        stream = _iter_results_async(
+            self._lifecycle_manager,
+            task_ids,
+            timeout,
+            cross_process_poll_interval=self._wait_cross_process_interval(),
+        )
+        try:
+            async for view in stream:
+                yield view
+        finally:
+            await stream.aclose()
 
     def _wait_cross_process_interval(self) -> Optional[float]:
         """Redis 共享队列可能由其它进程完成任务，等待需保留仓储轮询兜底。"""

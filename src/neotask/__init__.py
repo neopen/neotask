@@ -41,6 +41,7 @@ from neotask.common.exceptions import (
     UnsupportedQueryError,
     WaitAllTimeoutError,
     WaitAnyTimeoutError,
+    WaitStreamTimeoutError,
 )
 
 # Checkpoint 断点续跑
@@ -353,4 +354,5 @@ __all__ = [
     "UnsupportedQueryError",
     "WaitAllTimeoutError",
     "WaitAnyTimeoutError",
+    "WaitStreamTimeoutError",
 ]

@@ -32,6 +32,8 @@ TaskPool(executor=None, config=None)
 | `wait_all_async(task_ids, timeout=None)` | `List[Dict \| None]` | Async wait all |
 | `wait_any(task_ids, timeout=None)` | `Dict \| None` | First terminal task result view; `None` if empty/all missing; timeout raises `WaitAnyTimeoutError` (v1.12) |
 | `wait_any_async(task_ids, timeout=None)` | `Dict \| None` | Async wait any (v1.12) |
+| `iter_results_async(task_ids, timeout=None)` | `AsyncIterator[Dict]` | Yield result views in completion order; shared-deadline timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`) without cancelling tasks (v1.13) |
+| `as_completed(task_ids, timeout=None)` | `Iterator[Dict]` | Sync streaming iterator (external threads; raises `RuntimeError` on the pool event-loop thread); close when breaking early (v1.13) |
 
 ### Querying
 
@@ -112,7 +114,7 @@ TaskScheduler(executor=None, config=None)
 
 ### Delegated Methods (to TaskPool)
 
-`submit`, `wait_for_result`, `get_status`, `get_result`, `get_task`, `cancel`, `delete`, `retry`, `get_stats`, `pause`, `resume`, `clear_queue`, `on_created`, `on_started`, `on_completed`, `on_failed`, `on_cancelled`
+`submit`, `wait_for_result`, `wait_all`, `wait_any`, `iter_results_async`, `as_completed`, `get_status`, `get_result`, `get_task`, `cancel`, `delete`, `retry`, `get_stats`, `pause`, `resume`, `clear_queue`, `on_created`, `on_started`, `on_completed`, `on_failed`, `on_cancelled`
 
 ---
 

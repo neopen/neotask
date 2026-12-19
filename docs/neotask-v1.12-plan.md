@@ -56,6 +56,14 @@
   增加 1ms，门槛全部通过（`proceed_to_c4b = true`）。按决策 D4 不改写路径，
   建议另立 C4b 实施计划评审。
 
+### 边界补注（2026-12-19，复查代码后补充）
+
+- **高并发结果回收**：`wait_all` 已是批量聚合 API（顺序、重复 ID、缺失、超时语义完整），缺口是流式/增量回收（无 `as_completed`）；仅在需要“每完成一条即处理”时基于 `task.completed` 自封装，纯批量等待直接用 `wait_all`。Redis 路径每 0.05s 对全部 `pending` 任务回查（`core/wait.py`），数千任务时仓储压力为 O(N)/tick，建议分组等待或结合事件订阅；memory / sqlite 单进程只回查就绪与 `spent` 任务。
+- **多父 fan-in**：保持仅进程内示例配方，无重启恢复、无多进程一致性；1.x 核心不提供多父依赖，强依赖多源汇总应评估 2.0 / NeoFlow 或自建。
+- **执行器路由**：核心不解释 `executor_options`，路由键与稳定性取决于宿主注册的工厂；CPU 密集任务可直接设 `TaskPoolConfig.executor_type="process"` 使用内置 `ProcessExecutor`（不传 ContextVar，处理器与参数需可序列化），无需路由配方。
+- **SQLite 写路径**：`production("sqlite")` 不调整 `worker_concurrency` / 重试 / TTL，不自动降并发；高并发写应手动调低并发或切换 Redis。`submit_many` 可减少事务数（剖面报告 900→601，4.3 节），但 p95 延迟由 49ms 升至 2570ms；`durable_events=True` 在 SQLite 下吞吐约减半（100.9→48.9/s）。
+- **生产预设**：仅覆盖存储、Redis 锁、事件开关与 `running_persist_delay`，其余保持既有默认（默认 `sqlite_path`、`max_retries=3`、`worker_concurrency=10` 等），是起点配置而非完整生产调优；`SchedulerConfig.production` 的 Redis `lock_type="redis"` 由 `TaskScheduler` 组装内部配置时设置。
+
 ## 1. 目标与非目标
 
 ### 目标（P0）

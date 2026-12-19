@@ -503,11 +503,11 @@ with TaskPool(handler, config) as pool:
     views = pool.wait_all(ids, timeout=30)   # 与 v1.7 相同的契约与返回结构
 ```
 
-- 预设仅接受 `sqlite` / `redis`（拒绝 memory）；`durable_events=True` 开启 `EventStoreConfig(enabled=True)` 并固定 `running_persist_delay=0`；其余字段保持既有默认，可用 `dataclasses.replace` 定制。
-- `wait_all` 本地由完成通知唤醒（memory / sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查兜底）；返回顺序、缺失 `null`、共享截止与超时语义不变。
+- 预设仅接受 `sqlite` / `redis`（拒绝 memory）；`durable_events=True` 开启 `EventStoreConfig(enabled=True)` 并固定 `running_persist_delay=0`；其余字段保持既有默认（`worker_concurrency=10`、`max_retries=3`、`idempotency_ttl=86400`、默认 `sqlite_path` 等），可用 `dataclasses.replace` 定制——它是起点配置，不自动降低并发或调整重试/TTL。`durable_events=True` 有明显写入开销（剖析报告中 SQLite 吞吐约减半），按需开启。
+- `wait_all` 本地由完成通知唤醒（memory / sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查兜底）；返回顺序、缺失 `null`、共享截止与超时语义不变。它本身就是批量聚合 API（结果视图列表），但不是流式 API：没有 `as_completed`/逐条产出，需要“每完成一条即处理”时再基于 `task.completed` 自封装。Redis 下 0.05s 兜底会回查全部未结束任务，数千任务批量等待时建议分组或结合事件订阅。
 - `wait_any[_async]` 返回首个终态任务的结果视图（失败/取消同样视为终态并正常返回视图），缺失 ID 忽略，空输入或全部缺失返回 `None`，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
-- **配方而非核心**：执行器路由通过 `neotask.executors` 注册表与逐任务 `executor_options`（`examples/35_executor_routing.py`）；进程内轻量 fan-in 用 `wait_all` 后普通提交（`examples/36_local_fan_in.py`）。核心依赖仍为单父：不做通用事件聚合引擎，1.x 不做多父 fan-in。
-- SQLite 写路径剖析（[v1.12 报告](docs/neotask-v1.12-sqlite-write-profile.md)）：写路径约占墙钟 50%，B=16 合并事务模型预计提升 39%–41%；**v1.12 不实现** group commit，另立 C4b 实施计划评审。
+- **配方而非核心**：执行器路由通过 `neotask.executors` 注册表与逐任务 `executor_options`（`examples/35_executor_routing.py`），核心不解释 `executor_options`，路由键与稳定性由宿主注册的工厂决定；CPU 密集型任务可直接设 `executor_type="process"` 使用内置 `ProcessExecutor`（不传 ContextVar，处理器与参数需可序列化），无需路由配方；进程内轻量 fan-in 用 `wait_all` 后普通提交（`examples/36_local_fan_in.py`）。核心依赖仍为单父：不做通用事件聚合引擎，1.x 不做多父 fan-in。
+- SQLite 写路径剖析（[v1.12 报告](docs/neotask-v1.12-sqlite-write-profile.md)）：写路径约占墙钟 50%，B=16 合并事务模型预计提升 39%–41%；**v1.12 不实现** group commit，另立 C4b 实施计划评审。生产预设不会降低并发，高并发写需自行调低 `worker_concurrency` 或切换 Redis；`submit_many` 可减少事务数（900→601），但报告中 p95 延迟由 49ms 升至 2570ms，延迟敏感场景慎用。
 
 可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
 

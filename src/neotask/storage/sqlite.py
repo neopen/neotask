@@ -1244,6 +1244,34 @@ class SQLiteTaskRepository(TaskRepository):
         await self._conn.commit()
         return len(params) if cursor.rowcount < 0 else cursor.rowcount
 
+    async def get_many(self, task_ids: Sequence[str]) -> List[Optional[Task]]:
+        """批量读取任务；分块 ``IN`` 查询，返回列表与输入等长。"""
+        if not task_ids:
+            return []
+        await self._ensure_init()
+        unique_ids = list(dict.fromkeys(task_ids))
+        found: Dict[str, Task] = {}
+        chunk_size = self.get_many_chunk_size
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start:start + chunk_size]
+            placeholders = ",".join("?" * len(chunk))
+            cursor = await self._conn.execute(
+                f"SELECT * FROM tasks WHERE task_id IN ({placeholders})",
+                chunk,
+            )
+            try:
+                rows = await cursor.fetchall()
+                columns = [desc[0] for desc in cursor.description]
+            finally:
+                # 同 get()：必须关闭游标，避免未耗尽 SELECT 持有读事务导致
+                # WAL 下后续写入读转写升级失败。
+                await cursor.close()
+            for row in rows:
+                record = dict(zip(columns, row))
+                task = _row_to_task(record)
+                found[task.task_id] = task
+        return [found.get(task_id) for task_id in task_ids]
+
     async def get(self, task_id: str) -> Optional[Task]:
         await self._ensure_init()
         cursor = await self._conn.execute(

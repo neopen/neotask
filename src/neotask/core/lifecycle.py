@@ -586,38 +586,12 @@ class TaskLifecycleManager:
             await self._future_manager.remove(task_id)
         return deleted
 
-    async def get_task(self, task_id: str, refresh: bool = False) -> Optional[Task]:
-        """获取任务
-
-        同一实例内的所有状态写入（start/complete/fail/cancel/update_status）都会
-        同步刷新缓存，故缓存对本实例始终权威。跨实例场景（多进程/多节点共享
-        同一存储）下缓存可能落后于其它实例写入的状态与 ``__signal__`` 数据，
-        执行与唤醒判定需要最新数据时应传 ``refresh=True`` 回查存储。
-
-        Args:
-            task_id: 任务 ID
-            refresh: 为 True 时绕过缓存直接读存储，并用读到的对象刷新缓存
-
-        Returns:
-            任务对象；不存在时返回 None
-        """
-        if self._cache_enabled and not refresh:
-            with self._lock:
-                if task_id in self._cache:
-                    return self._cache[task_id]
-
-        # 读取期间本地可能完成状态转换（如 start_task 写入 RUNNING）。仓储快照
-        # 早于这些写入，直接回填会把新状态覆盖回 PENDING，随后 complete_task
-        # 会误判状态并拒绝收尾。读取前记录缓存对象身份，回填时若已被替换或
-        # 丢弃，则以缓存中的本地状态为准（它一定比本次读取更新）。
-        cached_before = None
-        if self._cache_enabled:
-            with self._lock:
-                cached_before = self._cache.get(task_id)
-
-        # 从存储获取
-        task = await self._task_repo.get(task_id)
-
+    def _merge_fetched_task(
+            self,
+            task_id: str,
+            task: Optional[Task],
+            cached_before: Optional[Task],
+    ) -> Optional[Task]:
         if task and self._cache_enabled:
             with self._lock:
                 cached = self._cache.get(task_id)
@@ -649,8 +623,77 @@ class TaskLifecycleManager:
                     self._cache[task_id] = merged
                     return merged
                 self._cache[task_id] = task
-
         return task
+
+    async def get_task(self, task_id: str, refresh: bool = False) -> Optional[Task]:
+        """获取任务
+
+        同一实例内的所有状态写入（start/complete/fail/cancel/update_status）都会
+        同步刷新缓存，故缓存对本实例始终权威。跨实例场景（多进程/多节点共享
+        同一存储）下缓存可能落后于其它实例写入的状态与 ``__signal__`` 数据，
+        执行与唤醒判定需要最新数据时应传 ``refresh=True`` 回查存储。
+
+        Args:
+            task_id: 任务 ID
+            refresh: 为 True 时绕过缓存直接读存储，并用读到的对象刷新缓存
+
+        Returns:
+            任务对象；不存在时返回 None
+        """
+        if self._cache_enabled and not refresh:
+            with self._lock:
+                if task_id in self._cache:
+                    return self._cache[task_id]
+
+        # 读取期间本地可能完成状态转换（如 start_task 写入 RUNNING）。仓储快照
+        # 早于这些写入，直接回填会把新状态覆盖回 PENDING，随后 complete_task
+        # 会误判状态并拒绝收尾。读取前记录缓存对象身份，回填时若已被替换或
+        # 丢弃，则以缓存中的本地状态为准（它一定比本次读取更新）。
+        cached_before = None
+        if self._cache_enabled:
+            with self._lock:
+                cached_before = self._cache.get(task_id)
+
+        # 从存储获取
+        task = await self._task_repo.get(task_id)
+        return self._merge_fetched_task(task_id, task, cached_before)
+
+    async def get_many(
+            self,
+            task_ids: Sequence[str],
+            refresh: bool = False,
+    ) -> List[Optional[Task]]:
+        """批量获取任务；返回列表与输入等长，重复 ID 在各自位置重复。
+
+        ``refresh=True`` 时绕过缓存批量回查仓储并刷新缓存，语义与逐条
+        :meth:`get_task` 一致；等待类 API 用它把每轮回查合并为一次批量读取。
+        """
+        if not task_ids:
+            return []
+        unique_ids = list(dict.fromkeys(task_ids))
+        results: Dict[str, Optional[Task]] = {}
+        cached_before: Dict[str, Optional[Task]] = {}
+
+        if self._cache_enabled:
+            with self._lock:
+                if not refresh:
+                    for task_id in unique_ids:
+                        if task_id in self._cache:
+                            results[task_id] = self._cache[task_id]
+                for task_id in unique_ids:
+                    if task_id not in results:
+                        cached_before[task_id] = self._cache.get(task_id)
+
+        fetch_ids = [task_id for task_id in unique_ids if task_id not in results]
+        if fetch_ids:
+            fetched = await self._task_repo.get_many(fetch_ids)
+            for task_id, task in zip(fetch_ids, fetched):
+                results[task_id] = self._merge_fetched_task(
+                    task_id,
+                    task,
+                    cached_before.get(task_id),
+                )
+        return [results.get(task_id) for task_id in task_ids]
 
     async def update_status(
             self,

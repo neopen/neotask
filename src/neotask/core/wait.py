@@ -125,6 +125,18 @@ def _drop_waiter(
         future.remove_done_listener(listener)
 
 
+async def _fetch_tasks(
+    lifecycle: "TaskLifecycleManager",
+    task_ids: List[str],
+) -> List[Optional[Task]]:
+    batch_getter = getattr(lifecycle, "get_many", None)
+    if callable(batch_getter):
+        return list(await batch_getter(task_ids, refresh=True))
+    return list(await asyncio.gather(
+        *(lifecycle.get_task(task_id, refresh=True) for task_id in task_ids)
+    ))
+
+
 async def wait_all_tasks(
     lifecycle: "TaskLifecycleManager",
     task_ids: List[str],
@@ -164,9 +176,7 @@ async def wait_all_tasks(
         ids = [task_id for task_id in dict.fromkeys(ids) if task_id in pending]
         if not ids:
             return
-        fetched = await asyncio.gather(
-            *(lifecycle.get_task(task_id, refresh=True) for task_id in ids)
-        )
+        fetched = await _fetch_tasks(lifecycle, ids)
         for task_id, task in zip(ids, fetched):
             indexes = pending.get(task_id)
             if indexes is None:
@@ -298,9 +308,7 @@ async def wait_any_task(
         ids = [task_id for task_id in dict.fromkeys(ids) if task_id in active_ids]
         if not ids:
             return None
-        fetched = await asyncio.gather(
-            *(lifecycle.get_task(task_id, refresh=True) for task_id in ids)
-        )
+        fetched = await _fetch_tasks(lifecycle, ids)
         found: Optional[Dict[str, Any]] = None
         for task_id, task in zip(ids, fetched):
             if task_id not in active_ids:

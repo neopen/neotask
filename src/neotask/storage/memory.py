@@ -363,6 +363,16 @@ class MemoryTaskRepository(TaskRepository):
                 debug(f"Task {task_id} not found in memory repository")
             return None
 
+    async def get_many(self, task_ids: Sequence[str]) -> List[Optional[Task]]:
+        """批量获取任务（返回独立副本，重复 ID 按位置重复）"""
+        if not task_ids:
+            return []
+        with self._lock:
+            return [
+                task.clone() if task is not None else None
+                for task in (self._tasks.get(task_id) for task_id in task_ids)
+            ]
+
     async def delete(
             self,
             task_id: str,

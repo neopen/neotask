@@ -263,8 +263,22 @@ graph LR
 SQLite / Redis 按 `get_many_chunk_size=500` 分块 `IN` / `MGET`），`TaskLifecycleManager.get_many`
 接入等待回查，返回等长列表并保留重复 / 缺失位置；`wait_all` / `wait_any` 契约不变。
 
-规划中（v1.13 草案，未实现，C2–C4）：任务级 `max_cost` / `max_tokens` 预算护栏、
-`NonRetryableError` 与可重试 `report_failure`、智能体实践与示例 37–39。详见
+预算护栏（v1.13 C2）：`models/task.py` 新增 `max_cost` / `max_tokens`，`models/task_fields.py`
+负责校验（非负、有限、拒绝 `bool` 与错误类型）及 `submit_batch` 结构化条目解析（仅当条目为
+映射、`data` 为映射且包含 `max_cost` 或 `max_tokens`）；Memory / SQLite / Redis 直接持久化，
+SQLite 老库启动时自动 `ALTER TABLE ADD COLUMN`。`core/lifecycle.py:apply_cost` 是唯一强制
+执行点：合并并持久化成本后，对非终态任务按**严格大于**判定（`estimated_cost > max_cost` 或
+`tokens_in + tokens_out > max_tokens`），越界经既有 `fail_task` CAS 以 `BUDGET_EXCEEDED`
+（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本，不重试、不进
+死信；终态任务只追加成本并发布 `task.cost_reported`。Worker 成功 / 失败 / 重试 / 取消分支
+统一经 `_persist_cost` 调用 `apply_cost`，`complete_task` / `fail_task` 的 `cost_applied`
+避免重复累加；进程执行器通过 `pool.report_cost` 走同一路径。`core/budget.py` 提供只读快照
+构造与 `remaining_budget()`（通过 ContextVar provider 绑定 worker 执行上下文，async / thread
+可见，process 不可见，无预算或上下文外返回 `None`）；`core/explain.py` 仅在配置预算时附加
+可选 `budget` 段（`schema_version` 仍为 1）。契约见 §7.7。
+
+规划中（v1.13 草案，未实现，C3–C4）：`NonRetryableError` 与可重试 `report_failure`、
+智能体实践与示例 37–39。详见
 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
 
 ### 智能体嵌入上下文与运维入口（v1.10）
@@ -468,6 +482,7 @@ result = pool.wait_for_result(task_id)
 | `submit(data, task_id=None, priority=2, delay=0, ttl=3600)` | 提交即时任务，返回 task_id |
 | `submit_async(...)`                                         | 异步提交任务               |
 | `submit_batch(tasks, priority=2, partial_on_error=False)`   | 批量提交任务（默认全有或全无，失败抛 `BatchSubmitError`） |
+| `submit(..., max_cost=0.25, max_tokens=10_000)`             | 任务级成本 / Token 预算上限（v1.13 C2；`submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 同样支持；越界以 `BUDGET_EXCEEDED` 非重试终结） |
 | `wait_for_result(task_id, timeout=300)`                     | 同步等待任务完成           |
 | `wait_for_result_async(task_id, timeout)`                   | 异步等待任务完成           |
 | `wait_all(task_ids, timeout)`                               | 等待所有任务完成           |
@@ -482,7 +497,8 @@ result = pool.wait_for_result(task_id)
 | `delete(task_id)`                                           | 删除任务                   |
 | `retry(task_id, delay=0)`                                   | 重试失败的任务             |
 | `submit_chain(steps, parent_task_id=None, inject_parent_result=False)` | 顺序提交单父依赖链（v1.11） |
-| `explain_task(task_id)`                                     | 只读任务解释 schema v1（v1.11） |
+| `explain_task(task_id)`                                     | 只读任务解释 schema v1（v1.11；配置预算时含可选 `budget` 段，v1.13 C2） |
+| `neotask.remaining_budget()`                                 | 执行体内预算只读快照（v1.13 C2；async / thread 可见，无预算或上下文外返回 `None`） |
 | `update_priority(task_id, priority)`                        | 修改 PENDING 任务优先级 0–3（v1.11） |
 | `signal(task_id, payload=None)`                             | 唤醒 waiting 任务（先到先得） |
 | `signal_async(task_id, payload=None)`                       | 异步唤醒 waiting 任务      |
@@ -508,6 +524,7 @@ result = pool.wait_for_result(task_id)
 | 方法                                                         | 说明                |
 | :----------------------------------------------------------- | :------------------ |
 | `submit_delayed(data, delay_seconds, task_id=None, priority=2)` | 延时执行任务        |
+| `submit_delayed / submit_at / submit / submit_many / submit_chain` | 接受 `max_cost` / `max_tokens` 预算字段（v1.13 C2） |
 | `submit_at(data, execute_at, task_id=None, priority=2)`      | 指定时间点执行      |
 | `submit_interval(data, interval_seconds, task_id=None, priority=2, run_immediately=True, max_runs=None, name="", missed_policy=None)` | 固定间隔周期执行    |
 | `submit_cron(data, cron_expr, task_id=None, priority=2, max_runs=None, name="", missed_policy=None)` | Cron 表达式周期执行 |
@@ -774,7 +791,8 @@ timeline
 | 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已交付（v1.3） | `core/signal.py`、`core/lifecycle.py` |
 | 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
 | 流式结果回收 `iter_results_async` / `as_completed` | ✅ 已交付（v1.13 C1） | `core/wait.py`、`api/task_pool.py`、`api/task_scheduler.py`、`core/engine.py` |
-| 预算护栏 / 重试分类 / 智能体实践 | 🚧 规划草案（v1.13 C2–C4，待评审） | 见 `neotask-v1.13-plan.md` |
+| 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`worker/pool.py`、`core/explain.py` |
+| 重试分类 / 智能体实践 | 🚧 规划草案（v1.13 C3–C4，待评审） | 见 `neotask-v1.13-plan.md` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 
 ------

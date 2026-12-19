@@ -599,6 +599,8 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             depends_on: Optional[str] = None,
             parent_trigger: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """提交延时任务
 
@@ -633,6 +635,7 @@ class TaskScheduler:
                 task_type=task_type, batch_id=batch_id, tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
+                max_cost=max_cost, max_tokens=max_tokens,
             ))
         return self._pool.submit(
             data,
@@ -649,6 +652,8 @@ class TaskScheduler:
             retry_delay=retry_delay,
             idempotency_key=idempotency_key,
             idempotency_ttl=idempotency_ttl,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
     async def submit_delayed_async(
@@ -670,6 +675,8 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             depends_on: Optional[str] = None,
             parent_trigger: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """提交延时任务（异步版本）；参数语义同 :meth:`submit_delayed`。
 
@@ -684,6 +691,7 @@ class TaskScheduler:
                 task_type=task_type, batch_id=batch_id, tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
+                max_cost=max_cost, max_tokens=max_tokens,
             )
         return await self._pool.submit_async(
             data,
@@ -700,6 +708,8 @@ class TaskScheduler:
             retry_delay=retry_delay,
             idempotency_key=idempotency_key,
             idempotency_ttl=idempotency_ttl,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
     def submit_at(
@@ -721,6 +731,8 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             depends_on: Optional[str] = None,
             parent_trigger: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """在指定时间点执行任务
 
@@ -745,6 +757,7 @@ class TaskScheduler:
             retry_delay=retry_delay, idempotency_key=idempotency_key,
             idempotency_ttl=idempotency_ttl,
             depends_on=depends_on, parent_trigger=parent_trigger,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
     async def submit_at_async(
@@ -766,6 +779,8 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             depends_on: Optional[str] = None,
             parent_trigger: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """在指定时间点执行任务（异步版本）"""
         delay_seconds = max(0.0, (execute_at - datetime.now()).total_seconds())
@@ -777,6 +792,7 @@ class TaskScheduler:
             retry_delay=retry_delay, idempotency_key=idempotency_key,
             idempotency_ttl=idempotency_ttl,
             depends_on=depends_on, parent_trigger=parent_trigger,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
     async def _submit_delayed_via_time_wheel(
@@ -793,6 +809,8 @@ class TaskScheduler:
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
             retry_delay: Optional[float] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """通过时间轮提交延时任务
 
@@ -805,6 +823,7 @@ class TaskScheduler:
             task_type=task_type, batch_id=batch_id, tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
         priority_value = priority.value if isinstance(priority, TaskPriority) else int(priority)
@@ -1147,6 +1166,8 @@ class TaskScheduler:
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
             retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """提交即时任务
 
@@ -1162,6 +1183,8 @@ class TaskScheduler:
             resume_from_checkpoint: 是否从该 task_id 遗留的 checkpoint 续跑
             group: 业务分组（可选）
             rate_limit_key: ``group`` 的别名（可选）
+            max_cost: 成本上限（可选）
+            max_tokens: token 总量上限（可选）
 
         Returns:
             任务ID
@@ -1175,6 +1198,7 @@ class TaskScheduler:
             group=group, rate_limit_key=rate_limit_key,
             parent_trigger=parent_trigger, depends_on=depends_on,
             retry_policy=retry_policy,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
     async def submit_async(
@@ -1191,6 +1215,8 @@ class TaskScheduler:
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
             retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """提交即时任务（异步版本）"""
         return await self._pool.submit_async(
@@ -1200,6 +1226,7 @@ class TaskScheduler:
             group=group, rate_limit_key=rate_limit_key,
             parent_trigger=parent_trigger, depends_on=depends_on,
             retry_policy=retry_policy,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
     def submit_chain(
@@ -1212,6 +1239,8 @@ class TaskScheduler:
             idempotency_ttl: Optional[int] = None,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """按顺序提交依赖链（同步）；语义见 :meth:`TaskPool.submit_chain`。"""
         return self._pool.submit_chain(
@@ -1222,6 +1251,8 @@ class TaskScheduler:
             idempotency_ttl=idempotency_ttl,
             group=group,
             rate_limit_key=rate_limit_key,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
     async def submit_chain_async(
@@ -1234,6 +1265,8 @@ class TaskScheduler:
             idempotency_ttl: Optional[int] = None,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """按顺序提交依赖链（异步）；语义见 :meth:`TaskPool.submit_chain`。"""
         return await self._pool.submit_chain_async(
@@ -1244,6 +1277,8 @@ class TaskScheduler:
             idempotency_ttl=idempotency_ttl,
             group=group,
             rate_limit_key=rate_limit_key,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
     def submit_many(
@@ -1253,6 +1288,8 @@ class TaskScheduler:
             ttl: int = 3600,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1262,7 +1299,8 @@ class TaskScheduler:
             实际提交成功的 task_id 列表
         """
         return self._pool.submit_many(
-            tasks, priority, ttl, group, rate_limit_key
+            tasks, priority, ttl, group, rate_limit_key,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
     async def submit_many_async(
@@ -1272,10 +1310,13 @@ class TaskScheduler:
             ttl: int = 3600,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """批量提交即时任务（异步版本）"""
         return await self._pool.submit_many_async(
-            tasks, priority, ttl, group, rate_limit_key
+            tasks, priority, ttl, group, rate_limit_key,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
     def wait_for_result(self, task_id: str, timeout: float = 300) -> Any:

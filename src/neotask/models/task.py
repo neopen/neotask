@@ -168,6 +168,10 @@ class Task:
     estimated_cost: float = 0.0
     #: 成本明细 ``{tokens_in, tokens_out, api_calls, currency}``，落库为 JSON 文本
     cost_tracking: Dict[str, Any] = field(default_factory=dict)
+    #: v1.13 预算护栏：成本上限（严格大于触发）；None 表示不限
+    max_cost: Optional[float] = None
+    #: v1.13 预算护栏：累计 token 上限（tokens_in + tokens_out 严格大于触发）
+    max_tokens: Optional[int] = None
     #: 排队等待时长（毫秒）= started_at - created_at
     queue_wait_ms: Optional[float] = None
     #: 执行时长（毫秒）= completed_at - started_at
@@ -214,6 +218,8 @@ class Task:
             "parent_trigger": self.parent_trigger or "none",
             "estimated_cost": self.estimated_cost,
             "cost_tracking": json.dumps(self.cost_tracking) if self.cost_tracking else "",
+            "max_cost": self.max_cost,
+            "max_tokens": self.max_tokens,
             "queue_wait_ms": self.queue_wait_ms,
             "duration_ms": self.duration_ms,
             "restore_pending": self.restore_pending,
@@ -280,6 +286,22 @@ class Task:
             except (json.JSONDecodeError, TypeError):
                 return None
 
+        def parse_optional_float(value: Any) -> Optional[float]:
+            if value is None:
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        def parse_optional_int(value: Any) -> Optional[int]:
+            if value is None:
+                return None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+
         return cls(
             task_id=data.get("task_id", ""),
             data=parse_json(data.get("data")) or {},
@@ -328,6 +350,8 @@ class Task:
             parent_trigger=data.get("parent_trigger") or "none",
             estimated_cost=float(data.get("estimated_cost") or 0.0),
             cost_tracking=parse_json(data.get("cost_tracking")) or {},
+            max_cost=parse_optional_float(data.get("max_cost")),
+            max_tokens=parse_optional_int(data.get("max_tokens")),
             queue_wait_ms=(
                 float(data["queue_wait_ms"])
                 if data.get("queue_wait_ms") is not None else None

@@ -23,6 +23,12 @@ from neotask.common.error_codes import (
     build_error_info,
 )
 from neotask.common.logger import debug, error, is_debug_enabled, warning
+from neotask.core.budget import (
+    build_budget_snapshot,
+    build_task_budget_snapshot,
+    reset_budget_provider,
+    set_budget_provider,
+)
 from neotask.core.checkpoint import (
     CheckpointContext,
     reset_checkpoint_context,
@@ -675,11 +681,16 @@ class WorkerPool:
                         )
                         return
 
+                    cost = cost_recorder.payload() or None
+                    cost_applied = await self._persist_cost(
+                        task_id, cost, lock_fence=lock_fence
+                    )
                     # 标记完成（强制关闭时存储连接可能已断开，降级为告警而非未捕获异常）
                     try:
                         completed = await self._lifecycle.complete_task(
-                            task_id, result, cost=cost_recorder.payload() or None,
+                            task_id, result, cost=cost,
                             lock_fence=lock_fence,
+                            cost_applied=cost_applied,
                         )
                     except Exception as save_err:
                         warning(
@@ -728,7 +739,8 @@ class WorkerPool:
                     if cost_recorder.reported:
                         try:
                             await self._lifecycle.apply_cost(
-                                task_id, cost_recorder.payload()
+                                task_id, cost_recorder.payload(),
+                                lock_fence=lock_fence,
                             )
                         except Exception as cost_err:
                             debug(f"Failed to persist cost for cancelled task {task_id}: {cost_err}")
@@ -851,12 +863,17 @@ class WorkerPool:
         """
         error_msg = recorder.message
         warning(f"Task {task_id} reported business failure: {error_msg}")
+        cost_applied = await self._persist_cost(
+            task_id, cost, lock_fence=lock_fence
+        )
+        failed = False
         try:
-            await self._lifecycle.fail_task(
+            failed = await self._lifecycle.fail_task(
                 task_id,
                 error_msg,
                 failure_reason=recorder.reason,
                 cost=cost,
+                cost_applied=cost_applied,
                 error_info=build_error_info(
                     TaskErrorCode.BUSINESS_FAILURE,
                     retryable=False,
@@ -868,7 +885,29 @@ class WorkerPool:
                 f"Failed to persist business failure for task {task_id} "
                 f"(storage closing?): {save_err}"
             )
-        self._worker_stats[worker_id].failed_tasks += 1
+        if failed:
+            self._worker_stats[worker_id].failed_tasks += 1
+
+    async def _persist_cost(
+            self,
+            task_id: str,
+            cost: Optional[Dict[str, Any]],
+            *,
+            lock_fence: Optional[int] = None,
+    ) -> bool:
+        """收尾前落库成本；预算越界由 lifecycle 单点终结任务。"""
+        if not cost:
+            return False
+        try:
+            applied = await self._lifecycle.apply_cost(
+                task_id, cost, lock_fence=lock_fence
+            )
+        except Exception as cost_err:
+            warning(
+                f"Failed to persist cost for task {task_id}: {cost_err}"
+            )
+            return False
+        return bool(applied)
 
     def _lock_renewable(self) -> bool:
         """锁是否支持续期；无法识别能力的自定义锁按可续期处理。"""
@@ -990,6 +1029,33 @@ class WorkerPool:
         async def signal_reload() -> Optional[Task]:
             return await self._lifecycle.get_task(task_id, refresh=True)
 
+        budget_baseline = build_task_budget_snapshot(task)
+        budget_token = None
+        if (
+                budget_baseline["max_cost"] is not None
+                or budget_baseline["max_tokens"] is not None
+        ):
+            def budget_snapshot() -> Dict[str, Any]:
+                payload = cost_recorder.payload()
+                return build_budget_snapshot(
+                    estimated_cost=(
+                        budget_baseline["estimated_cost"]
+                        + float(payload.get("estimated_cost") or 0.0)
+                    ),
+                    tokens_in=(
+                        budget_baseline["tokens_in"]
+                        + int(payload.get("tokens_in") or 0)
+                    ),
+                    tokens_out=(
+                        budget_baseline["tokens_out"]
+                        + int(payload.get("tokens_out") or 0)
+                    ),
+                    max_cost=budget_baseline["max_cost"],
+                    max_tokens=budget_baseline["max_tokens"],
+                )
+
+            budget_token = set_budget_provider(budget_snapshot)
+
         task_context_token = set_current_context(TaskContext.from_task(task))
         loop = asyncio.get_running_loop()
         reporter = ProgressReporter(progress_callback)
@@ -1027,6 +1093,8 @@ class WorkerPool:
         finally:
             if checkpoint_token is not None:
                 reset_checkpoint_context(checkpoint_token)
+            if budget_token is not None:
+                reset_budget_provider(budget_token)
             reset_signal_waiter(signal_token)
             reset_cost_recorder(cost_token)
             reset_failure_recorder(failure_token)
@@ -1112,9 +1180,11 @@ class WorkerPool:
 
             debug(f"Retrying task {task_id} (attempt {new_retry_count}/{max_retries})")
 
-            # 成本属于已经发生的消耗，重试前先落库，避免被下一轮覆盖
-            if cost:
-                await self._lifecycle.apply_cost(task_id, cost)
+            # 成本属于已经发生的消耗，重试前先落库，避免被下一轮覆盖；
+            # 若成本触发预算越界，下面的 prepare_retry CAS 会失败并停止重试
+            retry_cost_applied = await self._persist_cost(
+                task_id, cost, lock_fence=lock_fence
+            )
 
             # 更新重试计数，重置状态为 PENDING（CAS：任务已被取消/完成时不再重试）
             if not await self._lifecycle.prepare_retry(
@@ -1155,6 +1225,7 @@ class WorkerPool:
                 error(f"Task {task_id} cannot be requeued: {err}")
                 failed = await self._lifecycle.fail_task(
                     task_id, err, allow_pending=True, cost=cost,
+                    cost_applied=retry_cost_applied,
                     error_info=error_info, failure_reason=failure_reason,
                     lock_fence=lock_fence,
                 )
@@ -1187,8 +1258,12 @@ class WorkerPool:
         else:
             # 超过最大重试次数，标记为失败
             debug(f"Task {task_id} exceeded max retries ({max_retries}), marking as FAILED")
+            cost_applied = await self._persist_cost(
+                task_id, cost, lock_fence=lock_fence
+            )
             failed = await self._lifecycle.fail_task(
-                task_id, error_msg, cost=cost, error_info=error_info,
+                task_id, error_msg, cost=cost, cost_applied=cost_applied,
+                error_info=error_info,
                 failure_reason=failure_reason, lock_fence=lock_fence,
             )
             if not failed:

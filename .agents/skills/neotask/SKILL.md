@@ -227,17 +227,28 @@ with TaskPool(handler, config) as pool:
 - `wait_all` 本地由完成通知唤醒（memory/sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查），返回结构与超时语义不变。
 - `wait_any[_async]`：返回首个终态任务的结果视图（失败/取消同样正常返回视图）；缺失忽略、空/全缺失返回 `None`；超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
 - 流式回收（v1.13 C1）：`iter_results_async(task_ids, timeout=None)`（异步生成器，`TaskPool` / `TaskScheduler` / `TaskEngine`）与 `as_completed(task_ids, timeout=None)`（同步迭代，`TaskPool` / `TaskScheduler`；pool 事件循环线程内调用抛 `RuntimeError`）按完成顺序逐条产出结果视图；去重保序、缺失忽略、失败/取消同样产出视图；共享截止超时抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）且不取消任务；提前退出请关闭流释放监听器。`wait_all` / `wait_any` 契约不变。
+- 预算护栏（v1.13 C2）：任务级 `max_cost` / `max_tokens`（非负有限数 / 非负整数，bool、负数、NaN/Inf 抛 `InvalidTaskFieldError`），可在 `submit[_async]` / `submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 及 `TaskScheduler` 对应入口设置；在 `apply_cost`（成本上报/任务收尾）单点按**严格大于**判定，越界以 `FAILED` + `BUDGET_EXCEEDED`（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本、不自动重试、不进死信；终态任务追加成本不改写状态/错误。协作式，不强制中断在途调用；执行体内用 `neotask.remaining_budget()` 查询只读快照（async / thread；process 改用 `pool.report_cost` 上报）；`explain_task` 仅在配置预算时附加可选 `budget` 段（`schema_version` 保持 1）。
+
+```python
+from neotask import remaining_budget, report_cost
+
+async def call_model(data):
+    await report_cost(tokens_in=800, tokens_out=200, estimated_cost=0.18)
+    snap = remaining_budget()  # 只读快照；无预算或上下文外为 None
+    return {"ok": True, "exceeded": bool(snap and snap["exceeded"])}
+
+pool.submit({"prompt": "..."}, max_cost=0.5, max_tokens=10_000)
+```
 - 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
 
-### 规划中（v1.13 C2–C4 草案，未实现）
+### 规划中（v1.13 C3–C4 草案，未实现）
 
-流式回收（C1）已可用，见上文“生产预设与等待（v1.12）”的流式回收条目。规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下 API 均不可用：
+流式回收（C1）与预算护栏（C2）已可用，见上文“生产预设与等待（v1.12）”的对应条目。规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下 API 均不可用：
 
-- 任务级预算护栏 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结（协作式，不打断在途调用）；
 - 重试分类 `NonRetryableError` 与 `report_failure(..., retryable=...)`；
 - 智能体实践文档与示例 37–39。
 
-当前请使用已有的 `wait_all` / `wait_any` / `iter_results_async` / `as_completed` 与 `report_failure` 既有能力，不要生成上述未实现 API 的代码。
+当前请使用已有的 `wait_all` / `wait_any` / `iter_results_async` / `as_completed`、`max_cost` / `max_tokens`、`remaining_budget()` 与 `report_failure` 既有能力，不要生成上述未实现 API 的代码。
 
 ### 统计与监控
 

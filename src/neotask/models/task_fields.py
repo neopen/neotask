@@ -11,7 +11,8 @@ See LICENSE File For Details.
 """
 
 import json
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+import math
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from neotask.common.error_codes import TaskErrorCode
 from neotask.common.exceptions import InvalidTaskFieldError
@@ -175,6 +176,29 @@ def normalize_retry_policy(
     return max_retries, retry_delay
 
 
+def normalize_budget_fields(
+    max_cost: Optional[float],
+    max_tokens: Optional[int],
+) -> Dict[str, Any]:
+    """校验预算上限：非负、有限；布尔值拒绝。None 表示不限。"""
+    normalized_cost: Optional[float] = max_cost
+    if max_cost is not None:
+        if isinstance(max_cost, bool) or not isinstance(max_cost, (int, float)):
+            raise InvalidTaskFieldError("max_cost", "must be a number")
+        normalized_cost = float(max_cost)
+        if not math.isfinite(normalized_cost):
+            raise InvalidTaskFieldError("max_cost", "must be finite")
+        if normalized_cost < 0:
+            raise InvalidTaskFieldError("max_cost", "must be >= 0")
+    normalized_tokens: Optional[int] = max_tokens
+    if max_tokens is not None:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
+            raise InvalidTaskFieldError("max_tokens", "must be an integer")
+        if max_tokens < 0:
+            raise InvalidTaskFieldError("max_tokens", "must be >= 0")
+    return {"max_cost": normalized_cost, "max_tokens": normalized_tokens}
+
+
 def _coerce_retry_policy(retry_policy: Any) -> Optional[RetryPolicy]:
     if retry_policy is None:
         return None
@@ -230,9 +254,12 @@ def normalize_submission_fields(
     retry_delay: Optional[float] = None,
     executor_options: Optional[Mapping[str, Any]] = None,
     retry_policy: Optional[Any] = None,
+    max_cost: Optional[float] = None,
+    max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """一次性归一化 v1.7 / v1.8 / v1.11 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
+    """一次性归一化 v1.7 / v1.8 / v1.11 / v1.13 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
     normalized_retries, normalized_delay = normalize_retry_policy(max_retries, retry_delay)
+    budget = normalize_budget_fields(max_cost, max_tokens)
     policy = _coerce_retry_policy(retry_policy)
     retry_backoff = ""
     retry_max_delay = None
@@ -271,7 +298,38 @@ def normalize_submission_fields(
         "retry_backoff": retry_backoff,
         "retry_max_delay": retry_max_delay,
         "executor_options": normalize_executor_options(executor_options),
+        "max_cost": budget["max_cost"],
+        "max_tokens": budget["max_tokens"],
     }
+
+
+BATCH_ENTRY_FIELDS = frozenset({
+    "data", "priority", "ttl", "task_type", "batch_id", "tags", "metadata",
+    "max_retries", "retry_delay", "retry_policy", "executor_options",
+    "max_cost", "max_tokens",
+})
+
+
+def split_batch_entry(
+    entry: Any,
+) -> Tuple[bool, Any, Optional[Dict[str, Any]]]:
+    """识别批量提交中的结构化条目。
+
+    为兼容既有「条目即 task.data」的用法，仅当条目含 ``data`` 映射且包含
+    ``max_cost`` / ``max_tokens`` 时才按结构化条目解析；其余条目保持原样。
+    """
+    if (
+            isinstance(entry, Mapping)
+            and isinstance(entry.get("data"), Mapping)
+            and ("max_cost" in entry or "max_tokens" in entry)
+    ):
+        unknown = sorted(set(entry) - BATCH_ENTRY_FIELDS)
+        if unknown:
+            raise InvalidTaskFieldError(
+                "batch_entry", f"unsupported keys: {unknown}"
+            )
+        return True, dict(entry["data"]), dict(entry)
+    return False, entry, None
 
 
 def validate_idempotency_key(key: Optional[str]) -> Optional[str]:

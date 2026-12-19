@@ -511,10 +511,10 @@ with TaskPool(handler, config) as pool:
 
 可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
 
-### 流式结果回收（v1.13 C1）与规划中的预算护栏 / 重试分类（C2–C4 草案）
+### 流式结果回收与预算护栏（v1.13 C1–C2）与规划中的重试分类（C3–C4 草案）
 
-> 流式结果回收（`iter_results_async` / `as_completed`）已实现（v1.13 C1，2026-12-19）。
-> 预算护栏、重试分类与智能体实践/示例 37–39 仍为规划草案，未冻结 API；详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
+> 流式结果回收（`iter_results_async` / `as_completed`）与预算护栏（`max_cost` / `max_tokens`）已实现（v1.13 C1–C2，2026-12-19）。
+> 重试分类与智能体实践/示例 37–39 仍为规划草案，未冻结 API；详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # 同步迭代（外部线程调用）
@@ -524,7 +524,8 @@ async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
 ```
 
 - **流式结果回收**：`iter_results_async(task_ids, timeout=None)`（异步生成器，`TaskPool` / `TaskScheduler` / `TaskEngine`）与 `as_completed(task_ids, timeout=None)`（同步迭代，`TaskPool` / `TaskScheduler`；在 pool 事件循环线程内调用抛 `RuntimeError`）。输入去重保序，缺失 ID 忽略，空/全缺失立即结束；调用时已终态任务先按输入顺序产出，其余按完成顺序产出，失败/取消同样产出视图。共享截止时间超时抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`，携带 `completed` / `timed_out` / `timeout`）且不取消任务；提前退出时关闭流可释放全部完成监听器。复用 v1.12 完成通知快路径，Redis 保留 0.05s 跨进程回查，并由内部 `get_many` 仓储批量读取支撑（memory 直查、SQLite 分块 `IN`、Redis 分块 `MGET`，每批 500；非公开 API）；`wait_all` / `wait_any` 契约不变。
-- **预算护栏（可选开启，C2 草案）**：任务级 `max_cost` / `max_tokens`，越界以 `BUDGET_EXCEEDED` 非重试终结任务；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
+- **预算护栏（可选开启，C2 已实现）**：任务级 `max_cost` / `max_tokens`，提交时校验并持久化（拒绝 bool、负数、NaN/Inf 与错误类型，非法抛 `InvalidTaskFieldError`；SQLite 老库自动补列）；在 `TaskLifecycleManager.apply_cost` 单点判定（严格大于，等于上限不触发），越界以 `FAILED` + `BUDGET_EXCEEDED`（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本、不自动重试、不进死信；终态任务追加成本不改写状态/错误；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
+- **预算辅助（C2 已实现）**：执行体内 `neotask.remaining_budget()` 返回只读快照（async / thread 可见，无预算或上下文外为 `None`；process 执行器改用 `pool.report_cost` 上报，同样触发预算判定）；`explain_task` 仅在配置预算时附加可选 `budget` 段，`schema_version` 保持 1；结果视图不新增预算字段。
 - **重试分类（C3 草案）**：新增 `NonRetryableError` 与 `report_failure(..., retryable=...)`，区分可重试与不可重试失败，复用既有重试/死信链路。
 - **智能体实践（C4 草案）**：`agent-embedding.md` 补充流式消费、预算、重试分类、产物引用、取消边界与追踪透传，并新增示例 37–39。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
@@ -627,7 +628,9 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | 单任务重试覆盖（缺省继承全局配置）                            |
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 重试策略（与显式 `max_retries`/`retry_delay` 冲突报错） |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 单父依赖与顺序链：父成功后释放子任务，可注入 `data["__parent_result__"]` |
-| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`） |
+| `pool.submit(..., max_cost=0.25, max_tokens=10_000)`          | 任务级成本 / Token 预算上限（v1.13 C2；`submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 同样支持；越界以 `BUDGET_EXCEEDED` 非重试终结） |
+| `neotask.remaining_budget()`                                 | 执行体内预算只读快照（v1.13 C2；async / thread 可见，无预算或上下文外返回 `None`） |
+| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`；配置预算时含可选 `budget` 段，v1.13 C2） |
 | `pool.update_priority(task_id, priority)`                    | v1.11 修改 PENDING 任务优先级（用户 0–3；best-effort 重排） |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | 仅删除终态匹配任务，返回 `{matched, deleted, skipped_non_terminal}` |
@@ -665,6 +668,7 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
   `error_info` 为 v1.7 结构化错误（`{code, exception_type, retryable, traceback}`）。
 - **`wait_all` 返回类型（v1.7）**：返回与输入顺序一致的结果视图列表（缺失为 `None`，重复 ID 重复输出），替换旧的 `task_id → 结果` 字典；共享截止时间超时抛 `WaitAllTimeoutError`，携带部分 `results` 与 `timed_out`。
 - **成本上报**：在执行器内调用 `neotask.report_cost(tokens_in=..., tokens_out=..., api_calls=..., estimated_cost=..., currency="USD")`；进程执行器或任务结束后才拿到的用量改用 `pool.report_cost(task_id, ...)`。多次上报按字段累加。任务上报过成本时，`task.completed` 事件的 `data` 变为 `{"result": ..., "cost": {...}}`；未上报时保持原始结果不变。
+- **预算护栏（v1.13 C2）**：任务设置 `max_cost` / `max_tokens` 后，成本或 Token 严格超过上限会以 `FAILED` + `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"` 终结，保留已累计成本、不重试、不进死信；终态任务追加成本不改变终态。预算是协作式，不强制中断在途调用；执行体内可用 `neotask.remaining_budget()` 查询只读快照（async / thread；process 通过 `pool.report_cost` 上报）。
 - **业务失败与异常失败**：审核不通过、风控拒绝这类"业务判失败"应在执行器内调用`neotask.report_failure("qa_failed", "score=10")` 后正常返回——NeoTask 会把任务定稿为`FAILED`、记录 `failure_reason="qa_failed"`、`retry_count` 保持 0，并在 `task.failed`事件里带上 `reason`；抛异常仍走原有的自动重试与死信投递。执行器之外用`pool.report_failure(task_id, reason)`，它只接受 RUNNING 状态的任务。
 - **事件类型串**：生命周期事件名是带命名空间的 `task.created` / `task.started` / `task.completed` / `task.failed` / `task.cancelled` / `task.retry`（而非裸 `created`），建议直接使用 `pool.on_completed(...)` 等便捷方法，或用 `EventType` 常量（`from neotask import EventType`）订阅。
 - **断点续跑**：异步执行器内用 `await neotask.save_checkpoint(state)` / `await neotask.load_checkpoint()`；线程执行器用 `_sync` 版本；进程执行器必须用`pool.save_checkpoint(task_id, state)` / `pool.load_checkpoint(task_id)`。自动重试与

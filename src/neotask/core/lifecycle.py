@@ -44,6 +44,10 @@ from neotask.common.constants import (
 from neotask.common.error_codes import TaskErrorCode, build_error_info
 from neotask.common.exceptions import TaskAlreadyExistsError, TaskNotFoundError
 from neotask.common.logger import debug, info, is_debug_enabled, warning
+from neotask.core.budget import (
+    budget_exceeded_message,
+    build_task_budget_snapshot,
+)
 from neotask.core.checkpoint import CHECKPOINT_DATA_KEY
 from neotask.core.future import FutureManager, TaskFuture
 from neotask.core.signal import SIGNAL_DATA_KEY
@@ -200,6 +204,8 @@ class TaskLifecycleManager:
             retry_backoff: str = "",
             retry_max_delay: Optional[float] = None,
             executor_options: Optional[Dict[str, Any]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -228,6 +234,8 @@ class TaskLifecycleManager:
             retry_backoff=retry_backoff or "",
             retry_max_delay=retry_max_delay,
             executor_options=dict(executor_options) if executor_options else None,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
         if not await self._task_repo.save_if_absent(
@@ -266,6 +274,8 @@ class TaskLifecycleManager:
             retry_backoff: str = "",
             retry_max_delay: Optional[float] = None,
             executor_options: Optional[Dict[str, Any]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -298,6 +308,8 @@ class TaskLifecycleManager:
             retry_backoff=retry_backoff or "",
             retry_max_delay=retry_max_delay,
             executor_options=dict(executor_options) if executor_options else None,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
         created_data = task.to_dict()
@@ -435,6 +447,8 @@ class TaskLifecycleManager:
             retry_backoff: str = "",
             retry_max_delay: Optional[float] = None,
             executor_options: Optional[Dict[str, Any]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -473,6 +487,8 @@ class TaskLifecycleManager:
                 retry_backoff=retry_backoff or "",
                 retry_max_delay=retry_max_delay,
                 executor_options=dict(executor_options) if executor_options else None,
+                max_cost=max_cost,
+                max_tokens=max_tokens,
             ))
         return tasks
 
@@ -1582,11 +1598,19 @@ class TaskLifecycleManager:
                 detail["currency"] = "MIXED"
         task.cost_tracking = detail
 
-    async def apply_cost(self, task_id: str, cost: Dict[str, Any]) -> bool:
+    async def apply_cost(
+            self,
+            task_id: str,
+            cost: Dict[str, Any],
+            *,
+            lock_fence: Optional[int] = None,
+    ) -> bool:
         """把成本明细累加到任务并发布 ``task.cost_reported`` 事件
 
         终态任务同样接受追加成本：进程执行器的父进程通常在子任务结束后
-        才拿到用量数据，此处不做 RUNNING 限制。
+        才拿到用量数据，此处不做 RUNNING 限制。非终态任务在成本持久化后
+        单点评估 ``max_cost`` / ``max_tokens``（严格大于触发），越界时以
+        ``BUDGET_EXCEEDED`` 终结并保留已累加成本。
         """
         if not cost:
             return False
@@ -1603,6 +1627,25 @@ class TaskLifecycleManager:
             self._cache_put(task_id, task)
 
         await self._emit_event(EventType.COST_REPORTED, task_id, cost)
+
+        if not task.status.is_terminal():
+            snapshot = build_task_budget_snapshot(task)
+            if snapshot["exceeded"]:
+                await self.fail_task(
+                    task_id,
+                    budget_exceeded_message(snapshot),
+                    allow_pending=True,
+                    allow_waiting=True,
+                    failure_reason="budget_exceeded",
+                    cost=cost,
+                    cost_applied=True,
+                    snapshot=task,
+                    error_info=build_error_info(
+                        TaskErrorCode.BUDGET_EXCEEDED,
+                        retryable=False,
+                    ),
+                    lock_fence=lock_fence,
+                )
         return True
 
     # ========== checkpoint ==========
@@ -1954,6 +1997,7 @@ class TaskLifecycleManager:
             result: Any,
             cost: Optional[Dict[str, Any]] = None,
             lock_fence: Optional[int] = None,
+            cost_applied: bool = False,
     ) -> bool:
         """完成任务
 
@@ -1963,6 +2007,8 @@ class TaskLifecycleManager:
             cost: 本次执行上报的成本明细；非空时随 ``task.completed`` 事件携带
             lock_fence: 本执行者的 fencing token；给出时终态 CAS 同时校验
                 存储中的 ``lock_fence``，过期执行者的写入被拒绝
+            cost_applied: 调用方已通过 :meth:`apply_cost` 落库本次成本，
+                终态写入不再重复累加，但仍随事件携带成本明细
         """
         task = await self.get_task(task_id)
 
@@ -1988,7 +2034,7 @@ class TaskLifecycleManager:
             "status", "node_id", "started_at", "queue_wait_ms",
             "completed_at", "result", "progress", "duration_ms",
         ]
-        if cost:
+        if cost and not cost_applied:
             self._merge_cost(shadow, cost)
             fields.extend(("estimated_cost", "cost_tracking"))
         if task.failure_reason:
@@ -2046,6 +2092,7 @@ class TaskLifecycleManager:
             snapshot: Optional[Task] = None,
             error_info: Optional[Dict[str, Any]] = None,
             lock_fence: Optional[int] = None,
+            cost_applied: bool = False,
     ) -> bool:
         """任务失败
 
@@ -2067,6 +2114,8 @@ class TaskLifecycleManager:
                 ``task.failed`` 事件落库
             lock_fence: 本执行者的 fencing token；给出时终态 CAS 同时校验
                 存储中的 ``lock_fence``，过期执行者的写入被拒绝
+            cost_applied: 调用方已通过 :meth:`apply_cost` 落库本次成本，
+                终态写入不再重复累加，但仍随事件携带成本明细
         """
         task = snapshot if snapshot is not None else await self.get_task(task_id)
 
@@ -2102,7 +2151,7 @@ class TaskLifecycleManager:
             "status", "node_id", "started_at", "queue_wait_ms", "error",
             "completed_at", "failure_reason", "duration_ms",
         ]
-        if cost:
+        if cost and not cost_applied:
             self._merge_cost(shadow, cost)
             fields.extend(("estimated_cost", "cost_tracking"))
         if error_info is not None:

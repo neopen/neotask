@@ -61,7 +61,8 @@ _TASK_COLUMNS = {
     "progress", "progress_message", "progress_step", "progress_total_steps",
     "failure_reason",
     "checkpoint_version", "parent_task_id", "parent_trigger",
-    "estimated_cost", "cost_tracking", "queue_wait_ms", "duration_ms",
+    "estimated_cost", "cost_tracking", "max_cost", "max_tokens",
+    "queue_wait_ms", "duration_ms",
     "restore_pending", "task_group", "task_type", "batch_id", "tags",
     "metadata", "max_retries", "retry_delay", "retry_backoff",
     "retry_max_delay", "error_info", "lock_fence", "executor_options",
@@ -76,9 +77,9 @@ _TASK_INSERT_COLUMNS_SQL = (
     "signal_timeout_at, restore_pending, task_group, task_type, batch_id, "
     "tags, metadata, max_retries, retry_delay, error_info, lock_fence, "
     "executor_options, progress_step, progress_total_steps, parent_trigger, "
-    "retry_backoff, retry_max_delay"
+    "retry_backoff, retry_max_delay, max_cost, max_tokens"
 )
-_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(38))
+_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(40))
 _TASK_INSERT_SQL = (
     "INSERT OR IGNORE INTO tasks (" + _TASK_INSERT_COLUMNS_SQL + ") "
     "VALUES (" + _TASK_INSERT_VALUES_SQL + ")"
@@ -123,6 +124,9 @@ _NEW_TASK_COLUMNS = (
     # v1.11.0：重试退避方式（空串等价 linear）与指数退避上限
     ("retry_backoff", "TEXT NOT NULL DEFAULT ''"),
     ("retry_max_delay", "REAL"),
+    # v1.13.0：任务级成本/Token 预算护栏；旧行按不限处理
+    ("max_cost", "REAL"),
+    ("max_tokens", "INTEGER"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -402,6 +406,8 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "parent_trigger": row.get("parent_trigger"),
         "estimated_cost": row.get("estimated_cost", 0.0),
         "cost_tracking": row.get("cost_tracking"),
+        "max_cost": row.get("max_cost"),
+        "max_tokens": row.get("max_tokens"),
         "queue_wait_ms": row.get("queue_wait_ms"),
         "duration_ms": row.get("duration_ms"),
         "restore_pending": row.get("restore_pending", 1),
@@ -774,6 +780,8 @@ class SQLiteTaskRepository(TaskRepository):
             getattr(task, 'parent_trigger', None) or "none",
             getattr(task, 'retry_backoff', None) or "",
             getattr(task, 'retry_max_delay', None),
+            getattr(task, 'max_cost', None),
+            getattr(task, 'max_tokens', None),
         )
 
     @staticmethod

@@ -527,10 +527,10 @@ with TaskPool(handler, config) as pool:
 
 Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See the [v1.12 plan](docs/neotask-v1.12-plan.md).
 
-### Streaming Results (v1.13 C1) & Planned Budget Guard / Retry Classification (C2–C4 draft)
+### Streaming Results & Budget Guard (v1.13 C1–C2) & Planned Retry Classification (C3–C4 draft)
 
-> Streaming results (`iter_results_async` / `as_completed`) are implemented (v1.13 C1, 2026-12-19).
-> Budget guard, retry classification and agent practices/examples 37–39 are still planning drafts with no frozen API; see the [v1.13 plan](docs/neotask-v1.13-plan.md).
+> Streaming results (`iter_results_async` / `as_completed`) and the budget guard (`max_cost` / `max_tokens`) are implemented (v1.13 C1–C2, 2026-12-19).
+> Retry classification and agent practices/examples 37–39 are still planning drafts with no frozen API; see the [v1.13 plan](docs/neotask-v1.13-plan.md).
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # sync iterator (external threads)
@@ -540,7 +540,8 @@ async for view in pool.iter_results_async(ids, timeout=30):  # async generator
 ```
 
 - **Streaming results**: `iter_results_async(task_ids, timeout=None)` (async generator; `TaskPool`, `TaskScheduler`, `TaskEngine`) and `as_completed(task_ids, timeout=None)` (sync iterator; `TaskPool`, `TaskScheduler`; raises `RuntimeError` inside the pool event-loop thread). Dedupe preserving input order, ignore missing IDs, end immediately on empty/all-missing input; already-terminal tasks yield first in input order, then the rest in completion order; failed/cancelled also yield views. Shared deadline timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`, fields `completed` / `timed_out` / `timeout`) without cancelling tasks; closing an early-exited stream releases all completion listeners. Shares the v1.12 completion-notification fast path; Redis keeps the 0.05s cross-process fallback backed by an internal `get_many` repository batch read (memory direct, SQLite chunked `IN`, Redis chunked `MGET`, batch size 500; not public API). `wait_all` / `wait_any` contracts stay unchanged.
-- **Budget guard (opt-in, C2 draft)**: per-task `max_cost` / `max_tokens`; exceeding the cap fails the task with `BUDGET_EXCEEDED` without retries. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
+- **Budget guard (opt-in, C2 implemented)**: per-task `max_cost` / `max_tokens`, validated on submit and persisted (rejects bool, negative values, NaN/Inf and wrong types with `InvalidTaskFieldError`; old SQLite databases add the columns automatically). Evaluated at the single `TaskLifecycleManager.apply_cost` point with a strict `>` comparison (equal to the cap does not trigger); exceeding it fails the task with `FAILED` + `BUDGET_EXCEEDED` (`retryable=false`, `failure_reason="budget_exceeded"`), keeps accumulated cost, and skips auto-retries and dead letters. Cost reports to terminal tasks append cost without changing state/errors. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
+- **Budget helpers (C2 implemented)**: inside a handler, `neotask.remaining_budget()` returns a read-only snapshot (async / thread; `None` without a budget or outside execution context; process executors report via `pool.report_cost`, which triggers the same check). `explain_task` adds an optional `budget` section only when a budget cap is configured, keeping `schema_version: 1`; result views add no budget fields.
 - **Retry classification (C3 draft)**: `NonRetryableError` and `report_failure(..., retryable=...)` to choose between the retry chain and immediate final failure.
 - **Agent practices (C4 draft)**: streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation in `agent-embedding.md`, plus examples 37–39.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
@@ -652,7 +653,9 @@ How the numbers are measured:
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | Per-task retry overrides (fall back to global config when omitted) |
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 retry policy (conflicts with explicit `max_retries`/`retry_delay` raise) |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
-| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`) |
+| `pool.submit(..., max_cost=0.25, max_tokens=10_000)`         | Per-task cost / token budget caps (v1.13 C2; also accepted by `submit_many`, `submit_batch` entries, `submit_chain` and `create_pending_task`; exceeding fails with `BUDGET_EXCEEDED` without retries) |
+| `neotask.remaining_budget()`                                 | Read-only budget snapshot inside a handler (v1.13 C2; async / thread; returns `None` without a budget cap or outside execution context) |
+| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; includes optional `budget` when a cap is configured, v1.13 C2) |
 | `pool.update_priority(task_id, priority)`                    | v1.11 change a `PENDING` task's user priority (0–3; best-effort queue reorder) |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
@@ -704,6 +707,14 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   after the task finished. Repeated reports accumulate. When a task reports a
   cost, the `task.completed` event `data` becomes `{"result": ..., "cost": {...}}`;
   without a cost it stays the raw result.
+- **Budget guard (v1.13 C2)**: with `max_cost` / `max_tokens` set on a task,
+  cost or tokens strictly above the cap finalize the task as `FAILED` with
+  `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"`,
+  keeping accumulated cost and skipping retries and dead letters; cost reports
+  to terminal tasks never change their terminal state. Enforcement is
+  cooperative and does not interrupt in-flight calls; use
+  `neotask.remaining_budget()` inside async / thread handlers (process
+  executors report through `pool.report_cost`).
 - **Business failure vs exception**: a task that fails because the *business*
   said so (review rejected, risk score too low) should report a reason instead
   of raising, so it doesn't burn the retry budget. Call

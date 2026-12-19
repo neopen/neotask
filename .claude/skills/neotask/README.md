@@ -17,10 +17,12 @@ Helps Claude write, explain, and debug code that uses the `neotask` library. Cov
   event-driven `wait_all` + `wait_any`, and executor-routing / process-local fan-in recipes (v1.12)
 - Streaming result collection `iter_results_async` / `as_completed` and internal `get_many`
   batch reads (v1.13 C1)
+- Per-task budget guard (`max_cost` / `max_tokens`), `BUDGET_EXCEEDED`,
+  `explain_task` budget section and `remaining_budget()` (v1.13 C2)
 
-**Planned (v1.13 C2–C4 draft, not implemented)**: per-task budget guard, retry classification
-and agent practice examples — see `docs/neotask-v1.13-plan.md`; these APIs are not available
-until the plan is reviewed and implemented.
+**Planned (v1.13 C3–C4 draft, not implemented)**: retry classification and agent practice
+examples — see `docs/neotask-v1.13-plan.md`; these APIs are not available until the plan is
+reviewed and implemented.
 
 ## When this skill triggers
 

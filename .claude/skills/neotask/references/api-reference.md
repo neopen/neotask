@@ -17,10 +17,10 @@ TaskPool(executor=None, config=None)
 
 | Method | Returns | Description |
 |---|---|---|
-| `submit(data, task_id=None, priority=NORMAL, delay=0, ttl=3600)` | `str` | Submit task, returns task_id |
-| `submit_async(data, ...)` | `str` | Async submit |
-| `submit_batch(tasks, priority=NORMAL, partial_on_error=False)` | `List[str]` / `BatchSubmitResult` | Batch submit (all-or-nothing by default) |
-| `submit_batch_async(tasks, priority=NORMAL, partial_on_error=False)` | `List[str]` / `BatchSubmitResult` | Async batch submit (all-or-nothing by default) |
+| `submit(data, task_id=None, priority=NORMAL, delay=0, ttl=3600, max_cost=None, max_tokens=None)` | `str` | Submit task, returns task_id; optional v1.13 cost / token budget caps |
+| `submit_async(data, ...)` | `str` | Async submit (same budget params) |
+| `submit_batch(tasks, priority=NORMAL, partial_on_error=False, max_cost=None, max_tokens=None)` | `List[str]` / `BatchSubmitResult` | Batch submit (all-or-nothing by default); structured entries may override `max_cost` / `max_tokens` |
+| `submit_batch_async(tasks, priority=NORMAL, partial_on_error=False, max_cost=None, max_tokens=None)` | `List[str]` / `BatchSubmitResult` | Async batch submit (all-or-nothing by default) |
 
 ### Waiting & Results
 
@@ -43,6 +43,21 @@ TaskPool(executor=None, config=None)
 | `get_result(task_id)` | `Dict \| None` | Full result dict |
 | `get_task(task_id)` | `Dict \| None` | Full task info |
 | `task_exists(task_id)` | `bool` | Check existence |
+| `explain_task(task_id)` | `Dict \| None` | Read-only explanation (schema v1; includes optional `budget` when a cap is configured, v1.13 C2) |
+
+### Cost & Budget
+
+| Method / function | Returns | Description |
+|---|---|---|
+| `report_cost(task_id, tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | `bool` | Add cost usage to a task and emit `task.cost_reported` |
+| `report_cost_async(task_id, ...)` | `bool` | Async cost report |
+| `get_cost_summary(task_ids=None)` | `Dict` | Aggregate cost across tasks |
+| `neotask.report_cost(tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | `bool` | Report cost from inside an async / thread handler |
+| `neotask.remaining_budget()` | `Dict \| None` | Read-only budget snapshot (`max_cost` / `max_tokens` / usage / `remaining_*` / `exceeded`); `None` without a cap or outside a handler (async / thread only) |
+
+- `max_cost` (non-negative finite number) and `max_tokens` (non-negative int, cumulative `tokens_in + tokens_out`) are optional per-task caps; invalid values (bool, negative, NaN/Inf, wrong type) raise `InvalidTaskFieldError`.
+- Exceeding a cap (strict `>`) finalizes over-budget non-terminal tasks as `FAILED` with `error_info.code="BUDGET_EXCEEDED"`, `retryable=False`, `failure_reason="budget_exceeded"`; accumulated cost is kept, with no auto-retry and no dead letter. Terminal tasks only append cost and keep state / errors unchanged.
+- Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight calls. Process executors report via `pool.report_cost`, which goes through the same check. `submit_many` / `submit_chain` / `create_pending_task` and `TaskScheduler` submit entries also accept the budget fields.
 
 ### Management
 
@@ -114,7 +129,7 @@ TaskScheduler(executor=None, config=None)
 
 ### Delegated Methods (to TaskPool)
 
-`submit`, `wait_for_result`, `wait_all`, `wait_any`, `iter_results_async`, `as_completed`, `get_status`, `get_result`, `get_task`, `cancel`, `delete`, `retry`, `get_stats`, `pause`, `resume`, `clear_queue`, `on_created`, `on_started`, `on_completed`, `on_failed`, `on_cancelled`
+`submit`, `wait_for_result`, `wait_all`, `wait_any`, `iter_results_async`, `as_completed`, `get_status`, `get_result`, `get_task`, `cancel`, `delete`, `retry`, `get_stats`, `pause`, `resume`, `clear_queue`, `on_created`, `on_started`, `on_completed`, `on_failed`, `on_cancelled`, `report_cost`, `get_cost_summary`, `explain_task`
 
 ---
 

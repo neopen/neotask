@@ -197,9 +197,9 @@ if __name__ == "__main__":
 | 36 | `36_local_fan_in.py` | 进程内轻量 fan-in 配方（v1.12） |
 | 99 | `99_all_features.py` | 全功能演示 |
 
-> 未创建：`37_streaming_results.py`（流式回收，v1.13 C1 已实现，示例待补）、
-> `38_budget_guard.py`（预算护栏）、`39_retry_classification.py`（重试分类）；
-> 详见 `docs/neotask-v1.13-plan.md`；38/39 为 C2–C3 草案，实现前不要创建或索引这些文件。
+> 未创建：`37_streaming_results.py`（流式回收）、`38_budget_guard.py`（预算护栏）、
+> `39_retry_classification.py`（重试分类）。C1 流式回收与 C2 预算护栏已实现，C3 重试分类
+> 仍为草案；37–39 示例按计划在 C4 补齐，创建前先确认 `docs/neotask-v1.13-plan.md` 状态。
 
 ## 向用户询问
 

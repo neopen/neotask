@@ -61,6 +61,8 @@ def build_submit_payload(
     parent_trigger: Optional[str] = None,
     retry_backoff: Optional[str] = None,
     retry_max_delay: Optional[float] = None,
+    max_cost: Optional[float] = None,
+    max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """幂等摘要的规范载荷（契约第 4.1 节）。
 
@@ -92,6 +94,10 @@ def build_submit_payload(
         payload["retry_backoff"] = retry_backoff
     if retry_max_delay is not None:
         payload["retry_max_delay"] = float(retry_max_delay)
+    if max_cost is not None:
+        payload["max_cost"] = float(max_cost)
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
     return payload
 
 

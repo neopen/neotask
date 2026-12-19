@@ -1212,6 +1212,8 @@ class TaskPool:
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
             retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """提交任务（同步）
 
@@ -1255,6 +1257,8 @@ class TaskPool:
                 parent_trigger=parent_trigger,
                 depends_on=depends_on,
                 retry_policy=retry_policy,
+                max_cost=max_cost,
+                max_tokens=max_tokens,
             )
         )
         return result.task_id if hasattr(result, 'task_id') else result
@@ -1282,6 +1286,8 @@ class TaskPool:
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
             retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """提交任务（异步）；参数语义同 :meth:`submit`。"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1312,6 +1318,8 @@ class TaskPool:
             parent_trigger=parent_trigger,
             depends_on=depends_on,
             retry_policy=retry_policy,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
         return result.task_id if hasattr(result, 'task_id') else result
 
@@ -1322,6 +1330,8 @@ class TaskPool:
             ttl: int = 3600,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1340,7 +1350,10 @@ class TaskPool:
         self._check_group(group)
         self._ensure_running()
         return self._run_coroutine(
-            self._dispatcher.dispatch_many(tasks, priority, ttl, group)
+            self._dispatcher.dispatch_many(
+                tasks, priority, ttl, group,
+                max_cost=max_cost, max_tokens=max_tokens,
+            )
         )
 
     async def submit_many_async(
@@ -1350,16 +1363,22 @@ class TaskPool:
             ttl: int = 3600,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """批量提交即时任务（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
-        return await self._dispatcher.dispatch_many(tasks, priority, ttl, group)
+        return await self._dispatcher.dispatch_many(
+            tasks, priority, ttl, group,
+            max_cost=max_cost, max_tokens=max_tokens,
+        )
 
     _CHAIN_STEP_FIELDS = (
         "data", "priority", "ttl", "max_retries", "retry_delay",
         "retry_policy", "tags", "metadata", "executor_options",
+        "max_cost", "max_tokens",
     )
 
     def submit_chain(
@@ -1372,6 +1391,8 @@ class TaskPool:
             idempotency_ttl: Optional[int] = None,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """按顺序提交依赖链（同步）
 
@@ -1391,6 +1412,8 @@ class TaskPool:
                 idempotency_key=idempotency_key,
                 idempotency_ttl=idempotency_ttl,
                 group=resolved_group,
+                max_cost=max_cost,
+                max_tokens=max_tokens,
             )
         )
 
@@ -1404,6 +1427,8 @@ class TaskPool:
             idempotency_ttl: Optional[int] = None,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
         """按顺序提交依赖链（异步）；参数语义同 :meth:`submit_chain`。"""
         resolved_group = resolve_group_alias(group, rate_limit_key)
@@ -1461,6 +1486,8 @@ class TaskPool:
                 "tags": step.get("tags"),
                 "metadata": step.get("metadata"),
                 "executor_options": step.get("executor_options"),
+                "max_cost": step.get("max_cost", max_cost),
+                "max_tokens": step.get("max_tokens", max_tokens),
                 "group": resolved_group,
             }
             if previous is not None:
@@ -1513,6 +1540,8 @@ class TaskPool:
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
             retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """创建任务记录但**不入队**（同步）
 
@@ -1532,6 +1561,8 @@ class TaskPool:
                 parent_trigger=parent_trigger,
                 depends_on=depends_on,
                 retry_policy=retry_policy,
+                max_cost=max_cost,
+                max_tokens=max_tokens,
             )
         )
 
@@ -1554,6 +1585,8 @@ class TaskPool:
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
             retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """创建任务记录但**不入队**（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1575,6 +1608,8 @@ class TaskPool:
             max_retries=max_retries,
             retry_delay=retry_delay,
             retry_policy=retry_policy,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
         task = await self._lifecycle.create_task(
             data=data,
@@ -1667,6 +1702,8 @@ class TaskPool:
             partial_on_error: bool = False,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（同步）
 
@@ -1682,6 +1719,7 @@ class TaskPool:
             self.submit_batch_async(
                 tasks, priority=priority, ttl=ttl,
                 partial_on_error=partial_on_error, group=group,
+                max_cost=max_cost, max_tokens=max_tokens,
             )
         )
 
@@ -1693,6 +1731,8 @@ class TaskPool:
             partial_on_error: bool = False,
             group: Optional[str] = None,
             rate_limit_key: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（异步，默认全有或全无）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1701,6 +1741,7 @@ class TaskPool:
         return await self._dispatcher.dispatch_batch_atomic(
             tasks, priority=priority, ttl=ttl,
             partial_on_error=partial_on_error, group=group,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
 
     # ========== 任务等待 API ==========

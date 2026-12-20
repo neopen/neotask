@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neotask"
-version = "1.11.0"
+version = "1.13.0"
 description = "NeoTask — 轻量级纯 Python 异步任务队列与调度器：即时/延时/周期/Cron、优先级、自动重试与死信、幂等与断点续跑、事件/进度/信号、分组限流、分布式锁与租约、内存/SQLite/Redis 多后端、可扩展执行器 | Lightweight pure-Python async task queue & scheduler: immediate/delayed/periodic/cron, priorities, retries & DLQ, idempotency, checkpoint/resume, events/progress/signals, rate limits, distributed locking, memory/SQLite/Redis backends, pluggable executors"
 readme = "README.md"
 license = {text = "Apache-2.0"}

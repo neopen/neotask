@@ -6,6 +6,20 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.13.0](https://github.com/neopen/neotask/compare/v1.12.0...v1.13.0) (2026-12-20)
+
+
+### Features (新功能)
+
+* v1.13 流式回收、预算护栏、重试分类与智能体实践 ([#105](https://github.com/neopen/neotask/issues/105)) ([6bd9d12](https://github.com/neopen/neotask/commit/6bd9d12c7fc453ca03cc76975dda39d170e1961a))
+
+## [1.12.0](https://github.com/neopen/neotask/compare/v1.11.0...v1.12.0) (2026-12-18)
+
+
+### Features (新功能)
+
+* v1.12 等待增强与生产预设 ([#103](https://github.com/neopen/neotask/issues/103)) ([b4842e8](https://github.com/neopen/neotask/commit/b4842e8001fc681e1f7c8cfc82e2a7cd8a260164))
+
 ## [1.11.0](https://github.com/neopen/neotask/compare/v1.10.0...v1.11.0) (2026-12-17)
 
 

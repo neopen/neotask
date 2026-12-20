@@ -71,6 +71,21 @@ SchedulerConfig.high_performance()   # time_wheel enabled, higher throughput
 SchedulerConfig.lightweight()        # no periodic manager, minimal overhead
 ```
 
+## Production Presets (v1.12)
+
+```python
+from neotask import SchedulerConfig, TaskPoolConfig
+
+TaskPoolConfig.production("sqlite", sqlite_path="data/tasks.db")
+TaskPoolConfig.production("redis", redis_url="redis://127.0.0.1:6379/0")  # lock_type="redis"
+TaskPoolConfig.production("sqlite", sqlite_path="data/tasks.db", durable_events=True)
+SchedulerConfig.production("sqlite", sqlite_path="data/tasks.db")
+```
+
+- Only `sqlite` / `redis` are accepted (memory is rejected); Redis requires `redis_url`.
+- `durable_events=True` enables `EventStoreConfig(enabled=True)` and pins `running_persist_delay=0`.
+- Other fields keep current defaults; customize with `dataclasses.replace(config, ...)`.
+
 ## Storage Configs
 
 ```python

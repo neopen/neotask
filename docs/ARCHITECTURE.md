@@ -246,6 +246,53 @@ graph LR
 
 跨节点等待：`LifecycleManager.wait_for_task` 采用“Future 通知 + 0.2s 时间片仓储回查”，远端节点写入的终态会被及时拾取，不会等满 `timeout`。
 
+多任务等待（v1.12）：`core/wait.py` 的 `wait_all_tasks` / `wait_any_task` 复用 `FutureManager`
+完成通知作为本地唤醒信号（`TaskFuture.add_done_listener`），并通过 `_ReadyNotifier`
+合并跨线程唤醒，避免逐任务切换事件循环与整批扫描。memory / sqlite 执行均在本实例内完成，
+不再按时间片整批回查仓储；仅在通知已触发但存储仍非终态时对个别任务退化回查。Redis 共享
+队列可能由其它进程完成任务，保留 0.05s 仓储回查兜底。`wait_all` 返回契约不变；`wait_any`
+返回首个终态任务结果视图，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）。
+
+流式结果回收（v1.13 C1）：`core/wait.py` 另有 `iter_results_async`，与 `wait_all_tasks` /
+`wait_any_task` 共享 `_ReadyNotifier`、`FutureManager` 完成通知与 `_fetch_tasks` 回查；
+`TaskPool` / `TaskScheduler` 提供 `iter_results_async`（异步生成器）与 `as_completed`
+（同步迭代，后台在 pool loop 运行异步流并通过线程安全队列回传，在 pool 事件循环线程内
+调用抛 `RuntimeError`）；`TaskEngine` 仅提供 `iter_results_async`。超时抛
+`WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`），不取消任务；提前关闭流清理完成监听器。
+仓储新增内部可选原语 `TaskRepository.get_many(ids)`（默认逐条回退，memory 直接查，
+SQLite / Redis 按 `get_many_chunk_size=500` 分块 `IN` / `MGET`），`TaskLifecycleManager.get_many`
+接入等待回查，返回等长列表并保留重复 / 缺失位置；`wait_all` / `wait_any` 契约不变。
+
+预算护栏（v1.13 C2）：`models/task.py` 新增 `max_cost` / `max_tokens`，`models/task_fields.py`
+负责校验（非负、有限、拒绝 `bool` 与错误类型）及 `submit_batch` 结构化条目解析（仅当条目为
+映射、`data` 为映射且包含 `max_cost` 或 `max_tokens`）；Memory / SQLite / Redis 直接持久化，
+SQLite 老库启动时自动 `ALTER TABLE ADD COLUMN`。`core/lifecycle.py:apply_cost` 是唯一强制
+执行点：合并并持久化成本后，对非终态任务按**严格大于**判定（`estimated_cost > max_cost` 或
+`tokens_in + tokens_out > max_tokens`），越界经既有 `fail_task` CAS 以 `BUDGET_EXCEEDED`
+（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本，不重试、不进
+死信；终态任务只追加成本并发布 `task.cost_reported`。Worker 成功 / 失败 / 重试 / 取消分支
+统一经 `_persist_cost` 调用 `apply_cost`，`complete_task` / `fail_task` 的 `cost_applied`
+避免重复累加；进程执行器通过 `pool.report_cost` 走同一路径。`core/budget.py` 提供只读快照
+构造与 `remaining_budget()`（通过 ContextVar provider 绑定 worker 执行上下文，async / thread
+可见，process 不可见，无预算或上下文外返回 `None`）；`core/explain.py` 仅在配置预算时附加
+可选 `budget` 段（`schema_version` 仍为 1）。契约见 §7.7。
+
+重试分类（v1.13 C3）：`common/exceptions.py` 新增 `NonRetryableError`（`code="NON_RETRYABLE_ERROR"`，
+顶层导出），Worker 在 `except Exception` 之前经 `_fail_non_retryable` 捕获：先经 `_persist_cost`
+落库成本，再直接 `fail_task`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=False`、
+`failure_reason=None`），不重试、不进死信、不消耗 `retry_count`；预算越界时保持 `BUDGET_EXCEEDED`
+终态。`core/failure.py:BusinessFailure` 记录 `retryable` 标志，`report_failure(reason, detail="", *,
+retryable=False)` 默认仍走 `_fail_business`（零重试、零死信）；`retryable=True` 时 Worker 调用
+`_handle_task_failure`，以 `BUSINESS_FAILURE`（`retryable=True`）、保留 `failure_reason` 进入既有
+自动重试/退避与死信链路，重试成功由 `complete_task` 清除 `failure_reason`。按 D5，
+`TaskPool.report_failure[_async]` / `TaskScheduler.report_failure[_async]` 不开放 `retryable` 参数，
+仅接受 `RUNNING` 并直接终态。`core/explain.py` 为 `NON_RETRYABLE_ERROR` 输出确定性建议，
+`contracts/helpenx.py` 将其映射为 `PERMANENT / retryable=False`。
+
+已实现（v1.13 C4，仅文档与示例，不改核心）：`docs/agent-embedding.md` 第 15 节智能体实践与
+`examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`。详见
+[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
+
 ### 智能体嵌入上下文与运维入口（v1.10）
 
 | 能力 | 说明 |
@@ -447,9 +494,13 @@ result = pool.wait_for_result(task_id)
 | `submit(data, task_id=None, priority=2, delay=0, ttl=3600)` | 提交即时任务，返回 task_id |
 | `submit_async(...)`                                         | 异步提交任务               |
 | `submit_batch(tasks, priority=2, partial_on_error=False)`   | 批量提交任务（默认全有或全无，失败抛 `BatchSubmitError`） |
+| `submit(..., max_cost=0.25, max_tokens=10_000)`             | 任务级成本 / Token 预算上限（v1.13 C2；`submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 同样支持；越界以 `BUDGET_EXCEEDED` 非重试终结） |
 | `wait_for_result(task_id, timeout=300)`                     | 同步等待任务完成           |
 | `wait_for_result_async(task_id, timeout)`                   | 异步等待任务完成           |
 | `wait_all(task_ids, timeout)`                               | 等待所有任务完成           |
+| `wait_any(task_ids, timeout)`                               | 等待首个终态任务，返回其视图（v1.12） |
+| `iter_results_async(task_ids, timeout)`                     | 异步流式等待，按完成顺序逐条产出结果视图（v1.13 C1） |
+| `as_completed(task_ids, timeout)`                           | 同步流式等待（跨线程队列）；事件循环线程内调用抛 `RuntimeError`（v1.13 C1） |
 | `get_status(task_id)`                                       | 获取任务状态               |
 | `get_result(task_id)`                                       | 获取任务结果               |
 | `get_task(task_id)`                                         | 获取完整任务信息           |
@@ -458,7 +509,9 @@ result = pool.wait_for_result(task_id)
 | `delete(task_id)`                                           | 删除任务                   |
 | `retry(task_id, delay=0)`                                   | 重试失败的任务             |
 | `submit_chain(steps, parent_task_id=None, inject_parent_result=False)` | 顺序提交单父依赖链（v1.11） |
-| `explain_task(task_id)`                                     | 只读任务解释 schema v1（v1.11） |
+| `explain_task(task_id)`                                     | 只读任务解释 schema v1（v1.11；配置预算时含可选 `budget` 段，v1.13 C2；`NON_RETRYABLE_ERROR` 建议，v1.13 C3） |
+| `neotask.remaining_budget()`                                 | 执行体内预算只读快照（v1.13 C2；async / thread 可见，无预算或上下文外返回 `None`） |
+| `neotask.report_failure(reason, detail="", *, retryable=False)` / `NonRetryableError` | 执行体内重试分类（v1.13 C3；默认直接失败，`retryable=True` 走重试/死信，抛 `NonRetryableError` 零重试零死信）；`pool.report_failure[_async]` 不提供 `retryable` |
 | `update_priority(task_id, priority)`                        | 修改 PENDING 任务优先级 0–3（v1.11） |
 | `signal(task_id, payload=None)`                             | 唤醒 waiting 任务（先到先得） |
 | `signal_async(task_id, payload=None)`                       | 异步唤醒 waiting 任务      |
@@ -484,6 +537,7 @@ result = pool.wait_for_result(task_id)
 | 方法                                                         | 说明                |
 | :----------------------------------------------------------- | :------------------ |
 | `submit_delayed(data, delay_seconds, task_id=None, priority=2)` | 延时执行任务        |
+| `submit_delayed / submit_at / submit / submit_many / submit_chain` | 接受 `max_cost` / `max_tokens` 预算字段（v1.13 C2） |
 | `submit_at(data, execute_at, task_id=None, priority=2)`      | 指定时间点执行      |
 | `submit_interval(data, interval_seconds, task_id=None, priority=2, run_immediately=True, max_runs=None, name="", missed_policy=None)` | 固定间隔周期执行    |
 | `submit_cron(data, cron_expr, task_id=None, priority=2, max_runs=None, name="", missed_policy=None)` | Cron 表达式周期执行 |
@@ -492,6 +546,8 @@ result = pool.wait_for_result(task_id)
 | `resume_periodic(task_id)`                                   | 恢复周期任务        |
 | `get_periodic_tasks()`                                       | 获取所有周期任务    |
 | `wait_for_result(task_id, timeout)`                          | 等待任务完成        |
+| `wait_all(task_ids, timeout)` / `wait_any(task_ids, timeout)` | 转发 TaskPool 的多任务等待（v1.12） |
+| `iter_results_async(task_ids, timeout)` / `as_completed(task_ids, timeout)` | 转发 TaskPool 的流式等待（v1.13 C1） |
 | `get_status(task_id)`                                        | 获取任务状态        |
 | `get_result(task_id)`                                        | 获取任务结果        |
 | `cancel(task_id)`                                            | 取消任务            |
@@ -747,6 +803,10 @@ timeline
 | Web UI 监控面板（可选 extra） | ✅ 已交付 | `web/` |
 | 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已交付（v1.3） | `core/signal.py`、`core/lifecycle.py` |
 | 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
+| 流式结果回收 `iter_results_async` / `as_completed` | ✅ 已交付（v1.13 C1） | `core/wait.py`、`api/task_pool.py`、`api/task_scheduler.py`、`core/engine.py` |
+| 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`worker/pool.py`、`core/explain.py` |
+| 重试分类 `NonRetryableError` / `report_failure(..., retryable=True)` | ✅ 已交付（v1.13 C3） | `common/exceptions.py`、`core/failure.py`、`worker/pool.py`、`core/explain.py`、`contracts/helpenx.py` |
+| 智能体实践文档 / 示例 37–39 | ✅ 已交付（v1.13 C4，不改核心） | `docs/agent-embedding.md`、`examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 
 ------

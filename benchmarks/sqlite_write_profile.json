@@ -1,0 +1,839 @@
+{
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "python": "3.13.15",
+    "sqlite": "3.50.4",
+    "timestamp": "2026-12-18T13:43:22",
+    "rounds": 3
+  },
+  "scenarios": [
+    {
+      "tasks": 300,
+      "concurrency": 8,
+      "durable_events": false,
+      "batch_submit": false,
+      "pragmas": {
+        "journal_mode": "wal",
+        "synchronous": 1,
+        "busy_timeout": 30000
+      },
+      "wall_ms": 2972.668,
+      "write_busy_ms": 1509.604,
+      "write_share_pct": 50.78,
+      "row_work_ms": 652.3,
+      "txn_fixed_ms": 857.304,
+      "txn_fixed_avg_ms": 0.953,
+      "read_ms": 509.053,
+      "submit_ms": 2676.363,
+      "drain_ms": 209.104,
+      "throughput_per_s": 100.92,
+      "success_rate_pct": 100.0,
+      "transactions": 900,
+      "command_sample_count": 4801,
+      "latency_ms": {
+        "p50": 17.043,
+        "p95": 49.046,
+        "max": 93.173
+      },
+      "categories": {
+        "begin": {
+          "count": 900,
+          "total_ms": 462.0195,
+          "avg_ms": 0.5134,
+          "p50_ms": 0.4307,
+          "p95_ms": 0.9354,
+          "max_ms": 15.0897
+        },
+        "commit": {
+          "count": 900,
+          "total_ms": 395.2848,
+          "avg_ms": 0.4392,
+          "p50_ms": 0.2952,
+          "p95_ms": 0.7215,
+          "max_ms": 23.9914
+        },
+        "read_stmt": {
+          "count": 1200,
+          "total_ms": 509.0532,
+          "avg_ms": 0.4242,
+          "p50_ms": 0.3034,
+          "p95_ms": 0.5935,
+          "max_ms": 16.3005
+        },
+        "write_stmt": {
+          "count": 1801,
+          "total_ms": 652.3,
+          "avg_ms": 0.3622,
+          "p50_ms": 0.1888,
+          "p95_ms": 0.7965,
+          "max_ms": 28.4742
+        }
+      },
+      "estimates": {
+        "8": {
+          "projected_write_busy_ms": 759.939,
+          "saved_ms": 749.665,
+          "write_time_reduction_pct": 52.53,
+          "projected_wall_ms": 2223.003,
+          "projected_throughput_gain_pct": 35.7,
+          "groups": 113
+        },
+        "16": {
+          "projected_write_busy_ms": 706.596,
+          "saved_ms": 803.008,
+          "write_time_reduction_pct": 56.26,
+          "projected_wall_ms": 2169.66,
+          "projected_throughput_gain_pct": 39.23,
+          "groups": 57
+        },
+        "32": {
+          "projected_write_busy_ms": 679.924,
+          "saved_ms": 829.68,
+          "write_time_reduction_pct": 58.13,
+          "projected_wall_ms": 2142.988,
+          "projected_throughput_gain_pct": 41.07,
+          "groups": 29
+        }
+      },
+      "rounds": [
+        {
+          "wall_ms": 2118.506,
+          "write_share_pct": 50.08,
+          "throughput_per_s": 141.61,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 12.801,
+            "p95": 32.727,
+            "max": 70.145
+          }
+        },
+        {
+          "wall_ms": 2972.668,
+          "write_share_pct": 50.78,
+          "throughput_per_s": 100.92,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 17.043,
+            "p95": 49.046,
+            "max": 118.572
+          }
+        },
+        {
+          "wall_ms": 3373.07,
+          "write_share_pct": 54.88,
+          "throughput_per_s": 88.94,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 20.218,
+            "p95": 49.857,
+            "max": 93.173
+          }
+        }
+      ]
+    },
+    {
+      "tasks": 300,
+      "concurrency": 16,
+      "durable_events": false,
+      "batch_submit": false,
+      "pragmas": {
+        "journal_mode": "wal",
+        "synchronous": 1,
+        "busy_timeout": 30000
+      },
+      "wall_ms": 2674.783,
+      "write_busy_ms": 1369.059,
+      "write_share_pct": 51.18,
+      "row_work_ms": 557.44,
+      "txn_fixed_ms": 823.01,
+      "txn_fixed_avg_ms": 0.914,
+      "read_ms": 417.629,
+      "submit_ms": 2416.829,
+      "drain_ms": 213.965,
+      "throughput_per_s": 112.16,
+      "success_rate_pct": 100.0,
+      "transactions": 900,
+      "command_sample_count": 4800,
+      "latency_ms": {
+        "p50": 16.126,
+        "p95": 42.418,
+        "max": 96.344
+      },
+      "categories": {
+        "begin": {
+          "count": 900,
+          "total_ms": 414.3629,
+          "avg_ms": 0.4604,
+          "p50_ms": 0.4041,
+          "p95_ms": 0.933,
+          "max_ms": 7.7521
+        },
+        "commit": {
+          "count": 900,
+          "total_ms": 408.6471,
+          "avg_ms": 0.4541,
+          "p50_ms": 0.2796,
+          "p95_ms": 0.7583,
+          "max_ms": 17.2042
+        },
+        "read_stmt": {
+          "count": 1199,
+          "total_ms": 417.6288,
+          "avg_ms": 0.3486,
+          "p50_ms": 0.2882,
+          "p95_ms": 0.5966,
+          "max_ms": 21.7908
+        },
+        "write_stmt": {
+          "count": 1801,
+          "total_ms": 557.4404,
+          "avg_ms": 0.3095,
+          "p50_ms": 0.1826,
+          "p95_ms": 0.7068,
+          "max_ms": 21.8895
+        }
+      },
+      "estimates": {
+        "8": {
+          "projected_write_busy_ms": 656.336,
+          "saved_ms": 719.677,
+          "write_time_reduction_pct": 52.57,
+          "projected_wall_ms": 1955.106,
+          "projected_throughput_gain_pct": 36.81,
+          "groups": 113
+        },
+        "16": {
+          "projected_write_busy_ms": 607.326,
+          "saved_ms": 770.886,
+          "write_time_reduction_pct": 56.31,
+          "projected_wall_ms": 1903.897,
+          "projected_throughput_gain_pct": 40.49,
+          "groups": 57
+        },
+        "32": {
+          "projected_write_busy_ms": 582.821,
+          "saved_ms": 796.491,
+          "write_time_reduction_pct": 58.18,
+          "projected_wall_ms": 1878.292,
+          "projected_throughput_gain_pct": 42.41,
+          "groups": 29
+        }
+      },
+      "rounds": [
+        {
+          "wall_ms": 2838.961,
+          "write_share_pct": 52.43,
+          "throughput_per_s": 105.67,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 16.551,
+            "p95": 48.443,
+            "max": 96.344
+          }
+        },
+        {
+          "wall_ms": 2674.783,
+          "write_share_pct": 51.18,
+          "throughput_per_s": 112.16,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 15.868,
+            "p95": 42.418,
+            "max": 106.148
+          }
+        },
+        {
+          "wall_ms": 2630.794,
+          "write_share_pct": 51.13,
+          "throughput_per_s": 114.03,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 16.126,
+            "p95": 40.486,
+            "max": 86.459
+          }
+        }
+      ]
+    },
+    {
+      "tasks": 1000,
+      "concurrency": 8,
+      "durable_events": false,
+      "batch_submit": false,
+      "pragmas": {
+        "journal_mode": "wal",
+        "synchronous": 1,
+        "busy_timeout": 30000
+      },
+      "wall_ms": 11746.37,
+      "write_busy_ms": 6053.885,
+      "write_share_pct": 51.54,
+      "row_work_ms": 2508.218,
+      "txn_fixed_ms": 3545.668,
+      "txn_fixed_avg_ms": 1.182,
+      "read_ms": 2007.968,
+      "submit_ms": 10849.183,
+      "drain_ms": 897.187,
+      "throughput_per_s": 85.13,
+      "success_rate_pct": 100.0,
+      "transactions": 3000,
+      "command_sample_count": 16001,
+      "latency_ms": {
+        "p50": 22.587,
+        "p95": 52.394,
+        "max": 176.083
+      },
+      "categories": {
+        "begin": {
+          "count": 3000,
+          "total_ms": 1859.0582,
+          "avg_ms": 0.6197,
+          "p50_ms": 0.5218,
+          "p95_ms": 1.3098,
+          "max_ms": 23.0492
+        },
+        "commit": {
+          "count": 3000,
+          "total_ms": 1721.009,
+          "avg_ms": 0.5737,
+          "p50_ms": 0.3817,
+          "p95_ms": 0.9556,
+          "max_ms": 36.4618
+        },
+        "read_stmt": {
+          "count": 4000,
+          "total_ms": 2007.9682,
+          "avg_ms": 0.502,
+          "p50_ms": 0.3725,
+          "p95_ms": 0.8678,
+          "max_ms": 25.3493
+        },
+        "write_stmt": {
+          "count": 6001,
+          "total_ms": 2508.2175,
+          "avg_ms": 0.418,
+          "p50_ms": 0.2428,
+          "p95_ms": 1.0214,
+          "max_ms": 28.8067
+        }
+      },
+      "estimates": {
+        "8": {
+          "projected_write_busy_ms": 2951.427,
+          "saved_ms": 3102.459,
+          "write_time_reduction_pct": 52.25,
+          "projected_wall_ms": 8643.912,
+          "projected_throughput_gain_pct": 36.97,
+          "groups": 375
+        },
+        "16": {
+          "projected_write_busy_ms": 2730.413,
+          "saved_ms": 3323.472,
+          "write_time_reduction_pct": 55.97,
+          "projected_wall_ms": 8422.898,
+          "projected_throughput_gain_pct": 40.68,
+          "groups": 188
+        },
+        "32": {
+          "projected_write_busy_ms": 2619.316,
+          "saved_ms": 3434.569,
+          "write_time_reduction_pct": 57.84,
+          "projected_wall_ms": 8311.801,
+          "projected_throughput_gain_pct": 42.62,
+          "groups": 94
+        }
+      },
+      "rounds": [
+        {
+          "wall_ms": 11746.37,
+          "write_share_pct": 51.54,
+          "throughput_per_s": 85.13,
+          "transactions": 3000,
+          "latency_ms": {
+            "p50": 22.587,
+            "p95": 52.394,
+            "max": 176.083
+          }
+        },
+        {
+          "wall_ms": 11344.538,
+          "write_share_pct": 51.67,
+          "throughput_per_s": 88.15,
+          "transactions": 3000,
+          "latency_ms": {
+            "p50": 20.767,
+            "p95": 50.273,
+            "max": 163.325
+          }
+        },
+        {
+          "wall_ms": 13373.551,
+          "write_share_pct": 50.75,
+          "throughput_per_s": 74.77,
+          "transactions": 3000,
+          "latency_ms": {
+            "p50": 26.447,
+            "p95": 60.284,
+            "max": 176.313
+          }
+        }
+      ]
+    },
+    {
+      "tasks": 1000,
+      "concurrency": 16,
+      "durable_events": false,
+      "batch_submit": false,
+      "pragmas": {
+        "journal_mode": "wal",
+        "synchronous": 1,
+        "busy_timeout": 30000
+      },
+      "wall_ms": 12836.601,
+      "write_busy_ms": 6431.701,
+      "write_share_pct": 50.02,
+      "row_work_ms": 2315.811,
+      "txn_fixed_ms": 3961.719,
+      "txn_fixed_avg_ms": 1.321,
+      "read_ms": 2142.681,
+      "submit_ms": 11986.983,
+      "drain_ms": 849.617,
+      "throughput_per_s": 77.9,
+      "success_rate_pct": 100.0,
+      "transactions": 3000,
+      "command_sample_count": 16001,
+      "latency_ms": {
+        "p50": 23.053,
+        "p95": 56.814,
+        "max": 144.134
+      },
+      "categories": {
+        "begin": {
+          "count": 3000,
+          "total_ms": 2067.8029,
+          "avg_ms": 0.6893,
+          "p50_ms": 0.5524,
+          "p95_ms": 1.3197,
+          "max_ms": 23.4677
+        },
+        "commit": {
+          "count": 3000,
+          "total_ms": 1893.9162,
+          "avg_ms": 0.6313,
+          "p50_ms": 0.3798,
+          "p95_ms": 0.9358,
+          "max_ms": 25.848
+        },
+        "read_stmt": {
+          "count": 4000,
+          "total_ms": 2142.6808,
+          "avg_ms": 0.5357,
+          "p50_ms": 0.3687,
+          "p95_ms": 0.8163,
+          "max_ms": 25.8495
+        },
+        "write_stmt": {
+          "count": 6001,
+          "total_ms": 2315.8112,
+          "avg_ms": 0.3859,
+          "p50_ms": 0.2296,
+          "p95_ms": 0.9248,
+          "max_ms": 25.6409
+        }
+      },
+      "estimates": {
+        "8": {
+          "projected_write_busy_ms": 2804.844,
+          "saved_ms": 3466.504,
+          "write_time_reduction_pct": 53.94,
+          "projected_wall_ms": 9230.735,
+          "projected_throughput_gain_pct": 37.0,
+          "groups": 375
+        },
+        "16": {
+          "projected_write_busy_ms": 2549.064,
+          "saved_ms": 3713.451,
+          "write_time_reduction_pct": 57.78,
+          "projected_wall_ms": 8972.365,
+          "projected_throughput_gain_pct": 40.7,
+          "groups": 188
+        },
+        "32": {
+          "projected_write_busy_ms": 2432.438,
+          "saved_ms": 3837.585,
+          "write_time_reduction_pct": 59.71,
+          "projected_wall_ms": 8842.489,
+          "projected_throughput_gain_pct": 42.64,
+          "groups": 94
+        }
+      },
+      "rounds": [
+        {
+          "wall_ms": 12836.601,
+          "write_share_pct": 51.71,
+          "throughput_per_s": 77.9,
+          "transactions": 3000,
+          "latency_ms": {
+            "p50": 26.045,
+            "p95": 56.814,
+            "max": 209.091
+          }
+        },
+        {
+          "wall_ms": 12313.124,
+          "write_share_pct": 49.04,
+          "throughput_per_s": 81.21,
+          "transactions": 3000,
+          "latency_ms": {
+            "p50": 23.053,
+            "p95": 53.19,
+            "max": 142.214
+          }
+        },
+        {
+          "wall_ms": 12857.592,
+          "write_share_pct": 50.02,
+          "throughput_per_s": 77.78,
+          "transactions": 3000,
+          "latency_ms": {
+            "p50": 22.872,
+            "p95": 58.127,
+            "max": 144.134
+          }
+        }
+      ]
+    }
+  ],
+  "variants": [
+    {
+      "tasks": 300,
+      "concurrency": 8,
+      "durable_events": true,
+      "batch_submit": false,
+      "pragmas": {
+        "journal_mode": "wal",
+        "synchronous": 1,
+        "busy_timeout": 30000
+      },
+      "wall_ms": 6137.467,
+      "write_busy_ms": 2351.549,
+      "write_share_pct": 38.88,
+      "row_work_ms": 1253.76,
+      "txn_fixed_ms": 1097.788,
+      "txn_fixed_avg_ms": 1.22,
+      "read_ms": 1143.254,
+      "submit_ms": 5806.095,
+      "drain_ms": 324.422,
+      "throughput_per_s": 48.88,
+      "success_rate_pct": 100.0,
+      "transactions": 900,
+      "command_sample_count": 10198,
+      "latency_ms": {
+        "p50": 43.754,
+        "p95": 73.027,
+        "max": 162.472
+      },
+      "categories": {
+        "begin": {
+          "count": 900,
+          "total_ms": 527.06,
+          "avg_ms": 0.5856,
+          "p50_ms": 0.5382,
+          "p95_ms": 1.1592,
+          "max_ms": 2.3498
+        },
+        "commit": {
+          "count": 900,
+          "total_ms": 562.0915,
+          "avg_ms": 0.6245,
+          "p50_ms": 0.4762,
+          "p95_ms": 1.1242,
+          "max_ms": 11.2227
+        },
+        "read_stmt": {
+          "count": 2997,
+          "total_ms": 1143.2543,
+          "avg_ms": 0.3815,
+          "p50_ms": 0.213,
+          "p95_ms": 0.75,
+          "max_ms": 24.6036
+        },
+        "write_many": {
+          "count": 900,
+          "total_ms": 159.3762,
+          "avg_ms": 0.1771,
+          "p50_ms": 0.1575,
+          "p95_ms": 0.3023,
+          "max_ms": 1.128
+        },
+        "write_stmt": {
+          "count": 4501,
+          "total_ms": 1094.3839,
+          "avg_ms": 0.2431,
+          "p50_ms": 0.157,
+          "p95_ms": 0.7732,
+          "max_ms": 17.3168
+        }
+      },
+      "estimates": {
+        "8": {
+          "projected_write_busy_ms": 1391.593,
+          "saved_ms": 959.956,
+          "write_time_reduction_pct": 40.82,
+          "projected_wall_ms": 5177.511,
+          "projected_throughput_gain_pct": 18.89,
+          "groups": 113
+        },
+        "16": {
+          "projected_write_busy_ms": 1323.287,
+          "saved_ms": 1028.262,
+          "write_time_reduction_pct": 43.73,
+          "projected_wall_ms": 5109.205,
+          "projected_throughput_gain_pct": 20.51,
+          "groups": 57
+        },
+        "32": {
+          "projected_write_busy_ms": 1289.133,
+          "saved_ms": 1062.416,
+          "write_time_reduction_pct": 45.18,
+          "projected_wall_ms": 5075.051,
+          "projected_throughput_gain_pct": 21.34,
+          "groups": 29
+        }
+      },
+      "rounds": [
+        {
+          "wall_ms": 6137.467,
+          "write_share_pct": 38.31,
+          "throughput_per_s": 48.88,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 43.754,
+            "p95": 82.658,
+            "max": 162.472
+          }
+        },
+        {
+          "wall_ms": 5536.807,
+          "write_share_pct": 39.0,
+          "throughput_per_s": 54.18,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 37.415,
+            "p95": 68.707,
+            "max": 288.596
+          }
+        },
+        {
+          "wall_ms": 6384.931,
+          "write_share_pct": 38.88,
+          "throughput_per_s": 46.99,
+          "transactions": 900,
+          "latency_ms": {
+            "p50": 46.658,
+            "p95": 73.027,
+            "max": 144.487
+          }
+        }
+      ],
+      "variant": "durable_events"
+    },
+    {
+      "tasks": 300,
+      "concurrency": 8,
+      "durable_events": false,
+      "batch_submit": true,
+      "pragmas": {
+        "journal_mode": "wal",
+        "synchronous": 1,
+        "busy_timeout": 30000
+      },
+      "wall_ms": 2784.791,
+      "write_busy_ms": 1559.249,
+      "write_share_pct": 56.02,
+      "row_work_ms": 629.275,
+      "txn_fixed_ms": 929.973,
+      "txn_fixed_avg_ms": 1.547,
+      "read_ms": 784.513,
+      "submit_ms": 360.634,
+      "drain_ms": 2424.157,
+      "throughput_per_s": 107.73,
+      "success_rate_pct": 100.0,
+      "transactions": 601,
+      "command_sample_count": 3635,
+      "latency_ms": {
+        "p50": 1580.009,
+        "p95": 2570.105,
+        "max": 2661.647
+      },
+      "categories": {
+        "begin": {
+          "count": 601,
+          "total_ms": 447.2219,
+          "avg_ms": 0.7441,
+          "p50_ms": 0.606,
+          "p95_ms": 1.6342,
+          "max_ms": 15.4596
+        },
+        "commit": {
+          "count": 601,
+          "total_ms": 482.7512,
+          "avg_ms": 0.8032,
+          "p50_ms": 0.4006,
+          "p95_ms": 1.4115,
+          "max_ms": 25.7871
+        },
+        "read_stmt": {
+          "count": 913,
+          "total_ms": 784.5133,
+          "avg_ms": 0.8593,
+          "p50_ms": 0.5775,
+          "p95_ms": 1.6576,
+          "max_ms": 23.8206
+        },
+        "write_stmt": {
+          "count": 1520,
+          "total_ms": 629.2755,
+          "avg_ms": 0.414,
+          "p50_ms": 0.1763,
+          "p95_ms": 0.9249,
+          "max_ms": 24.7056
+        }
+      },
+      "estimates": {
+        "8": {
+          "projected_write_busy_ms": 746.876,
+          "saved_ms": 812.373,
+          "write_time_reduction_pct": 52.14,
+          "projected_wall_ms": 1972.418,
+          "projected_throughput_gain_pct": 42.22,
+          "groups": 76
+        },
+        "16": {
+          "projected_write_busy_ms": 688.075,
+          "saved_ms": 871.174,
+          "write_time_reduction_pct": 55.91,
+          "projected_wall_ms": 1913.617,
+          "projected_throughput_gain_pct": 46.71,
+          "groups": 38
+        },
+        "32": {
+          "projected_write_busy_ms": 658.675,
+          "saved_ms": 900.574,
+          "write_time_reduction_pct": 57.8,
+          "projected_wall_ms": 1884.217,
+          "projected_throughput_gain_pct": 49.06,
+          "groups": 19
+        }
+      },
+      "rounds": [
+        {
+          "wall_ms": 3040.093,
+          "write_share_pct": 56.94,
+          "throughput_per_s": 98.68,
+          "transactions": 601,
+          "latency_ms": {
+            "p50": 1797.495,
+            "p95": 2829.133,
+            "max": 2950.639
+          }
+        },
+        {
+          "wall_ms": 2784.791,
+          "write_share_pct": 55.99,
+          "throughput_per_s": 107.73,
+          "transactions": 601,
+          "latency_ms": {
+            "p50": 1554.868,
+            "p95": 2570.105,
+            "max": 2661.647
+          }
+        },
+        {
+          "wall_ms": 2608.344,
+          "write_share_pct": 56.02,
+          "throughput_per_s": 115.02,
+          "transactions": 601,
+          "latency_ms": {
+            "p50": 1580.009,
+            "p95": 2374.474,
+            "max": 2506.048
+          }
+        }
+      ],
+      "variant": "batch_submit"
+    }
+  ],
+  "microbenchmark": {
+    "rows": 600,
+    "sequential_batches_ms": 631.021,
+    "sequential_per_row_ms": 1.0517,
+    "empty_transaction_avg_ms": 0.7745,
+    "batched": {
+      "8": {
+        "total_ms": 73.291,
+        "speedup_vs_sequential": 8.61
+      },
+      "16": {
+        "total_ms": 32.9,
+        "speedup_vs_sequential": 19.18
+      },
+      "32": {
+        "total_ms": 15.078,
+        "speedup_vs_sequential": 41.85
+      }
+    }
+  },
+  "gate": {
+    "thresholds": {
+      "write_share_pct": 40.0,
+      "projected_throughput_gain_pct": 20.0,
+      "max_latency_penalty_ms": 5.0,
+      "assumed_batch_size": 16,
+      "assumed_coalesce_window_ms": 1.0
+    },
+    "checks": [
+      {
+        "tasks": 300,
+        "concurrency": 8,
+        "write_share_pct": 50.78,
+        "projected_throughput_gain_pct": 39.23,
+        "write_share_ok": true,
+        "gain_ok": true,
+        "estimated_latency_penalty_ms": 1.0,
+        "latency_ok": true
+      },
+      {
+        "tasks": 300,
+        "concurrency": 16,
+        "write_share_pct": 51.18,
+        "projected_throughput_gain_pct": 40.49,
+        "write_share_ok": true,
+        "gain_ok": true,
+        "estimated_latency_penalty_ms": 1.0,
+        "latency_ok": true
+      },
+      {
+        "tasks": 1000,
+        "concurrency": 8,
+        "write_share_pct": 51.54,
+        "projected_throughput_gain_pct": 40.68,
+        "write_share_ok": true,
+        "gain_ok": true,
+        "estimated_latency_penalty_ms": 1.0,
+        "latency_ok": true
+      },
+      {
+        "tasks": 1000,
+        "concurrency": 16,
+        "write_share_pct": 50.02,
+        "projected_throughput_gain_pct": 40.7,
+        "write_share_ok": true,
+        "gain_ok": true,
+        "estimated_latency_penalty_ms": 1.0,
+        "latency_ok": true
+      }
+    ],
+    "proceed_to_c4b": true
+  }
+}

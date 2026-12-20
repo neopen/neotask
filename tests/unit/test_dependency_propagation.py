@@ -161,7 +161,7 @@ class TestReconcileAndCleanup:
         await pool._lifecycle._task_repo.save(parent)
 
         deleted = await pool._lifecycle.purge_terminal_before(
-            time.time(), (TaskStatus.SUCCESS, TaskStatus.FAILED)
+            time.time() - 1, (TaskStatus.SUCCESS, TaskStatus.FAILED)
         )
 
         child = await pool._lifecycle.get_task(child_id, refresh=True)

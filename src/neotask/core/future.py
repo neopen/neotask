@@ -12,13 +12,15 @@ See LICENSE File For Details.
 
 import asyncio
 import threading
-from typing import Optional, Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from neotask.common.exceptions import TimeoutError
 from neotask.common.logger import debug
 
 # 等待者登记：(调用方事件循环, 该循环上的 Future)
 _Waiter = Tuple[asyncio.AbstractEventLoop, "asyncio.Future[Tuple[Any, Optional[str]]]"]
+# 完成监听器：在触发完成通知的线程上收到 task_id
+_DoneListener = Callable[[str], None]
 
 
 class TaskFuture:
@@ -34,6 +36,7 @@ class TaskFuture:
         self.task_id = task_id
         self._lock = threading.Lock()
         self._waiters: List[_Waiter] = []
+        self._listeners: List[_DoneListener] = []
         self._result: Optional[Any] = None
         self._error: Optional[str] = None
         self._completed = False
@@ -57,15 +60,19 @@ class TaskFuture:
             self._error = error
             self._completed = True
             waiters, self._waiters = self._waiters, []
+            listeners, self._listeners = self._listeners, []
 
         for loop, waiter in waiters:
             self._wake_waiter(loop, waiter, result, error)
+        for listener in listeners:
+            try:
+                listener(self.task_id)
+            except Exception as exc:  # pragma: no cover - 监听器异常不阻断完成
+                debug(f"[Future] done listener failed for {self.task_id}: {exc}")
 
     @staticmethod
     def _set_waiter_result(
-            waiter: "asyncio.Future[Tuple[Any, Optional[str]]]",
-            result: Any,
-            error: Optional[str]
+        waiter: "asyncio.Future[Tuple[Any, Optional[str]]]", result: Any, error: Optional[str]
     ) -> None:
         """在等待者所属循环中执行，安全地写入结果。"""
         if waiter.done():
@@ -73,11 +80,11 @@ class TaskFuture:
         waiter.set_result((result, error))
 
     def _wake_waiter(
-            self,
-            loop: asyncio.AbstractEventLoop,
-            waiter: "asyncio.Future[Tuple[Any, Optional[str]]]",
-            result: Any,
-            error: Optional[str]
+        self,
+        loop: asyncio.AbstractEventLoop,
+        waiter: "asyncio.Future[Tuple[Any, Optional[str]]]",
+        result: Any,
+        error: Optional[str],
     ) -> None:
         """跨线程安全地唤醒指定循环上的等待者。"""
         try:
@@ -112,13 +119,31 @@ class TaskFuture:
             raise TimeoutError(self.task_id, timeout)
         finally:
             with self._lock:
-                self._waiters = [
-                    (lp, fut) for lp, fut in self._waiters if fut is not waiter
-                ]
+                self._waiters = [(lp, fut) for lp, fut in self._waiters if fut is not waiter]
 
         if error:
             raise Exception(error)
         return result
+
+    def add_done_listener(self, listener: _DoneListener) -> None:
+        """登记完成监听器（不抛异常）；已完成时立即在当前线程调用。
+
+        监听器会在触发完成通知的线程执行，跨线程消费者需自行切回目标循环。
+        调用方不再等待时应调用 :meth:`remove_done_listener` 清理登记。
+        """
+        with self._lock:
+            if self._completed:
+                completed = True
+            else:
+                self._listeners.append(listener)
+                completed = False
+        if completed:
+            listener(self.task_id)
+
+    def remove_done_listener(self, listener: _DoneListener) -> None:
+        """移除完成监听器（幂等）。"""
+        with self._lock:
+            self._listeners = [item for item in self._listeners if item is not listener]
 
     @property
     def is_completed(self) -> bool:

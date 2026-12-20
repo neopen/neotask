@@ -34,6 +34,8 @@ _NEW_COLUMNS = {
     "progress_step", "progress_total_steps",
     # v1.11
     "parent_trigger", "retry_backoff", "retry_max_delay",
+    # v1.13
+    "max_cost", "max_tokens",
 }
 
 

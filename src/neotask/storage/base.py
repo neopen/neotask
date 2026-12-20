@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/3/27 23:54
 """
 
+import asyncio
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -379,6 +380,19 @@ class TaskRepository(ABC):
     async def get(self, task_id: str) -> Optional[Task]:
         """Get task by ID."""
         pass
+
+    async def get_many(self, task_ids: Sequence[str]) -> List[Optional[Task]]:
+        """按输入顺序批量读取任务；重复 ID 在各自位置重复，缺失为 None。
+
+        默认逐条回退，兼容未实现批量读取的自定义仓储；内置后端覆盖为
+        memory 直接查找、SQLite 分块 ``IN``、Redis ``MGET``。
+        """
+        if not task_ids:
+            return []
+        return list(await asyncio.gather(*(self.get(task_id) for task_id in task_ids)))
+
+    #: 批量读取单批上限（低于 SQLite 默认变量上限，控制 Redis MGET 峰值）
+    get_many_chunk_size = 500
 
     @abstractmethod
     async def delete(

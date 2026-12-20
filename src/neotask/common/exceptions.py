@@ -62,6 +62,17 @@ class TaskAlreadyExistsError(TaskSchedulerError):
         self.task_id = task_id
 
 
+class NonRetryableError(Exception):
+    """任务处理函数抛出的不可重试异常（v1.13 C3）。
+
+    Worker 捕获后直接以 ``error_info.code="NON_RETRYABLE_ERROR"``
+    （``retryable=False``）终结任务：不进入自动重试、不投递死信，也不消耗
+    ``retry_count``。适用于输入校验失败、内容策略拒绝等重试无意义的场景。
+    """
+
+    code = "NON_RETRYABLE_ERROR"
+
+
 class InvalidPriorityError(TaskSchedulerError, ValueError):
     """公开入口收到非法优先级（系统保留带不对用户开放）。"""
 
@@ -204,6 +215,53 @@ class WaitAllTimeoutError(TaskSchedulerError):
         self.timed_out = timed_out
         self.timeout = timeout
         self.code = "WAIT_ALL_TIMEOUT"
+
+
+class WaitAnyTimeoutError(TaskSchedulerError):
+    """``wait_any`` 超过共享截止时间仍无终态任务（v1.12）。
+
+    Args:
+        timed_out: 仍未结束的 task_id 列表（输入顺序、去重）
+        timeout: 本次共享截止时间
+    """
+
+    def __init__(
+            self,
+            timed_out: list,
+            timeout: Optional[float],
+    ):
+        super().__init__(
+            f"wait_any timed out after {timeout}s; "
+            f"{len(timed_out)} task(s) still pending"
+        )
+        self.timed_out = timed_out
+        self.timeout = timeout
+        self.code = "WAIT_ANY_TIMEOUT"
+
+
+class WaitStreamTimeoutError(TaskSchedulerError):
+    """流式结果回收（``iter_results_async`` / ``as_completed``）超过共享截止时间（v1.13）。
+
+    Args:
+        completed: 超时前已产出的结果视图数量
+        timed_out: 仍未结束且存在的唯一 task_id 列表（输入顺序）
+        timeout: 本次共享截止时间
+    """
+
+    def __init__(
+            self,
+            completed: int,
+            timed_out: list,
+            timeout: Optional[float],
+    ):
+        super().__init__(
+            f"stream results timed out after {timeout}s; "
+            f"{completed} completed, {len(timed_out)} task(s) still pending"
+        )
+        self.completed = completed
+        self.timed_out = timed_out
+        self.timeout = timeout
+        self.code = "WAIT_STREAM_TIMEOUT"
 
 
 class ParentTaskNotFoundError(TaskSchedulerError):

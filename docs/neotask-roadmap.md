@@ -58,6 +58,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.10.0 | 嵌入体验与本地运维              | 已发布（2026-12-16）       |
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已实施（2026-12-18，C1–C6），待发布，见 v1.12 计划 |
+| v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已实施（C1–C4 完成 2026-12-20），待发布，见 v1.13 计划 |
 | v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 后移                     |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
@@ -960,6 +961,41 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 - **边界**：核心依赖仍单父；不做通用事件聚合引擎、核心多父 fan-in、核心逐任务执行器字段；
   默认不启用持久化事件；不发布 Docker / Compose / Helm。
 
+## 七点六之四、v1.13.0 — 流式回收、预算护栏、重试分类与智能体实践（C1–C4 已实施，待发布）
+
+> 实施计划：[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)
+
+**状态**：已实施（2026-12-20）；C1 流式结果回收与仓储批量读取、C2 预算护栏、C3 重试分类、
+C4 智能体实践文档与示例均已实现并同步文档，待发布。
+
+**目标**：在不扩展单节点边界与不引入控制面的前提下，补齐面向智能体执行闭环的三项轻量原语，
+其余以文档与示例收口：
+
+- **流式结果回收（C1 已实现）**：`iter_results_async`（`TaskPool` / `TaskScheduler` / `TaskEngine`）
+  与 `as_completed`（`TaskPool` / `TaskScheduler` 同步迭代）按完成顺序逐条产出结果视图，
+  复用本地完成通知快路径并在 Redis 保留 0.05s 跨进程回查；超时抛 `WaitStreamTimeoutError`
+  （`WAIT_STREAM_TIMEOUT`）。仓储新增内部原语 `get_many`（默认回退 / memory 直查 /
+  SQLite 分块 `IN` / Redis 分块 `MGET`，每批 500），接入 `wait_all` / `wait_any` /
+  `iter_results_async` 回查；`wait_all` / `wait_any` 契约不变。
+- **预算护栏（opt-in，C2 已实现）**：任务级可选 `max_cost` / `max_tokens`，提交时校验并
+  持久化（SQLite 老库自动补列）；在 `TaskLifecycleManager.apply_cost` 单点判定（严格大于），
+  越界以 `FAILED` + `BUDGET_EXCEEDED`（`retryable=false`、`failure_reason="budget_exceeded"`）
+  非重试终结，保留已累计成本、不进死信；worker 成功/失败/重试/取消与进程执行器
+  `pool.report_cost` 均生效；终态任务追加成本不改写状态/错误。D3 执行体内
+  `remaining_budget()` 提供只读快照，D4 `explain_task` 在配置预算时附加可选 `budget` 段
+  （`schema_version` 保持 1）；协作式，不强制中断在途调用。
+- **重试分类（C3 已实现）**：新增 `NonRetryableError`（`NON_RETRYABLE_ERROR`，`retryable=false`，
+  Worker 直接终结：不重试、不进死信、不消耗 `retry_count`）与 `report_failure(reason, detail="", *,
+  retryable=False)`（默认行为不变；`retryable=True` 走既有自动重试/死信链路并保留
+  `BUSINESS_FAILURE` 错误码与 `failure_reason`）；按 D5 仅执行体内支持可重试业务失败，
+  `TaskPool.report_failure[_async]` 不开放 `retryable` 参数；`explain_task` 对
+  `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
+- **智能体实践（C4 已实现）**：`docs/agent-embedding.md` 第 15 节补充流式消费、预算护栏、
+  重试分类、产物引用、取消边界与追踪透传六类实践，并新增 `examples/37`–`39`
+  （`tests/unit/test_agent_practice_examples.py` 自动实跑）；不改核心，不新增契约字段/错误码。
+- **延后项**：跨进程共享速率限制（单节点边界之外，归 2.0 / 伴随包评估）、SQLite C4b 写批处理
+  （另立计划）、多父 fan-in / DAG（2.0 / NeoFlow）；强制中断、产物存储与 LLM 网关不在 v1.13 范围。
+
 ## 七点七、伴随组件 neotask-sandbox 1.0 — 沙箱资源核心（可选）
 
 **目标**：让宿主在处理模型生成代码或命令、第三方文件、外部工具输出等不可信内容时，
@@ -1153,8 +1189,8 @@ HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端�
 
 - 线协议变更先改 [neotask-execution-contract.md](./neotask-execution-contract.md)，再改实现。
 - 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.11.0 已发布；v1.12 为生产预设、
-  事件驱动等待与扩展配方；v2.0 为 NeoFlow 执行面接入；沙箱为可选伴随组件 `neotask-sandbox`，
-  独立版本）。
+  事件驱动等待与扩展配方，待发布；v1.13 为流式回收（C1）/预算护栏（C2）/重试分类（C3）/智能体实践（C4）已实现，待发布；v2.0 为
+  NeoFlow 执行面接入；沙箱为可选伴随组件 `neotask-sandbox`，独立版本）。
 - 每个发布版本同步 `examples/readme.txt` 索引与 CHANGELOG（由 release-please 生成）。
 
 ---
@@ -1236,6 +1272,21 @@ HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端�
 **v1.12 生产预设、事件驱动等待与扩展配方（已实施 2026-12-18）**：
 
 - C1–C6 已实现并验证；C4 剖析门槛通过，SQLite group commit 另立 C4b 实施计划评审。
+
+**v1.13 流式回收、预算护栏、重试分类与智能体实践（C1–C4 已实施 2026-12-20，待发布）**：
+
+- C1 已完成：`TaskRepository.get_many` 批量读取、`iter_results_async` / `as_completed`
+  流式回收与 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`），契约 7.6 与文档入口已同步。
+- C2 已完成：任务级 `max_cost` / `max_tokens`、`apply_cost` 单点强制执行与 `BUDGET_EXCEEDED`、
+  `remaining_budget()` 只读快照、`explain_task` 可选 `budget` 段、SQLite 老库自动补列，
+  契约 7.7 / 错误码表与文档入口已同步。
+- C3 已完成：`NonRetryableError`（`NON_RETRYABLE_ERROR`，直接终结不重试/不进死信）、
+  `report_failure(..., retryable=True)` 复用既有重试/死信链路并保留 `BUSINESS_FAILURE` 与
+  `failure_reason`、`BusinessFailure.retryable`、`explain_task` 建议与 HelpenX 映射；
+  `pool.report_failure[_async]` 按 D5 不开放 `retryable` 参数；契约错误码表与文档入口已同步。
+- C4 已完成：`docs/agent-embedding.md` 第 15 节六类智能体实践与 `examples/37_streaming_results.py`、
+  `38_budget_guard.py`、`39_retry_classification.py` 已落地并实跑断言通过（3 个单测固定输出），
+  文档入口同步；不改核心，详见 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
 
 **可选伴随组件 neotask-sandbox（按需启动）**：
 

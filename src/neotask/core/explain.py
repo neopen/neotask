@@ -13,6 +13,7 @@ See LICENSE File For Details.
 from typing import Any, Dict, Mapping, Optional
 
 from neotask.common.error_codes import TaskErrorCode
+from neotask.core.budget import build_task_budget_snapshot
 from neotask.models.retry import compute_retry_delay
 from neotask.models.task import Task, TaskStatus
 
@@ -78,11 +79,15 @@ def build_task_explanation(
         "next_delay": next_delay,
     }
     queue = {"queued": queued, "delayed": delayed}
+    budget = build_task_budget_snapshot(task)
+    has_budget = (
+        budget["max_cost"] is not None or budget["max_tokens"] is not None
+    )
     suggestions = _build_suggestions(
         task, queue, dependency, retry, last_error
     )
 
-    return {
+    result = {
         "schema_version": EXPLAIN_SCHEMA_VERSION,
         "task_id": task.task_id,
         "status": task.status.value,
@@ -94,6 +99,9 @@ def build_task_explanation(
         "last_error": last_error,
         "suggestions": suggestions,
     }
+    if has_budget:
+        result["budget"] = budget
+    return result
 
 
 def _build_suggestions(
@@ -165,6 +173,16 @@ def _build_suggestions(
             "parent result is not JSON serializable; make the parent return "
             "JSON data"
         )
+    elif code == TaskErrorCode.BUDGET_EXCEEDED:
+        suggestions.append(
+            "task exceeded its budget limit; raise max_cost/max_tokens or "
+            "reduce usage before retrying manually"
+        )
+    elif code == TaskErrorCode.NON_RETRYABLE_ERROR:
+        suggestions.append(
+            "task failed with a non-retryable error; fix the input or cause "
+            "before resubmitting"
+        )
 
     if task.status == TaskStatus.FAILED or task.status == TaskStatus.CANCELLED:
         if last_error["retryable"] and retry["next_delay"] is None:
@@ -182,6 +200,8 @@ def _build_suggestions(
                 TaskErrorCode.PARENT_MISSING,
                 TaskErrorCode.PARENT_RESULT_INVALID,
                 TaskErrorCode.WAITING_TIMEOUT,
+                TaskErrorCode.BUDGET_EXCEEDED,
+                TaskErrorCode.NON_RETRYABLE_ERROR,
             )
         ):
             suggestions.append(

@@ -1499,6 +1499,23 @@ class RedisTaskRepository(TaskRepository):
         await self._index_task_dicts([task.to_dict() for task in created])
         return [task.task_id for task in created]
 
+    async def get_many(self, task_ids: Sequence[str]) -> List[Optional[Task]]:
+        """批量读取任务（``MGET`` 分块），返回列表与输入等长。"""
+        if not task_ids:
+            return []
+        client = await self._get_client()
+        results: List[Optional[Task]] = []
+        chunk_size = self.get_many_chunk_size
+        for start in range(0, len(task_ids), chunk_size):
+            chunk = task_ids[start:start + chunk_size]
+            raws = await client.mget([self._task_key(task_id) for task_id in chunk])
+            for data in raws:
+                if not data:
+                    results.append(None)
+                else:
+                    results.append(Task.from_dict(json.loads(data)))
+        return results
+
     async def get(self, task_id: str) -> Optional[Task]:
         """获取任务"""
         client = await self._get_client()

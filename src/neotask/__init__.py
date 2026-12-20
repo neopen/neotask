@@ -30,6 +30,7 @@ from neotask.common.exceptions import (
     InvalidPriorityError,
     InvalidTaskFieldError,
     NeoTaskError,
+    NonRetryableError,
     QueueFullError,
     TaskAlreadyExistsError,
     TaskError,
@@ -41,9 +42,11 @@ from neotask.common.exceptions import (
     UnsupportedQueryError,
     WaitAllTimeoutError,
     WaitAnyTimeoutError,
+    WaitStreamTimeoutError,
 )
 
 # Checkpoint 断点续跑
+from neotask.core.budget import remaining_budget
 from neotask.core.checkpoint import (
     CHECKPOINT_DATA_KEY,
     CheckpointContext,
@@ -235,6 +238,7 @@ __all__ = [
     "CostRecorder",
     "get_cost_recorder",
     "report_cost",
+    "remaining_budget",
     "CHECKPOINT_DATA_KEY",
     "CheckpointContext",
     "save_checkpoint",
@@ -340,6 +344,7 @@ __all__ = [
     "TaskNotFoundError",
     "TaskError",
     "TaskAlreadyExistsError",
+    "NonRetryableError",
     "QueueFullError",
     "TimeoutError",
     "NeoTaskError",
@@ -353,4 +358,5 @@ __all__ = [
     "UnsupportedQueryError",
     "WaitAllTimeoutError",
     "WaitAnyTimeoutError",
+    "WaitStreamTimeoutError",
 ]

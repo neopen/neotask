@@ -97,14 +97,14 @@ class TestWaitAllFastPath:
             ids = [await instance.submit_async({"n": i}) for i in range(5)]
 
             calls = []
-            original = instance._lifecycle.get_task
+            original = instance._lifecycle.get_many
 
-            async def counting_get_task(task_id, refresh=False):
+            async def counting_get_many(task_ids, refresh=False):
                 if refresh:
-                    calls.append(task_id)
-                return await original(task_id, refresh=refresh)
+                    calls.extend(task_ids)
+                return await original(task_ids, refresh=refresh)
 
-            instance._lifecycle.get_task = counting_get_task
+            instance._lifecycle.get_many = counting_get_many
 
             waiter = asyncio.create_task(instance.wait_all_async(ids, timeout=10))
             await asyncio.sleep(0.15)
@@ -135,14 +135,14 @@ class TestWaitAllFastPath:
             second = await instance.submit_async({"n": 2})
 
             calls = []
-            original = instance._lifecycle.get_task
+            original = instance._lifecycle.get_many
 
-            async def counting_get_task(task_id, refresh=False):
+            async def counting_get_many(task_ids, refresh=False):
                 if refresh:
-                    calls.append(task_id)
-                return await original(task_id, refresh=refresh)
+                    calls.extend(task_ids)
+                return await original(task_ids, refresh=refresh)
 
-            instance._lifecycle.get_task = counting_get_task
+            instance._lifecycle.get_many = counting_get_many
 
             waiter = asyncio.create_task(instance.wait_any_async([first, second], timeout=10))
             await asyncio.sleep(0.15)

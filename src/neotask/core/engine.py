@@ -14,11 +14,13 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import (
     Any,
+    AsyncGenerator,
     Dict,
     Iterable,
     List,
     Mapping,
     Optional,
+    Sequence,
     Union,
 )
 
@@ -45,6 +47,9 @@ from neotask.core.wait import (
     wait_all_tasks,
     wait_any_task,
 )
+from neotask.core.wait import (
+    iter_results_async as _iter_results_async,
+)
 from neotask.event.bus import EventBus
 from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
@@ -59,6 +64,10 @@ from neotask.models.config import (
 )
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
+from neotask.models.task_fields import (
+    normalize_submission_fields,
+    split_batch_entry,
+)
 from neotask.monitor.metrics import MetricsCollector
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.base import QueueRepository, TaskRepository
@@ -571,6 +580,8 @@ class TaskEngine:
             parent_trigger: Optional[str] = None,
             depends_on: Optional[str] = None,
             retry_policy: Optional[Any] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> str:
         """提交任务
 
@@ -623,6 +634,8 @@ class TaskEngine:
                 else idempotency_ttl
             ),
             executor_options=executor_options,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
     def _check_group(self, group: Optional[str]) -> None:
@@ -829,12 +842,34 @@ class TaskEngine:
             tasks: List[Dict[str, Any]],
             priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
             group: Optional[str] = None,
+            max_cost: Optional[float] = None,
+            max_tokens: Optional[int] = None,
     ) -> List[str]:
-        """批量提交任务"""
+        """批量提交任务（条目可带 max_cost / max_tokens 结构化字段）"""
         self._check_group(group)
+        normalize_submission_fields(
+            max_cost=max_cost, max_tokens=max_tokens
+        )
         task_ids = []
         for task_data in tasks:
-            task_id = await self.submit(task_data, priority=priority, group=group)
+            structured, data, spec = split_batch_entry(task_data)
+            if structured and spec is not None:
+                kwargs: Dict[str, Any] = {
+                    key: value for key, value in spec.items()
+                    if key != "data" and value is not None
+                }
+                if "priority" not in kwargs:
+                    kwargs["priority"] = priority
+                if "max_cost" not in kwargs:
+                    kwargs["max_cost"] = max_cost
+                if "max_tokens" not in kwargs:
+                    kwargs["max_tokens"] = max_tokens
+                task_id = await self.submit(data, group=group, **kwargs)
+            else:
+                task_id = await self.submit(
+                    data, priority=priority, group=group,
+                    max_cost=max_cost, max_tokens=max_tokens,
+                )
             task_ids.append(task_id)
         return task_ids
 
@@ -871,6 +906,25 @@ class TaskEngine:
             timeout,
             cross_process_poll_interval=self._wait_cross_process_interval(),
         )
+
+    async def iter_results_async(
+            self,
+            task_ids: Sequence[str],
+            timeout: Optional[float] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """流式等待任务结束，按完成顺序逐条产出结果视图（异步）。"""
+        assert self._lifecycle_manager is not None
+        stream = _iter_results_async(
+            self._lifecycle_manager,
+            task_ids,
+            timeout,
+            cross_process_poll_interval=self._wait_cross_process_interval(),
+        )
+        try:
+            async for view in stream:
+                yield view
+        finally:
+            await stream.aclose()
 
     def _wait_cross_process_interval(self) -> Optional[float]:
         """Redis 共享队列可能由其它进程完成任务，等待需保留仓储轮询兜底。"""

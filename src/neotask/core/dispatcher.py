@@ -41,6 +41,7 @@ from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatu
 from neotask.models.task_fields import (
     normalize_submission_fields,
     resolve_parent_trigger,
+    split_batch_entry,
     validate_idempotency_key,
 )
 from neotask.queue.queue_scheduler import QueueScheduler
@@ -119,6 +120,8 @@ class TaskDispatcher:
         idempotency_ttl: int = 86400,
         executor_options: Optional[Mapping[str, Any]] = None,
         retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
+        max_cost: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> str:
         """分发任务
 
@@ -165,6 +168,8 @@ class TaskDispatcher:
             retry_delay=retry_delay,
             executor_options=executor_options,
             retry_policy=retry_policy,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
         idempotency_key = validate_idempotency_key(idempotency_key)
 
@@ -363,6 +368,8 @@ class TaskDispatcher:
             executor_options=fields["executor_options"],
             retry_backoff=fields["retry_backoff"],
             retry_max_delay=fields["retry_max_delay"],
+            max_cost=fields["max_cost"],
+            max_tokens=fields["max_tokens"],
         ))
         expires_at = time.time() + max(0, int(idempotency_ttl))
 
@@ -476,6 +483,8 @@ class TaskDispatcher:
                     dict(task.executor_options)
                     if task.executor_options else None
                 ),
+                max_cost=task.max_cost,
+                max_tokens=task.max_tokens,
             )
         else:
             created, queued = await self._lifecycle.create_task_and_enqueue(
@@ -501,6 +510,8 @@ class TaskDispatcher:
                     dict(task.executor_options)
                     if task.executor_options else None
                 ),
+                max_cost=task.max_cost,
+                max_tokens=task.max_tokens,
             )
             if not queued:
                 reason = (
@@ -539,6 +550,8 @@ class TaskDispatcher:
         priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
         partial_on_error: bool = False,
         group: Optional[str] = None,
+        max_cost: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发任务（默认全有或全无）
 
@@ -555,8 +568,56 @@ class TaskDispatcher:
         """
         return await self.dispatch_batch_atomic(
             tasks, priority=priority, partial_on_error=partial_on_error,
-            group=group,
+            group=group, max_cost=max_cost, max_tokens=max_tokens,
         )
+
+    def _normalize_batch_specs(
+            self,
+            items: List[Dict[str, Any]],
+            *,
+            priority: TaskPriority,
+            ttl: int,
+            max_cost: Optional[float],
+            max_tokens: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """把批量条目归一化为构造参数；兼容原始 task.data 与结构化条目。"""
+        batch_fields = normalize_submission_fields(
+            max_cost=max_cost, max_tokens=max_tokens
+        )
+        specs: List[Dict[str, Any]] = []
+        for item in items:
+            structured, data, entry = split_batch_entry(item)
+            if not structured or entry is None:
+                specs.append({
+                    "data": data,
+                    "priority": priority,
+                    "ttl": ttl,
+                    "fields": batch_fields,
+                    "structured": False,
+                    "raw": item,
+                })
+                continue
+            fields = normalize_submission_fields(
+                task_type=entry.get("task_type"),
+                batch_id=entry.get("batch_id"),
+                tags=entry.get("tags"),
+                metadata=entry.get("metadata"),
+                max_retries=entry.get("max_retries"),
+                retry_delay=entry.get("retry_delay"),
+                retry_policy=entry.get("retry_policy"),
+                executor_options=entry.get("executor_options"),
+                max_cost=entry.get("max_cost", max_cost),
+                max_tokens=entry.get("max_tokens", max_tokens),
+            )
+            specs.append({
+                "data": data,
+                "priority": TaskPriority.coerce(entry.get("priority", priority)),
+                "ttl": entry.get("ttl", ttl),
+                "fields": fields,
+                "structured": True,
+                "raw": item,
+            })
+        return specs
 
     async def dispatch_batch_atomic(
         self,
@@ -565,6 +626,8 @@ class TaskDispatcher:
         ttl: int = 3600,
         partial_on_error: bool = False,
         group: Optional[str] = None,
+        max_cost: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发即时任务，默认整批原子提交。
 
@@ -578,6 +641,10 @@ class TaskDispatcher:
             return BatchSubmitResult() if partial_on_error else []
 
         priority_enum = TaskPriority.coerce(priority)
+        specs = self._normalize_batch_specs(
+            items, priority=priority_enum, ttl=ttl,
+            max_cost=max_cost, max_tokens=max_tokens,
+        )
         reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
 
         result = BatchSubmitResult()
@@ -594,7 +661,7 @@ class TaskDispatcher:
             ]
             return result
         remaining = self._queue.max_size - await self._queue.size()
-        allowed_items = items
+        allowed_specs = specs
         if remaining < len(items):
             if not partial_on_error:
                 raise BatchSubmitError(
@@ -603,25 +670,42 @@ class TaskDispatcher:
                     index=-1,
                     cause=QueueFullError(self._queue.max_size),
                 )
-            allowed_items = items[:max(remaining, 0)]
+            allowed_specs = specs[:max(remaining, 0)]
             result.failed.extend(
-                {"index": index, "data": items[index], "error": reason}
-                for index in range(len(allowed_items), len(items))
+                {"index": index, "data": specs[index]["raw"], "error": reason}
+                for index in range(len(allowed_specs), len(specs))
             )
 
-        if not allowed_items:
+        if not allowed_specs:
             return result
 
         task_ids: List[str] = []
+        batch_fields = specs[0]["fields"]
         try:
-            tasks = self._lifecycle.build_tasks(
-                data_list=allowed_items,
-                priority=priority_enum,
-                node_id=self._node_id,
-                ttl=ttl,
-                restore_pending=False,
-                group=group,
-            )
+            if all(not spec["structured"] for spec in allowed_specs):
+                tasks = self._lifecycle.build_tasks(
+                    data_list=[
+                        spec["data"] for spec in allowed_specs
+                    ],
+                    priority=priority_enum,
+                    node_id=self._node_id,
+                    ttl=ttl,
+                    restore_pending=False,
+                    group=group,
+                    **batch_fields,
+                )
+            else:
+                tasks = []
+                for spec in allowed_specs:
+                    tasks.extend(self._lifecycle.build_tasks(
+                        data_list=[spec["data"]],
+                        priority=spec["priority"],
+                        node_id=self._node_id,
+                        ttl=spec["ttl"],
+                        restore_pending=False,
+                        group=group,
+                        **spec["fields"],
+                    ))
             outcome = await self._lifecycle.persist_tasks_and_enqueue(
                 tasks, self._queue.max_size,
                 all_or_nothing=not partial_on_error,
@@ -630,12 +714,18 @@ class TaskDispatcher:
                 task_ids = await self._lifecycle.persist_tasks(tasks)
                 if not partial_on_error:
                     queued = await self._queue.push_batch_all_or_nothing(
-                        [(task_id, priority_enum.value, 0) for task_id in task_ids]
+                        [
+                            (task.task_id, task.priority.value, 0)
+                            for task in tasks
+                        ]
                     )
                     queue_results = [bool(queued)] * len(task_ids)
                 else:
                     queue_results = await self._queue.push_batch(
-                        [(task_id, priority_enum.value, 0) for task_id in task_ids]
+                        [
+                            (task.task_id, task.priority.value, 0)
+                            for task in tasks
+                        ]
                     )
                 await self._lifecycle.mark_tasks_restorable([
                     task_id for task_id, ok in zip(task_ids, queue_results) if ok
@@ -647,8 +737,12 @@ class TaskDispatcher:
                 await self._lifecycle.delete_tasks(task_ids)
             if partial_on_error:
                 result.failed = [
-                    {"index": index, "data": data, "error": str(exc)}
-                    for index, data in enumerate(allowed_items)
+                    {
+                        "index": index,
+                        "data": spec["raw"],
+                        "error": str(exc),
+                    }
+                    for index, spec in enumerate(allowed_specs)
                 ] + result.failed
                 return result
             raise BatchSubmitError(
@@ -673,10 +767,11 @@ class TaskDispatcher:
         if rejected:
             rejected_set = set(rejected)
             await self._lifecycle.delete_tasks(rejected)
-            for index, (task_id, data) in enumerate(zip(task_ids, allowed_items)):
+            for index, (task_id, spec) in enumerate(
+                    zip(task_ids, allowed_specs)):
                 if task_id in rejected_set:
                     result.failed.append(
-                        {"index": index, "data": data, "error": reason}
+                        {"index": index, "data": spec["raw"], "error": reason}
                     )
 
         result.succeeded = accepted
@@ -693,6 +788,8 @@ class TaskDispatcher:
         priority: Union[int, TaskPriority] = TaskPriority.NORMAL,
         ttl: int = 3600,
         group: Optional[str] = None,
+        max_cost: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> List[str]:
         """批量分发即时任务。
 
@@ -719,7 +816,7 @@ class TaskDispatcher:
 
         result = await self.dispatch_batch_atomic(
             items, priority=priority, ttl=ttl, partial_on_error=True,
-            group=group,
+            group=group, max_cost=max_cost, max_tokens=max_tokens,
         )
         assert isinstance(result, BatchSubmitResult)
         return result.succeeded

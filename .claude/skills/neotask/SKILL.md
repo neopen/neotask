@@ -226,7 +226,42 @@ with TaskPool(handler, config) as pool:
 - `production` 仅接受 `sqlite` / `redis`（拒绝 memory）；`durable_events=True` 开启持久化事件并固定 `running_persist_delay=0`；其余字段保持默认，用 `dataclasses.replace` 定制。
 - `wait_all` 本地由完成通知唤醒（memory/sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查），返回结构与超时语义不变。
 - `wait_any[_async]`：返回首个终态任务的结果视图（失败/取消同样正常返回视图）；缺失忽略、空/全缺失返回 `None`；超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
+- 流式回收（v1.13 C1）：`iter_results_async(task_ids, timeout=None)`（异步生成器，`TaskPool` / `TaskScheduler` / `TaskEngine`）与 `as_completed(task_ids, timeout=None)`（同步迭代，`TaskPool` / `TaskScheduler`；pool 事件循环线程内调用抛 `RuntimeError`）按完成顺序逐条产出结果视图；去重保序、缺失忽略、失败/取消同样产出视图；共享截止超时抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）且不取消任务；提前退出请关闭流释放监听器。`wait_all` / `wait_any` 契约不变。
+- 预算护栏（v1.13 C2）：任务级 `max_cost` / `max_tokens`（非负有限数 / 非负整数，bool、负数、NaN/Inf 抛 `InvalidTaskFieldError`），可在 `submit[_async]` / `submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 及 `TaskScheduler` 对应入口设置；在 `apply_cost`（成本上报/任务收尾）单点按**严格大于**判定，越界以 `FAILED` + `BUDGET_EXCEEDED`（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本、不自动重试、不进死信；终态任务追加成本不改写状态/错误。协作式，不强制中断在途调用；执行体内用 `neotask.remaining_budget()` 查询只读快照（async / thread；process 改用 `pool.report_cost` 上报）；`explain_task` 仅在配置预算时附加可选 `budget` 段（`schema_version` 保持 1）。
+
+```python
+from neotask import remaining_budget, report_cost
+
+async def call_model(data):
+    await report_cost(tokens_in=800, tokens_out=200, estimated_cost=0.18)
+    snap = remaining_budget()  # 只读快照；无预算或上下文外为 None
+    return {"ok": True, "exceeded": bool(snap and snap["exceeded"])}
+
+pool.submit({"prompt": "..."}, max_cost=0.5, max_tokens=10_000)
+```
+- 重试分类（v1.13 C3）：异常分三档——普通异常按 `HANDLER_ERROR`（`retryable=true`）走自动重试直到耗尽进死信；执行体抛 `NonRetryableError` 直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=None`，不重试、不进死信、`retry_count` 不变）；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变（`BUSINESS_FAILURE`、`retryable=false`、零重试零死信），`retryable=True` 时进入既有自动重试/退避与死信链路并保留 `failure_reason`（重试成功清除）。`pool.report_failure[_async]` / `TaskScheduler.report_failure[_async]` 不提供 `retryable` 参数（仅直接终态）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
+
+```python
+from neotask import NonRetryableError, report_failure
+
+async def call_model(data):
+    if not data.get("prompt"):
+        raise NonRetryableError("invalid prompt")
+    if data.get("upstream_busy"):
+        report_failure("upstream_busy", "429", retryable=True)
+        return {"retried": True}
+    return {"ok": True}
+```
 - 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
+
+### 智能体实践（v1.13 C4 已实现）
+
+流式回收（C1）、预算护栏（C2）、重试分类（C3）与智能体实践文档/示例（C4）均已可用：
+
+- 实践文档：`docs/agent-embedding.md` 第 15 节（流式消费、预算护栏、重试分类、产物引用、取消边界、追踪透传，含选型与边界建议）。
+- 可运行示例：`examples/37_streaming_results.py`（`as_completed` / `iter_results_async`）、`38_budget_guard.py`（SQLite 预算护栏与 `remaining_budget()`）、`39_retry_classification.py`（普通异常 / `NonRetryableError` / `report_failure(..., retryable=True)`），均内置断言并打印 `断言通过`。
+
+新增示例请参考 `example-creator` skill；37–39 编号已占用。
 
 ### 统计与监控
 

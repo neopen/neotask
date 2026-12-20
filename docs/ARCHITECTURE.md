@@ -289,7 +289,8 @@ retryable=False)` 默认仍走 `_fail_business`（零重试、零死信）；`re
 仅接受 `RUNNING` 并直接终态。`core/explain.py` 为 `NON_RETRYABLE_ERROR` 输出确定性建议，
 `contracts/helpenx.py` 将其映射为 `PERMANENT / retryable=False`。
 
-规划中（v1.13 草案，未实现，C4）：智能体实践文档与示例 37–39。详见
+已实现（v1.13 C4，仅文档与示例，不改核心）：`docs/agent-embedding.md` 第 15 节智能体实践与
+`examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`。详见
 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md)。
 
 ### 智能体嵌入上下文与运维入口（v1.10）
@@ -805,7 +806,7 @@ timeline
 | 流式结果回收 `iter_results_async` / `as_completed` | ✅ 已交付（v1.13 C1） | `core/wait.py`、`api/task_pool.py`、`api/task_scheduler.py`、`core/engine.py` |
 | 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`worker/pool.py`、`core/explain.py` |
 | 重试分类 `NonRetryableError` / `report_failure(..., retryable=True)` | ✅ 已交付（v1.13 C3） | `common/exceptions.py`、`core/failure.py`、`worker/pool.py`、`core/explain.py`、`contracts/helpenx.py` |
-| 智能体实践文档 / 示例 37–39 | 🚧 规划草案（v1.13 C4，待评审） | 见 `neotask-v1.13-plan.md` |
+| 智能体实践文档 / 示例 37–39 | ✅ 已交付（v1.13 C4，不改核心） | `docs/agent-embedding.md`、`examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |
 
 ------

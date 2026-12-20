@@ -39,8 +39,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 任务级成本 / Token 预算护栏与执行体内 `remaining_budget()`（第 7.7 / 11 节，v1.13 C2）
 - 重试分类 `NonRetryableError` 与 `report_failure(..., retryable=True)`（第 9 / 13 节，v1.13 C3）
 - 逐任务执行策略覆盖与结构化错误（第 9 节，v1.7）
-- 规划中（v1.13 草案，未冻结，C4）：智能体实践与示例 37–39；
-  以 [neotask-v1.13-plan.md](./neotask-v1.13-plan.md) 评审结论为准
+- 智能体实践文档与示例 37–39（第 7.6 / 7.7 / 9 / 13 节的推荐用法；v1.13 C4，已实施，不新增契约字段）
 
 **不属于契约（可自由调整）**
 
@@ -415,9 +414,9 @@ v1.13 预算字段：`max_cost` 为非负有限数字（拒绝 `bool`、负数�
 - 兼容：结果视图（第 7 节）不新增预算键；SQLite 老库自动补列，Memory / Redis 无需迁移；
   未配置预算的任务行为与 v1.12 相同。
 
-> v1.13 规划草案（未冻结，C4）：智能体实践文档 / 示例。重试分类（`NON_RETRYABLE_ERROR`、
-> 可重试业务失败与 `report_failure(..., retryable=True)`）已随 C3 生效，见第 9 / 13 节；
-> C4 细节待计划评审收口后写入，未冻结前不进入实现。
+> v1.13 C4（已实施）：智能体实践文档与示例 37–39 仅固化推荐用法，不新增契约字段或错误码。
+> 重试分类（`NON_RETRYABLE_ERROR`、可重试业务失败与 `report_failure(..., retryable=True)`）
+> 见第 9 / 13 节；v1.13 C1–C4 均已生效，待发布。
 
 ---
 
@@ -897,7 +896,7 @@ terminal commit → outbox → publish → target ack → mark acked
   `BUSINESS_FAILURE` 默认 `false`，`report_failure(..., retryable=True)` 时为 `true`。
 - 错误码是稳定枚举，新增只追加；`error` / `failure_reason` 文本可本地化，错误码不可。
 - `WAIT_STREAM_TIMEOUT`、`BUDGET_EXCEEDED` 与 `NON_RETRYABLE_ERROR` 已随 v1.13 C1/C2/C3 生效；
-  v1.13 C4 仅剩智能体实践文档与示例 37–39，不再新增任务错误码。
+  v1.13 C4 仅补充智能体实践文档与示例 37–39（不改核心、不新增任务错误码）。
 
 ## 14. 实现检查清单
 

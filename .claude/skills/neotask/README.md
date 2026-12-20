@@ -22,8 +22,8 @@ Helps Claude write, explain, and debug code that uses the `neotask` library. Cov
 - Retry classification: `NonRetryableError` (`NON_RETRYABLE_ERROR`), `report_failure(..., retryable=True)`
   with `BUSINESS_FAILURE` retry/dead-letter chain and `explain_task` suggestion (v1.13 C3)
 
-**Planned (v1.13 C4 draft, not implemented)**: agent practice docs and examples 37–39 — see
-`docs/neotask-v1.13-plan.md`; these are not available until implemented.
+- Agent practice docs (`docs/agent-embedding.md` §15) and runnable examples
+  `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (v1.13 C4)
 
 ## When this skill triggers
 

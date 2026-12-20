@@ -527,10 +527,9 @@ with TaskPool(handler, config) as pool:
 
 Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See the [v1.12 plan](docs/neotask-v1.12-plan.md).
 
-### Streaming Results, Budget Guard & Retry Classification (v1.13 C1–C3) & Planned Agent Practices (C4 draft)
+### Streaming Results, Budget Guard, Retry Classification & Agent Practices (v1.13 C1–C4)
 
-> Streaming results (`iter_results_async` / `as_completed`), the budget guard (`max_cost` / `max_tokens`) and retry classification (`NonRetryableError` / `report_failure(..., retryable=True)`) are implemented (v1.13 C1–C3, 2026-12-19).
-> Agent practices/examples 37–39 are still a planning draft; see the [v1.13 plan](docs/neotask-v1.13-plan.md).
+> Streaming results (`iter_results_async` / `as_completed`), the budget guard (`max_cost` / `max_tokens`), retry classification (`NonRetryableError` / `report_failure(..., retryable=True)`) and agent practices (`docs/agent-embedding.md` §15 + examples 37–39) are implemented (v1.13 C1–C4, 2026-12-20); see the [v1.13 plan](docs/neotask-v1.13-plan.md).
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # sync iterator (external threads)
@@ -543,7 +542,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # async generator
 - **Budget guard (opt-in, C2 implemented)**: per-task `max_cost` / `max_tokens`, validated on submit and persisted (rejects bool, negative values, NaN/Inf and wrong types with `InvalidTaskFieldError`; old SQLite databases add the columns automatically). Evaluated at the single `TaskLifecycleManager.apply_cost` point with a strict `>` comparison (equal to the cap does not trigger); exceeding it fails the task with `FAILED` + `BUDGET_EXCEEDED` (`retryable=false`, `failure_reason="budget_exceeded"`), keeps accumulated cost, and skips auto-retries and dead letters. Cost reports to terminal tasks append cost without changing state/errors. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
 - **Budget helpers (C2 implemented)**: inside a handler, `neotask.remaining_budget()` returns a read-only snapshot (async / thread; `None` without a budget or outside execution context; process executors report via `pool.report_cost`, which triggers the same check). `explain_task` adds an optional `budget` section only when a budget cap is configured, keeping `schema_version: 1`; result views add no budget fields.
 - **Retry classification (C3 implemented)**: raising `NonRetryableError` from a handler finalizes the task as `FAILED` (`error_info.code="NON_RETRYABLE_ERROR"`, `retryable=false`, `failure_reason=null`) with no retry, no dead letter and unchanged `retry_count`. `neotask.report_failure(reason, detail="", *, retryable=False)` keeps its default behavior; `retryable=True` enters the existing auto-retry/backoff chain with `error_info.code="BUSINESS_FAILURE"` / `retryable=true` and preserved `failure_reason`, moves to the existing dead letter on exhaustion, and clears `failure_reason` on a successful retry. `pool.report_failure[_async]` remains direct-failure only (no `retryable` parameter, since the parent process cannot guarantee executor state or lock semantics). `explain_task` adds a deterministic `NON_RETRYABLE_ERROR` suggestion and the HelpenX contract maps it to `PERMANENT / retryable=false`.
-- **Agent practices (C4 draft)**: streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation in `agent-embedding.md`, plus examples 37–39.
+- **Agent practices (C4 implemented)**: `docs/agent-embedding.md` §15 covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
 
 ### Reliable Durable Events (v1.6, opt-in)

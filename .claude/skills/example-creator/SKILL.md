@@ -195,11 +195,12 @@ if __name__ == "__main__":
 | 34 | `34_retry_policy.py` | 重试策略（v1.11） |
 | 35 | `35_executor_routing.py` | 执行器路由配方（v1.12） |
 | 36 | `36_local_fan_in.py` | 进程内轻量 fan-in 配方（v1.12） |
+| 37 | `37_streaming_results.py` | 流式结果回收 `as_completed` / `iter_results_async`（v1.13） |
+| 38 | `38_budget_guard.py` | 预算护栏 `max_cost` / `max_tokens` 与 `remaining_budget()`（v1.13） |
+| 39 | `39_retry_classification.py` | 重试分类 `NonRetryableError` / `report_failure(retryable=True)`（v1.13） |
 | 99 | `99_all_features.py` | 全功能演示 |
 
-> 未创建：`37_streaming_results.py`（流式回收）、`38_budget_guard.py`（预算护栏）、
-> `39_retry_classification.py`（重试分类）。C1 流式回收、C2 预算护栏与 C3 重试分类已实现，
-> C4 智能体实践与示例尚未实施；37–39 示例按计划在 C4 补齐，创建前先确认 `docs/neotask-v1.13-plan.md` 状态。
+> 37–39 已按 v1.13 C4 创建并通过 `tests/unit/test_agent_practice_examples.py` 实跑；新增示例从下一个可用编号开始。
 
 ## 向用户询问
 

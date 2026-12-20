@@ -511,10 +511,9 @@ with TaskPool(handler, config) as pool:
 
 可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
 
-### 流式结果回收、预算护栏与重试分类（v1.13 C1–C3）与规划中的智能体实践（C4 草案）
+### 流式结果回收、预算护栏、重试分类与智能体实践（v1.13 C1–C4）
 
-> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）与重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）已实现（v1.13 C1–C3，2026-12-19）。
-> 智能体实践/示例 37–39 仍为规划草案；详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
+> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）、重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）与智能体实践（`docs/agent-embedding.md` 第 15 节 + 示例 37–39）均已实现（v1.13 C1–C4，2026-12-20）；详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # 同步迭代（外部线程调用）
@@ -527,7 +526,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
 - **预算护栏（可选开启，C2 已实现）**：任务级 `max_cost` / `max_tokens`，提交时校验并持久化（拒绝 bool、负数、NaN/Inf 与错误类型，非法抛 `InvalidTaskFieldError`；SQLite 老库自动补列）；在 `TaskLifecycleManager.apply_cost` 单点判定（严格大于，等于上限不触发），越界以 `FAILED` + `BUDGET_EXCEEDED`（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本、不自动重试、不进死信；终态任务追加成本不改写状态/错误；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
 - **预算辅助（C2 已实现）**：执行体内 `neotask.remaining_budget()` 返回只读快照（async / thread 可见，无预算或上下文外为 `None`；process 执行器改用 `pool.report_cost` 上报，同样触发预算判定）；`explain_task` 仅在配置预算时附加可选 `budget` 段，`schema_version` 保持 1；结果视图不新增预算字段。
 - **重试分类（C3 已实现）**：执行体抛 `NonRetryableError` 时直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=null`），不重试、不进死信、`retry_count` 不变；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变，`retryable=True` 时走既有自动重试/退避链路并保留 `error_info.code="BUSINESS_FAILURE"` / `retryable=true` 与 `failure_reason`，重试耗尽后进入既有死信，重试成功清除 `failure_reason`。`pool.report_failure[_async]` 仅支持直接失败（不提供 `retryable` 参数，父进程无法保证执行器状态与锁语义）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
-- **智能体实践（C4 草案）**：`agent-embedding.md` 补充流式消费、预算、重试分类、产物引用、取消边界与追踪透传，并新增示例 37–39。
+- **智能体实践（C4 已实现）**：`docs/agent-embedding.md` 第 15 节覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
 
 ### 可靠持久化事件（v1.6，默认关闭）

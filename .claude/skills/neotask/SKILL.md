@@ -254,13 +254,14 @@ async def call_model(data):
 ```
 - 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
 
-### 规划中（v1.13 C4 草案，未实现）
+### 智能体实践（v1.13 C4 已实现）
 
-流式回收（C1）、预算护栏（C2）与重试分类（C3）已可用，见上文“生产预设与等待（v1.12）”的对应条目。规划见 `docs/neotask-v1.13-plan.md`，评审冻结前以下内容尚未创建：
+流式回收（C1）、预算护栏（C2）、重试分类（C3）与智能体实践文档/示例（C4）均已可用：
 
-- 智能体实践文档与示例 37–39（分别对应已实现的 C1/C2/C3 能力）。
+- 实践文档：`docs/agent-embedding.md` 第 15 节（流式消费、预算护栏、重试分类、产物引用、取消边界、追踪透传，含选型与边界建议）。
+- 可运行示例：`examples/37_streaming_results.py`（`as_completed` / `iter_results_async`）、`38_budget_guard.py`（SQLite 预算护栏与 `remaining_budget()`）、`39_retry_classification.py`（普通异常 / `NonRetryableError` / `report_failure(..., retryable=True)`），均内置断言并打印 `断言通过`。
 
-当前请使用已有的 `wait_all` / `wait_any` / `iter_results_async` / `as_completed`、`max_cost` / `max_tokens`、`remaining_budget()`、`NonRetryableError` 与 `report_failure(..., retryable=...)` 能力，不要生成尚未创建的示例文件。
+新增示例请参考 `example-creator` skill；37–39 编号已占用。
 
 ### 统计与监控
 

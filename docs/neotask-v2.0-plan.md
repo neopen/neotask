@@ -1,9 +1,9 @@
 # NeoTask v2.0.0 实施计划（NeoFlow 执行面接入）— 骨架
 
-> 状态：草案骨架（2026-12-19），未启动；待 v1.12.0 发布收口并与 NeoFlow 联调冻结执行契约第 12 节后再评审开工
+> 状态：草案骨架（2026-12-19），未启动；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20），待与 NeoFlow 联调冻结执行契约第 12 节后再评审开工
 > 版本归属：v2.0.0（major，按路线图定位为可选执行面接入）
-> 前置版本：v1.12.0（当前 `dev` 基线 `3b79a91`，待发布）
-> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节草案）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
+> 前置版本：v1.13.0（已发布 2026-12-20；v1.12.0 已发布 2026-12-18）
+> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节草案）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
 > 边界：只做执行面接入（任务入站、事件上报、实例注册三个单向端口）；DAG 拆解、状态推进、任务下发与放置策略归 NeoFlow；1.x 公开结构与本地行为不变，2.0 能力作为可选依赖提供
 
 ## 0. 一句话范围
@@ -15,7 +15,7 @@
 
 ## 1. 开工前置条件
 
-1. v1.12.0 已发布，2.0 分支基于 `main` 创建（`dev`/`main` 继续承载 1.x）。
+1. v1.13.0 已发布，2.0 分支基于 `main` 创建（`dev`/`main` 继续承载 1.x）。
 2. 与 NeoFlow 完成联调口径对齐，冻结执行契约第 12 节（端口信封、`schema_version`、ACK 时机、
    投递状态机、错误码）；契约未定稿前不进入实现。
 3. [投递语义设计](./neotask-v2.0-delivery-semantics-design.md) 第十四节待确认决策逐项收口，

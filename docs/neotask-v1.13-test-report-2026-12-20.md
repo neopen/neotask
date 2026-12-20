@@ -1,6 +1,7 @@
 # NeoTask v1.13 发布前测试报告（2026-12-20）
 
 > 代码基线：`3caf90b`（`docs(v1.13): 同步 C4 完成状态到契约、路线图与文档入口`，dev）
+> 发布状态：v1.13.0 已于 2026-12-20 发布（tag `v1.13.0` / commit `fa99c0f`，PR #105 / #106；PyPI 与 GitHub Release 已核实）
 > 测试时间：2026-12-20
 > 环境：Windows 10（19045）、Python 3.13.15、pytest 9.2.0、Redis 3.2（隔离临时 16379，`sitecustomize` 将 loopback 6379 重定向至 16379，未触碰本机 6379 持久实例）
 > 本轮新增测试资产（未提交）：`tests/integration/test_v113_integration.py`、`tests/benchmark/test_streaming_performance.py`、`benchmarks/run_wait_stream.py`
@@ -143,7 +144,7 @@ pytest \
 ## 6. 实际环境（wheel 实装）
 
 - wheel：`E:/neotask-demo/dist/neotask-1.13.0-py3-none-any.whl`（`git archive HEAD` 临时副本
-  改版本号构建；仓库版本保持 1.12.0 待发布流程升级）。
+  改版本号构建；测试时仓库版本保持 1.12.0，随后由 release-please 升级为 1.13.0）。
 - 环境：`.venv1130`（由 `.venv1120` 复制后 `pip install --force-reinstall --no-deps`）。
 - 结果（详见 `E:/neotask-demo/README_113.md`）：
 
@@ -157,7 +158,8 @@ pytest \
 
 ## 7. 遗留与说明
 
-- 仓库尚未提交本轮新增测试资产，仓库版本号仍为 1.12.0，待发布流程升级为 1.13.0。
+- 本轮新增测试资产已提交（`cb4f0e1` / `086dcc8` / `2e57136`）；v1.13.0 已于 2026-12-20 发布
+  （tag `v1.13.0` / commit `fa99c0f`，PR #105 / #106；PyPI wheel+sdist 与 GitHub Release 已核实）。
 - `integration_112.py` 版本断言按 1.12.0 硬编码，1.13 上预期仅该项失败；其余 v1.12 回归
   在 `integration_113.py` 与全量套件中覆盖。
 - 本机 6379 全程只读未触碰；验证使用 16379 临时无持久化实例，结束后清理/停止。

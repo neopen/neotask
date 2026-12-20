@@ -527,9 +527,9 @@ with TaskPool(handler, config) as pool:
 
 Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See the [v1.12 plan](docs/neotask-v1.12-plan.md).
 
-### Streaming Results, Budget Guard, Retry Classification & Agent Practices (v1.13 C1–C4)
+### Streaming Results, Budget Guard, Retry Classification & Agent Practices (v1.13.0)
 
-> Streaming results (`iter_results_async` / `as_completed`), the budget guard (`max_cost` / `max_tokens`), retry classification (`NonRetryableError` / `report_failure(..., retryable=True)`) and agent practices (`docs/agent-embedding.md` §15 + examples 37–39) are implemented (v1.13 C1–C4, 2026-12-20); see the [v1.13 plan](docs/neotask-v1.13-plan.md).
+> Streaming results (`iter_results_async` / `as_completed`), the budget guard (`max_cost` / `max_tokens`), retry classification (`NonRetryableError` / `report_failure(..., retryable=True)`) and agent practices (`docs/agent-embedding.md` §15 + examples 37–39) are released in v1.13.0 (2026-12-20, C1–C4); see the [v1.13 plan](docs/neotask-v1.13-plan.md) and [test report](docs/neotask-v1.13-test-report-2026-12-20.md).
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # sync iterator (external threads)

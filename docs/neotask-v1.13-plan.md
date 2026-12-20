@@ -1,10 +1,10 @@
 # NeoTask v1.13.0 实施计划（流式回收、预算护栏、重试分类与智能体实践）
 
-> 状态：已实施（C1–C4 已完成 2026-12-20，待发布）
+> 状态：已发布（v1.13.0，2026-12-20；C1–C4 全部交付）
 > 版本归属：v1.13.0（minor）
 > 前置版本：v1.12.0（已发布；dev 基线 `e4ce4f4` 及其后合并）
 > 范围来源：用户 2026-12-19 要求评估“完善 1.12 或新增 1.13，为智能体、NeoFlow 等应用提供轻量、便捷且全面的 AI 场景基础服务”，并确认“根据建议执行”
-> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)、[agent-embedding.md](./agent-embedding.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)、[neotask-v2.0-plan.md](./neotask-v2.0-plan.md)、[AGENTS.md](../AGENTS.md)
+> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)、[neotask-execution-contract.md](./neotask-execution-contract.md)、[agent-embedding.md](./agent-embedding.md)、[neotask-v1.13-test-report-2026-12-20.md](./neotask-v1.13-test-report-2026-12-20.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)、[neotask-v2.0-plan.md](./neotask-v2.0-plan.md)、[AGENTS.md](../AGENTS.md)
 > 边界：维持单节点/SDK 嵌入定位；不新增控制面、跨节点分布式原语或多父依赖；不做模型网关、产物存储或 LLM SDK
 
 ## 0. 一句话范围
@@ -20,7 +20,8 @@
 - C1 已完成（2026-12-19）：`TaskRepository.get_many` 三后端与默认回退、`TaskLifecycleManager.get_many` 接入等待回查；`iter_results_async` / `as_completed`、`WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）；D1/D2/D6 按推荐落地；测试 `test_storage_get_many.py`、`test_wait_stream.py`；契约 7.6 与文档入口已同步
 - C2 已完成（2026-12-19）：任务级 `max_cost` / `max_tokens` 字段与校验、Memory/SQLite/Redis 持久化与 SQLite 老库自动补列；`TaskLifecycleManager.apply_cost` 单点强制执行（严格大于，越界 `FAILED` / `BUDGET_EXCEEDED` / `failure_reason="budget_exceeded"` / `retryable=False`，不重试、不进死信，保留成本，终态仅追加）；Worker 成功/失败/重试/取消统一经 `_persist_cost` 落库，进程执行器 `pool.report_cost` 同样生效；D3 `remaining_budget()` 只读快照、D4 `explain_task` 可选 `budget` 段（`schema_version` 保持 1）；契约 7.7、错误码表与文档入口已同步；测试 `tests/unit/test_budget_guard.py`（45 passed / 1 Redis skipped）
 - C3 已完成（2026-12-19）：新增 `NonRetryableError`（`NON_RETRYABLE_ERROR`，`retryable=False`）Worker 直接终结分支；`report_failure(reason, detail="", *, retryable=False)` 与 `BusinessFailure.retryable`，`retryable=True` 走既有 `_handle_task_failure` 重试/死信链路并保留 `BUSINESS_FAILURE` 错误码与 `failure_reason`；按 D5 仅执行体内支持重试（`TaskPool.report_failure[_async]` 不开放 `retryable` 参数）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=False`；测试 `tests/unit/test_retry_classification.py`（14 passed，含关联回归 129 passed / 2 skipped）；契约、错误码表与文档入口已同步
-- C4 已完成（2026-12-20）：`docs/agent-embedding.md` 第 15 节补齐六类智能体实践（流式消费、预算护栏、重试分类、产物引用、取消边界、追踪透传）；新增 `examples/37_streaming_results.py`、`examples/38_budget_guard.py`（SQLite）、`examples/39_retry_classification.py` 并更新 `examples/readme.txt` 索引；示例内置断言并通过 `tests/unit/test_agent_practice_examples.py`（3 passed）自动实跑；文档入口全部收口至 C1–C4 已实施、待发布
+- C4 已完成（2026-12-20）：`docs/agent-embedding.md` 第 15 节补齐六类智能体实践（流式消费、预算护栏、重试分类、产物引用、取消边界、追踪透传）；新增 `examples/37_streaming_results.py`、`examples/38_budget_guard.py`（SQLite）、`examples/39_retry_classification.py` 并更新 `examples/readme.txt` 索引；示例内置断言并通过 `tests/unit/test_agent_practice_examples.py`（3 passed）自动实跑；文档入口全部收口至 C1–C4 已实施并随 v1.13.0 发布
+- 发布（2026-12-20）：v1.13.0 已发布（tag `v1.13.0` / commit `fa99c0f`，PR #105 / #106；PyPI wheel+sdist 与 GitHub Release 已核实）；全维度验收、性能 A/B 与 wheel 实装结果见 [neotask-v1.13-test-report-2026-12-20.md](./neotask-v1.13-test-report-2026-12-20.md)
 
 ## 1. 目标与非目标
 
@@ -335,11 +336,11 @@ cross_process_poll_interval)`：
 
 ## 9. 文档更新清单
 
-- [x] `docs/neotask-v1.13-plan.md` 状态与实施进度（C1–C4 已完成，待发布）
+- [x] `docs/neotask-v1.13-plan.md` 状态与实施进度（C1–C4 已完成并发布 1.13.0）
 - [x] `docs/neotask-execution-contract.md`：7.6 流式等待、7.7 预算护栏与 §11 成本说明、错误码表
       （`WAIT_STREAM_TIMEOUT`、`BUDGET_EXCEEDED`、`NON_RETRYABLE_ERROR` 已生效）、
       任务字段/结果视图说明、检查清单
-- [x] `docs/neotask-roadmap.md`：v1.13 行与章节、v1.12 发布状态（C1–C4 已实施，待发布）
+- [x] `docs/neotask-roadmap.md`：v1.13 行与章节、v1.12 / v1.13 发布状态（已发布）
 - [x] `docs/agent-embedding.md`：第 15 节智能体实践六类实践、v1.13 标题与示例 37–39 说明
 - [x] `docs/ARCHITECTURE.md`：`core/wait.py` 流式能力、仓储 `get_many`、`core/budget.py` 与预算执行点、重试分类、智能体实践与 API 表
 - [x] `README.md` / `README_zh.md`：v1.13 C1–C4 功能与边界条目

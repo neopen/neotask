@@ -511,9 +511,9 @@ with TaskPool(handler, config) as pool:
 
 可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
 
-### 流式结果回收、预算护栏、重试分类与智能体实践（v1.13 C1–C4）
+### 流式结果回收、预算护栏、重试分类与智能体实践（v1.13.0）
 
-> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）、重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）与智能体实践（`docs/agent-embedding.md` 第 15 节 + 示例 37–39）均已实现（v1.13 C1–C4，2026-12-20）；详见 [v1.13 计划](docs/neotask-v1.13-plan.md)。
+> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）、重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）与智能体实践（`docs/agent-embedding.md` 第 15 节 + 示例 37–39）已随 v1.13.0 发布（2026-12-20，C1–C4）；详见 [v1.13 计划](docs/neotask-v1.13-plan.md) 与 [测试报告](docs/neotask-v1.13-test-report-2026-12-20.md)。
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # 同步迭代（外部线程调用）

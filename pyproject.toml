@@ -96,9 +96,14 @@ color = [
     "colorama>=0.4.6",
 ]
 
+# NeoFlow 执行面接入（v2.0 可选子包 neotask.flow；首版入站适配器依赖 redis）
+flow = [
+    "redis>=4.5.0,<8",
+]
+
 # 完整功能
 full = [
-    "neotask[ui,redis,sqlite,monitor,color,metrics]",
+    "neotask[ui,redis,sqlite,monitor,color,metrics,flow]",
 ]
 
 # 开发依赖

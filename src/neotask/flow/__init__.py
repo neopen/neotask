@@ -1,0 +1,88 @@
+"""
+Copyright (c) 2025 - 2026 neopen (余一叶知秋尽)
+Licensed under the Apache License, Version 2.0.
+See LICENSE File For Details.
+
+@FileName: __init__.py
+@Description: NeoTask v2.0 执行面接入（NeoFlow）可选子包
+@Author: neopen
+@GitHub: https://github.com/neopen/neotask
+@Time: 2026/12/21
+"""
+
+from neotask.flow.config import (
+    FlowConfig,
+    InboundConfig,
+    OutboundConfig,
+    RegistryConfig,
+)
+from neotask.flow.errors import (
+    AdapterError,
+    DeliveryError,
+    FlowError,
+    InboundErrorCode,
+    InboundValidationError,
+    RegistrationErrorCode,
+    RegistryError,
+    RegistryRejectedError,
+    RegistryUnavailableError,
+    TargetErrorCode,
+)
+from neotask.flow.integration import FlowIntegration
+from neotask.flow.models import (
+    DeliveryRecord,
+    DeliveryState,
+    InboundDeadLetter,
+    OutboundEvent,
+    PublishResult,
+    RegistrationPayload,
+    SourceMessage,
+)
+from neotask.flow.noop import (
+    InMemoryEventSink,
+    InMemoryEventSource,
+    InMemoryInstanceRegistry,
+    InMemoryTaskSource,
+    NoopEventSink,
+    NoopEventSource,
+    NoopInstanceRegistry,
+    NoopTaskSource,
+)
+from neotask.flow.ports import EventSink, EventSource, InstanceRegistry, TaskSource
+
+__all__ = [
+    "AdapterError",
+    "DeliveryError",
+    "DeliveryRecord",
+    "DeliveryState",
+    "EventSink",
+    "EventSource",
+    "FlowConfig",
+    "FlowError",
+    "FlowIntegration",
+    "InMemoryEventSink",
+    "InMemoryEventSource",
+    "InMemoryInstanceRegistry",
+    "InMemoryTaskSource",
+    "InboundConfig",
+    "InboundDeadLetter",
+    "InboundErrorCode",
+    "InboundValidationError",
+    "InstanceRegistry",
+    "NoopEventSink",
+    "NoopEventSource",
+    "NoopInstanceRegistry",
+    "NoopTaskSource",
+    "OutboundConfig",
+    "OutboundEvent",
+    "PublishResult",
+    "RegistrationErrorCode",
+    "RegistrationPayload",
+    "RegistryConfig",
+    "RegistryError",
+    "RegistryRejectedError",
+    "RegistryUnavailableError",
+    "SourceMessage",
+    "TargetErrorCode",
+    "TaskSource",
+]

@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/12/21
 """
 
+from neotask.flow.inbound.consumer import TaskConsumer
 from neotask.flow.inbound.mapping import (
     SUPPORTED_MESSAGE_TYPES,
     SUPPORTED_SCHEMA_VERSION,
@@ -25,6 +26,7 @@ __all__ = [
     "SUPPORTED_MESSAGE_TYPES",
     "SUPPORTED_SCHEMA_VERSION",
     "SubmitErrorDisposition",
+    "TaskConsumer",
     "ValidatedEnvelope",
     "build_submit_kwargs",
     "classify_submit_exception",

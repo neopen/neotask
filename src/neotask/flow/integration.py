@@ -4,7 +4,7 @@ Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
 @FileName: integration.py
-@Description: FlowIntegration：配置校验、TaskPool 绑定与端口生命周期装配（C1）
+@Description: FlowIntegration：配置校验、TaskPool 绑定与 2.0 运行组件装配
 @Author: neopen
 @GitHub: https://github.com/neopen/neotask
 @Time: 2026/12/21
@@ -12,10 +12,18 @@ See LICENSE File For Details.
 
 from __future__ import annotations
 
+import uuid
 from typing import TYPE_CHECKING, Any, Sequence
 
 from neotask.common.logger import error
 from neotask.flow.config import FlowConfig
+from neotask.flow.inbound.consumer import TaskConsumer
+from neotask.flow.outbound.reporter import EventReporter
+from neotask.flow.registry import RegistryReporter
+from neotask.flow.storage.base import OutboundDeliveryRepository
+from neotask.flow.storage.memory import MemoryOutboundDeliveryRepository
+from neotask.flow.storage.redis import RedisOutboundDeliveryRepository
+from neotask.flow.storage.sqlite import SQLiteOutboundDeliveryRepository
 from neotask.models.config import StorageType
 
 if TYPE_CHECKING:
@@ -25,26 +33,40 @@ if TYPE_CHECKING:
 def _require_methods(name: str, port: Any, methods: Sequence[str]) -> None:
     if port is None:
         raise ValueError(f"{name} is required")
-    missing = [
-        method for method in methods if not callable(getattr(port, method, None))
-    ]
+    missing = [method for method in methods if not callable(getattr(port, method, None))]
     if missing:
-        raise TypeError(
-            f"{name} missing required methods: {', '.join(missing)}"
-        )
+        raise TypeError(f"{name} missing required methods: {', '.join(missing)}")
+
+
+def _build_delivery_repository(pool: Any) -> OutboundDeliveryRepository:
+    config = getattr(pool, "_config", None)
+    storage = getattr(pool, "_storage_config", None)
+    storage_type = getattr(config, "storage_type", None)
+    if storage_type == StorageType.SQLITE:
+        sqlite_path = getattr(storage, "sqlite_path", None)
+        if sqlite_path:
+            return SQLiteOutboundDeliveryRepository(sqlite_path)
+    if storage_type == StorageType.REDIS:
+        redis_url = getattr(storage, "redis_url", None)
+        if redis_url:
+            return RedisOutboundDeliveryRepository(redis_url)
+    return MemoryOutboundDeliveryRepository()
 
 
 class FlowIntegration:
     """v2.0 执行面接入门面。
 
-    C1 负责配置校验、``TaskPool`` 绑定与端口 ``start``/``stop`` 生命周期；
-    入站消费、出站转发与注册心跳循环在 C2–C5 接入同一组件。
+    负责配置校验、``TaskPool`` 绑定、端口生命周期，以及入站消费、出站转发
+    与注册心跳组件的编排；未配置对应子配置时不创建任何后台任务。
     """
 
     def __init__(self, pool: TaskPool, config: FlowConfig) -> None:
         self._pool = pool
         self._config = config
         self._ports: list[Any] = []
+        self._consumer: TaskConsumer | None = None
+        self._reporter: EventReporter | None = None
+        self._registry_reporter: RegistryReporter | None = None
         self._started = False
         self._validate()
 
@@ -62,18 +84,12 @@ class FlowIntegration:
         else:
             candidate = getattr(target, "_pool", None)
             if not isinstance(candidate, TaskPool):
-                raise TypeError(
-                    "FlowIntegration.attach supports TaskPool or TaskScheduler only"
-                )
+                raise TypeError("FlowIntegration.attach supports TaskPool or TaskScheduler only")
             pool = candidate
         if not isinstance(config, FlowConfig):
-            raise TypeError(
-                f"config must be FlowConfig, got {type(config)!r}"
-            )
+            raise TypeError(f"config must be FlowConfig, got {type(config)!r}")
         if getattr(pool, "_flow_integration", None) is not None:
-            raise RuntimeError(
-                "FlowIntegration is already attached to this TaskPool"
-            )
+            raise RuntimeError("FlowIntegration is already attached to this TaskPool")
         integration = cls(pool, config)
         pool.add_pool_component(integration)
         setattr(pool, "_flow_integration", integration)  # noqa: B010
@@ -94,6 +110,18 @@ class FlowIntegration:
     @property
     def ports(self) -> tuple:
         return tuple(self._ports)
+
+    @property
+    def consumer(self) -> TaskConsumer | None:
+        return self._consumer
+
+    @property
+    def reporter(self) -> EventReporter | None:
+        return self._reporter
+
+    @property
+    def registry_reporter(self) -> RegistryReporter | None:
+        return self._registry_reporter
 
     def _validate(self) -> None:
         config = self._config
@@ -119,9 +147,7 @@ class FlowIntegration:
                 StorageType.SQLITE,
                 StorageType.REDIS,
             ):
-                raise ValueError(
-                    "FlowConfig.inbound requires sqlite or redis storage backend"
-                )
+                raise ValueError("FlowConfig.inbound requires sqlite or redis storage backend")
             ports.append(source)
 
         if config.outbound is not None:
@@ -141,33 +167,119 @@ class FlowIntegration:
 
         if config.registry is not None:
             transport = config.registry.transport
-            _require_methods(
-                "registry.transport", transport, ("start", "stop", "report")
-            )
+            _require_methods("registry.transport", transport, ("start", "stop", "report"))
             ports.append(transport)
 
         self._ports = _dedupe_ports(ports)
 
+    def _build_components(self) -> None:
+        config = self._config
+        registry_transport = config.registry.transport if config.registry is not None else None
+        worker_id = getattr(registry_transport, "worker_id", None)
+        worker_instance_id = getattr(registry_transport, "worker_instance_id", None)
+        neotask_instance_id = getattr(registry_transport, "neotask_instance_id", None)
+        supported_capabilities = getattr(registry_transport, "capability_types", None)
+        if supported_capabilities is None and config.registry is not None:
+            supported_capabilities = config.registry.task_capabilities or None
+
+        if config.inbound is not None:
+            if not worker_instance_id:
+                worker_instance_id = getattr(config.inbound.source, "worker_instance_id", None)
+            self._consumer = TaskConsumer(
+                self._pool,
+                config.inbound,
+                worker_id=worker_id,
+                worker_instance_id=worker_instance_id,
+                neotask_instance_id=neotask_instance_id,
+                supported_capabilities=supported_capabilities,
+            )
+        if config.outbound is not None:
+            self._reporter = EventReporter(
+                self._pool,
+                config.outbound,
+                _build_delivery_repository(self._pool),
+                owner=f"{neotask_instance_id or 'neotask'}-{uuid.uuid4().hex[:8]}",
+            )
+        if config.registry is not None:
+            instance_id = config.registry.instance_id or getattr(
+                registry_transport, "neotask_instance_id", None
+            )
+            self._registry_reporter = RegistryReporter(
+                self._pool,
+                config.registry,
+                instance_id=instance_id,
+            )
+
     async def on_start(self) -> None:
-        started: list[Any] = []
+        started_ports: list[Any] = []
+        started_components: list[Any] = []
         try:
             for port in self._ports:
                 await port.start()
-                started.append(port)
+                started_ports.append(port)
+            self._build_components()
+            if self._consumer is not None:
+                await self._consumer.on_start()
+                started_components.append(self._consumer)
+            if self._reporter is not None:
+                await self._reporter.on_start()
+                started_components.append(self._reporter)
+            if self._registry_reporter is not None:
+                await self._registry_reporter.on_start()
+                started_components.append(self._registry_reporter)
         except Exception:
-            for port in reversed(started):
+            for component in reversed(started_components):
+                try:
+                    await component.on_stop()
+                except Exception as exc:
+                    error(f"Flow component stop after failed start: {exc}")
+            for port in reversed(started_ports):
                 try:
                     await port.stop()
                 except Exception as exc:
                     error(f"Flow port stop after failed start: {exc}")
+            self._consumer = None
+            self._reporter = None
+            self._registry_reporter = None
             raise
         self._started = True
 
     async def on_shutdown_begin(self) -> None:
-        # C2/C3/C5 在此停止入站拉取并将注册状态置为 draining
-        return None
+        if self._consumer is not None:
+            try:
+                await self._consumer.on_shutdown_begin()
+            except Exception as exc:
+                error(f"Flow consumer shutdown_begin failed: {exc}")
+        if self._reporter is not None:
+            try:
+                await self._reporter.on_shutdown_begin()
+            except Exception as exc:
+                error(f"Flow reporter shutdown_begin failed: {exc}")
+        if self._registry_reporter is not None:
+            try:
+                await self._registry_reporter.on_shutdown_begin()
+            except Exception as exc:
+                error(f"Flow registry shutdown_begin failed: {exc}")
 
     async def on_stop(self) -> None:
+        if self._registry_reporter is not None:
+            try:
+                await self._registry_reporter.on_stop()
+            except Exception as exc:
+                error(f"Flow registry stop failed: {exc}")
+        if self._reporter is not None:
+            try:
+                await self._reporter.on_stop()
+            except Exception as exc:
+                error(f"Flow reporter stop failed: {exc}")
+        if self._consumer is not None:
+            try:
+                await self._consumer.on_stop()
+            except Exception as exc:
+                error(f"Flow consumer stop failed: {exc}")
+        self._consumer = None
+        self._reporter = None
+        self._registry_reporter = None
         for port in reversed(self._ports):
             try:
                 await port.stop()

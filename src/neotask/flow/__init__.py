@@ -28,6 +28,7 @@ from neotask.flow.errors import (
     RegistryUnavailableError,
     TargetErrorCode,
 )
+from neotask.flow.inbound.consumer import TaskConsumer
 from neotask.flow.integration import FlowIntegration
 from neotask.flow.models import (
     DeliveryRecord,
@@ -48,13 +49,16 @@ from neotask.flow.noop import (
     NoopInstanceRegistry,
     NoopTaskSource,
 )
+from neotask.flow.outbound.reporter import EventReporter
 from neotask.flow.ports import EventSink, EventSource, InstanceRegistry, TaskSource
+from neotask.flow.registry import RegistryReporter
 
 __all__ = [
     "AdapterError",
     "DeliveryError",
     "DeliveryRecord",
     "DeliveryState",
+    "EventReporter",
     "EventSink",
     "EventSource",
     "FlowConfig",
@@ -81,8 +85,10 @@ __all__ = [
     "RegistryConfig",
     "RegistryError",
     "RegistryRejectedError",
+    "RegistryReporter",
     "RegistryUnavailableError",
     "SourceMessage",
     "TargetErrorCode",
+    "TaskConsumer",
     "TaskSource",
 ]

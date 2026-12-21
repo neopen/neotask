@@ -1,8 +1,8 @@
 # NeoTask v2.0 设计文档 — 执行面投递语义（Delivery Semantics）
 
-**基线版本**：v1.7.1（已发布，2026-12-11）
+**基线版本**：v1.13.0（已发布，2026-12-20）
 **目标版本**：v2.0.0
-**状态**：草案，尚未实现
+**状态**：定稿（2026-12-21，对应执行契约第 12 节冻结与 D1–D11 收口），尚未实现
 **范围来源**：[neotask-roadmap.md](./neotask-roadmap.md) 第八节
 **关联文档**：[neotask-execution-contract.md](./neotask-execution-contract.md) 第 12 节、
 [neotask-v1.6-reliable-events-design.md](./neotask-v1.6-reliable-events-design.md)、
@@ -15,8 +15,8 @@ Delivery State 转发”的事务性发件箱；注册采用“能力 / 资源 /
 至少一次，不承诺跨系统 exactly-once；重复由稳定键与 fence 收敛。NeoTask 只负责执行与
 报告，任务放置由 NeoFlow 决定。**
 
-本文档已据此修正契约草案 12.2 的 ACK 时机：**消息只负责把任务交付给执行面，不承担执行期
-租约**；长任务不应保持消息未 ACK。修正理由见第四节。
+本文档已据此确定契约 12.2 的 ACK 时机（2026-12-21 冻结）：**消息只负责把任务交付给执行面，
+不承担执行期租约**；长任务不应保持消息未 ACK。修正理由见第四节。
 
 ---
 
@@ -184,7 +184,8 @@ receive → validate → persist(task + enqueue [+ created event]) → ACK
 ```
 
 - `task` 负载沿用契约第 6 节；`data` 仍为 JSON 字符串。
-- `control.pause` / `control.resume` 若不针对单任务，可省略 `partition_key` 与 `task_id`。
+- `control.pause` / `control.resume` 仅支持实例级（D9），省略 `partition_key` 与 `task_id`；
+  携带 `task_id` 的 `pause` / `resume` 按 `CONTROL_UNSUPPORTED` 处理（ack 后告警）。
 - 未知 `message_type`：ACK 后告警，不重投；不认识的字段忽略。
 
 ### 4.3 接收事务
@@ -224,8 +225,10 @@ Memory 后端只保证进程内；2.0 入站要求 SQLite 或 Redis 作为持久
 - 本地执行互斥沿用 1.7.1：Redis 锁 + fence；Memory 锁只保证进程内。
 - 跨节点重复执行的最终防线是 fence；没有共享锁的部署必须由控制面保证同一任务不会
   同时分配给两个节点。
-- 控制面重派场景：建议任务 JSON 携带 `assignment_id` / `assignment_generation`，NeoTask 在
-  结果与事件中原样回传；控制面拒绝旧代次。字段属于 2.0 Shared Contracts，待定。
+- 控制面重派场景（D11 已收口）：任务在 `data.__helpenx__` 携带 `assignment_id`
+  （1–255 字符）与 `assignment_generation`（int ≥ 1，单调递增），两者必须成对出现；NeoTask
+  在 2.0 出站事件信封与结果视图中原样回传，控制面拒绝旧代次的结果与事件；本地仍以
+  `task_id` 为唯一键，不因代次创建第二条任务。缺省表示无代次约束。
 - 重派与原节点恢复可能造成重复执行；业务 Handler 必须幂等，fence / generation 只保证
   旧结果不覆盖新状态。
 - 线程/进程执行器只能协作取消；fence 是旧结果不落库的最终保障。
@@ -247,18 +250,21 @@ Memory 后端只保证进程内；2.0 入站要求 SQLite 或 Redis 作为持久
 
 - `control.cancel`：仅对 `pending` / `running` / `waiting` 生效，语义与 `pool.cancel()` 一致；
   终态任务重复投递返回成功并对齐状态，不产生副作用。
-- `control.pause` / `control.resume`：仅影响本地拉取与准入，不取消在途任务。
+- `control.pause` / `control.resume`：仅实例级（D9），只影响本地拉取与准入，不取消在途
+  任务，不需要 `task_id`；携带 `task_id` 按不支持的控制消息处理。
 - 幂等键：`message_id`；同一命令重复投递不重复执行。
 - 与 `task.submit` 使用同一 `task_id` 作为分区键，保证同任务内顺序。
-- 针对单任务的控制消息（如 `cancel`）到达时任务尚不存在：有界退避重试；超过上限进入控制
-  死信并告警，不预写 tombstone，避免无界状态。实例级 `pause` / `resume` 不需要任务存在。
-- 不支持的控制消息：ACK 后告警，不重投。
+- 针对单任务的控制消息（如 `cancel`）到达时任务尚不存在：有界退避重试（默认最多 5 次、
+  窗口 60 秒）；超过上限进入控制死信并告警（`CONTROL_UNKNOWN_TASK`），不预写 tombstone，
+  避免无界状态。实例级 `pause` / `resume` 不需要任务存在。
+- 不支持的控制消息：ACK 后告警（`CONTROL_UNSUPPORTED`），不重投。
 
 ### 4.9 背压与死信
 
 - 入站并发与预取有界；达到上限时暂停消费或降低预取，不无界占用内存。
 - 入站终止分为死信与审计终止：死信为 `SCHEMA_INVALID` / `UNSUPPORTED_VERSION` /
-  `CAPACITY_REJECTED` / `CONTROL_UNKNOWN_TASK`；`IDEMPOTENCY_CONFLICT` 只记录审计，不重放。
+  `CAPACITY_REJECTED` / `INBOUND_RETRY_EXHAUSTED` / `CONTROL_UNKNOWN_TASK`；
+  `IDEMPOTENCY_CONFLICT` 只记录审计，不重放；`CONTROL_UNSUPPORTED` ACK 后告警，不进死信。
 - 死信可查询、可重放；重放必须重新走完整校验与去重。
 
 ### 4.10 部署模式
@@ -328,7 +334,10 @@ PENDING → INFLIGHT → ACKED
 
 ### 5.5 重试、死信与重放
 
-- 退避：指数退避 + 抖动；上限按目标配置。
+- 默认值（D10，可按目标配置）：批量 `batch_max_events = 50`、`batch_max_bytes = 1 MiB`、
+  `flush_interval = 1.0s`（达到任一批量或间隔即发送，终态事件可立即刷新）；2.0.0 默认不
+  启用压缩，保留 `Content-Encoding: gzip` 协商能力；重试 `base_delay = 1.0s`、指数 ×2、
+  `max_delay = 60s`、`max_attempts = 10`、±20% 抖动。
 - 可重试：网络错误、超时、HTTP 5xx、429、408、MQ 暂时不可用。
 - 不可重试：HTTP 4xx（认证失败、schema 拒绝等），直接 `DEAD` 并告警。
 - 死信按目标隔离；一个目标死信不影响其他目标。
@@ -345,9 +354,10 @@ PENDING → INFLIGHT → ACKED
 ### 5.7 事件范围
 
 - 必投：`task.created` / `started` / `completed` / `failed` / `cancelled` / `retry` /
-  `status_changed` / `waiting` / `signal_received` / `signal_reverted` / `deleted`。
-- 建议纳入持久化：`task.reclaimed`（控制面需要知道节点回收/重新入队）。v1.6 当前未持久化，
-  2.0 前应补入 EventStore 生命周期集合。
+  `status_changed` / `waiting` / `signal_received` / `signal_reverted` / `deleted` /
+  `reclaimed`。
+- `task.reclaimed`（D6）：2.0 C2 纳入 EventStore 持久化生命周期集合（与任务状态同事务；
+  只增不改，未启用 EventStore 的 1.x 行为不变），2.0 列为必投事件。
 - 可尽力而为：`checkpointed` / `cost_reported`；成本已随终态事件携带，Checkpoint 属内部状态。
 - `progress`：可节流、采样或关闭；不作为可靠上报范围。
 
@@ -355,12 +365,12 @@ PENDING → INFLIGHT → ACKED
 
 契约 8.5 明确沙箱级事件不进入核心 EventStore（`task_id` 必填）。2.0 处理方式：
 
-- 方案 A（推荐）：沙箱伴随组件维护自己的持久化事件流，通过 `EventSource` 端口提供给
+- 方案 A（D5 确认）：沙箱伴随组件维护自己的持久化事件流，通过 `EventSource` 端口提供给
   `EventReporter`；核心 EventStore 保持 task-only。
 - 方案 B：扩展核心 EventStore 允许 `scope=sandbox/execution` 与可空 `task_id`，需要
   契约升级与三后端迁移。
 
-推荐 A：不破坏 1.x 事件契约；2.0 在报告层合并多来源，接收方按 `sandbox_id` /
+采用 A（D5 已确认）：不破坏 1.x 事件契约；2.0 在报告层合并多来源，接收方按 `sandbox_id` /
 `execution_id` / `lease_generation` 幂等。
 
 ### 5.9 多目标与多进程
@@ -369,6 +379,8 @@ PENDING → INFLIGHT → ACKED
 - 多进程转发按 `target_id` 分片；每片同一时刻一个租约持有者，避免同任务乱序。
 - 同任务事件按 `partition_key=task_id` 分区；不同任务可并行。
 - 转发器崩溃后，`INFLIGHT` 租约过期回到 `PENDING`；重复发布由目标按 `event_id` 收敛。
+- 租约实现（D7）：复用 1.7.1 Redis 锁原语 + fence，默认 `lease_ttl = 30s`；SQLite 单写入者
+  单转发器，Memory 仅用于测试；目标侧按 `event_id` 幂等兜底。
 
 ### 5.10 安全
 
@@ -382,7 +394,7 @@ PENDING → INFLIGHT → ACKED
 
 ### 6.1 注册与心跳
 
-- 启动时发送全量注册；此后周期心跳。
+- 启动时发送全量注册；此后周期心跳（默认间隔 10 秒，资源快照 `ttl_seconds = 30`，可配置）。
 - 心跳可携带全量或增量快照；为简单与幂等，建议每轮发送完整的小快照。
 - 控制面按 `heartbeat_at` + TTL 判定在线；过期即离线，停止新分配。
 - 注册失败不停止本地执行；按退避重试；重连后重新注册全量快照。
@@ -553,7 +565,7 @@ PENDING → INFLIGHT → ACKED
 - 1.x 公开结构不变；2.0 作为可选依赖，未启用时零行为变化。
 - 消息与快照带 `schema_version`；新增字段可选，接收方忽略未知字段。
 - 破坏性变更提升版本，并至少兼容一个 minor。
-- 契约第 12 节为 2.0 草案；本文档与契约冲突时，以契约定稿为准并回写本文档。
+- 契约第 12 节已冻结（2026-12-21）；本文档与契约冲突时，以契约为准并回写本文档。
 - 不引入跨系统事务；不承诺 exactly-once。
 
 ---
@@ -596,8 +608,8 @@ PENDING → INFLIGHT → ACKED
 - 长任务不依赖消息 visibility timeout，ACK 后执行不受消息租约影响。
 - 启用 EventStore 时，终态事件在进程崩溃后可重放并上报；重复发布由目标按 `event_id` 收敛。
 - 目标 4xx 进死信、5xx 重试；一个目标故障不影响其他目标。
-- 沙箱事件按方案 A 不进入核心 EventStore，由伴随组件持久化并在报告层合并；若改用方案 B，
-  需同步升级契约与存储迁移。
+- 沙箱事件按方案 A（D5）不进入核心 EventStore，由伴随组件持久化并在报告层合并；若改用
+  方案 B，需同步升级契约与存储迁移。
 - 资源快照过期不得用于放置；能力/资源/用量三层不混用。
 - 三个端口可用不同传输；单端口故障不拖垮本地执行。
 - 未启用 2.0 时 1.x 全量测试与性能无回退。
@@ -619,20 +631,34 @@ PENDING → INFLIGHT → ACKED
 
 ---
 
-## 十四、待确认决策
+## 十四、已确认决策（D1–D11，2026-12-21 收口）
 
-1. **ACK 时机**：本文档建议“先持久化接收、再 ACK”，并修正契约草案 12.2；需确认是否接受。
-2. **入站首个适配器**：Redis Stream 优先，还是直接做通用 MQ 抽象？建议 Redis Stream。
-3. **出站首个适配器**：HTTPS webhook 优先，还是 MQ？建议 HTTPS，便于控制面鉴权与重放保护。
-4. **控制消息早到**：任务尚不存在时，有界重试 + 控制死信，不预写 tombstone；需确认。
-5. **沙箱事件持久化**：伴随组件独立流（推荐）还是扩展核心 EventStore。
-6. **`task.reclaimed` 持久化**：是否在 2.0 前纳入 EventStore 生命周期事件。
-7. **多进程转发租约**：复用 1.7.1 Redis 锁 + fence，还是目标侧幂等即可。
-8. **多节点部署要求**：是否强制共享 Redis；SQLite 是否明确只支持单节点。
-9. **`pause` 作用域**：实例级还是任务级；当前建议实例级。
-10. **批量与压缩**：出站默认批量大小、刷新间隔与是否压缩。
-11. **assignment generation**：控制面重派是否统一携带 `assignment_id` /
-    `assignment_generation`，以及字段名与语义。
+与 [neotask-execution-contract.md](./neotask-execution-contract.md) 第 12 节和
+[neotask-v2.0-plan.md](./neotask-v2.0-plan.md) 第 8 节保持一致：
+
+1. **D1 ACK 时机**：先持久化接收（任务 + 入队 [+ `created` 事件]）再 ACK；ACK 不等于完成，
+   执行期不占消息租约。
+2. **D2 入站首个适配器**：Redis Stream 优先（消费组 + PEL + XACK）；端口保持传输无关，
+   不绑定 MQ SDK。
+3. **D3 出站首个适配器**：HTTPS webhook 优先；TLS 证书/主机名校验、防 SSRF、凭证不入载荷。
+4. **D4 控制消息早到**：有界退避重试（默认最多 5 次、窗口 60 秒）+ 控制死信
+   （`CONTROL_UNKNOWN_TASK`），不预写 tombstone。
+5. **D5 沙箱事件持久化**：方案 A —— `neotask-sandbox` 独立持久化事件流经 `EventSource`
+   并入 `EventReporter`；核心 EventStore 保持 task-only。
+6. **D6 `task.reclaimed` 持久化**：纳入 2.0 C2 的 EventStore 生命周期集合（只增不改；未启用
+   EventStore 的 1.x 行为不变）。
+7. **D7 多进程转发租约**：按 `target_id` 分片，复用 1.7.1 Redis 锁原语 + fence，默认
+   `lease_ttl = 30s`；目标侧按 `event_id` 幂等兜底；SQLite 单写入者单转发器。
+8. **D8 多节点部署要求**：多节点共享执行要求共享 Redis；SQLite 明确仅支持单节点（同一存储
+   只对应一个执行节点，重派依赖 `assignment_generation`）；Memory 仅进程内/测试。
+9. **D9 `pause` 作用域**：仅实例级；`control.pause` / `control.resume` 不需要 `task_id`，
+   携带 `task_id` 按 `CONTROL_UNSUPPORTED` 处理；不定义任务级暂停。
+10. **D10 批量与压缩**：默认 `batch_max_events = 50`、`batch_max_bytes = 1 MiB`、
+    `flush_interval = 1.0s`；2.0.0 默认不压缩（保留 `Content-Encoding: gzip` 协商）；
+    重试 `base_delay = 1.0s`、×2、`max_delay = 60s`、`max_attempts = 10`、±20% 抖动。
+11. **D11 assignment generation**：`data.__helpenx__.assignment_id`（1–255 字符）与
+    `assignment_generation`（int ≥ 1）成对出现；NeoTask 在 2.0 出站事件信封与结果视图原样
+    回传，控制面拒绝旧代次；本地仍按 `task_id` 唯一。
 
 ---
 

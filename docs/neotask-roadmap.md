@@ -59,7 +59,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已发布（2026-12-18），见 v1.12 计划 |
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
-| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 后移                     |
+| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 计划中：契约第 12 节已冻结（2026-12-21），D1–D11 已收口，待 C1 评审 |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
 > 见第七点七 / 七点八节。
@@ -1151,19 +1151,20 @@ gVisor、Firecracker 或云端沙箱 SDK。
 
 ## 八、v2.0.0 — NeoFlow 执行面接入（DAG）
 
-**状态**：后移。1.x 本地能力稳定、NeoFlow 控制面就绪后启动。
+**状态**：计划中（2026-12-21）：前置条件已收口 —— v1.13.0 已发布、执行契约第 12 节已冻结、
+D1–D11 已收口；待 C1（端口接口与 no-op）评审后从 `main` 开长期分支开工。
 
 **目标**：让 NeoTask 作为执行面被 NeoFlow 驱动，同时不改变 1.x 公开结构与使用方式。
 
-2.0 的跨边界通信按契约第 12 节（草案）拆成三个单向端口，允许不同端口使用不同传输：
+2.0 的跨边界通信按契约第 12 节（2026-12-21 冻结）拆成三个单向端口，允许不同端口使用不同传输：
 
 | 方向 | 端口 | 说明 |
 | :--- | :--- | :--- |
-| NeoFlow → NeoTask | `TaskSource` / `TaskConsumer` | 拉取任务与控制消息；消息体沿用契约第 6 节任务 JSON；claim/lease + ack，终态提交后确认 |
+| NeoFlow → NeoTask | `TaskSource` / `TaskConsumer` | 拉取/消费任务与控制消息；消息体沿用契约第 6 节任务 JSON；至少一次，先持久化接收再 ack，执行期不占消息租约 |
 | NeoTask → NeoFlow | `EventSink` / `EventReporter` | 按契约第 8 节上报 `task.*` 与可选沙箱事件；独立 Publisher / Delivery State，至少一次 + 控制面幂等 |
 | NeoTask → NeoFlow | `InstanceRegistry` | 周期注册、心跳、静态能力与动态资源快照；`sandbox_support` 在此上报 |
 | 执行面内部 | Executor / WorkerPool / 本地重试 | 复用 1.x；执行、重试与 Checkpoint 不依赖控制面 |
-| 协议文档 | [neotask-execution-contract.md](./neotask-execution-contract.md) | 第 12 节为 2.0 草案；跨语言实现同步维护 |
+| 协议文档 | [neotask-execution-contract.md](./neotask-execution-contract.md) | 第 12 节为 2.0 冻结契约；跨语言实现同步维护 |
 
 三个端口不要求同一中间件：任务入站可用 MQ / Redis Stream / gRPC pull，事件上报可用
 HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端状态以

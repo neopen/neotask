@@ -42,6 +42,7 @@ from neotask.common.exceptions import (
     UnsupportedFeatureError,
 )
 from neotask.common.logger import critical, debug, error, info, warning
+from neotask.core.components import PoolComponent
 from neotask.core.dependency import (
     INJECT_PARENT_RESULT_KEY,
     DependencyManager,
@@ -412,6 +413,8 @@ class TaskPool:
                 ),
                 node_manager=None,
                 dead_letter=None,
+                durable_events=self._config.event_store.enabled,
+                node_id=self._config.node_id,
             )
 
         # 初始化监控
@@ -443,6 +446,9 @@ class TaskPool:
 
         # 已创建但尚未入队的 PENDING 任务，停机时用于提示“重启后不会自动执行”
         self._unenqueued_pending: set = set()
+
+        # 可选后台组件（v2.0 扩展点）：仅在 start() 前注册；未注册时零开销
+        self._components: List[PoolComponent] = []
 
         # 设置事件处理器
         self._setup_event_handlers()
@@ -516,7 +522,9 @@ class TaskPool:
                     event_bus=self._event_bus,
                     config=reclaimer_config,
                     node_manager=self._node_manager,
-                    dead_letter=self._dead_letter
+                    dead_letter=self._dead_letter,
+                    durable_events=self._config.event_store.enabled,
+                    node_id=self._config.node_id,
                 )
 
             # 5. 协调器
@@ -794,6 +802,34 @@ class TaskPool:
 
     # ========== 生命周期管理 ==========
 
+    def add_pool_component(self, component: PoolComponent) -> None:
+        """注册可选后台组件；仅允许在 ``start()`` 之前调用。
+
+        组件需实现 ``on_start`` / ``on_shutdown_begin`` / ``on_stop``；
+        未注册任何组件时核心启动与停机路径不变。
+        """
+        with self._lifecycle_lock:
+            if self._running or self._started or self._loop_thread is not None:
+                raise RuntimeError(
+                    "Pool components must be registered before TaskPool.start()"
+                )
+            if not isinstance(component, PoolComponent):
+                raise TypeError(
+                    "component must implement on_start/on_shutdown_begin/on_stop"
+                )
+            self._components.append(component)
+
+    async def _run_component_hook(
+            self, component: PoolComponent, hook: str
+    ) -> None:
+        callback = getattr(component, hook)
+        try:
+            await asyncio.wait_for(callback(), timeout=SHUTDOWN_CLEANUP_GRACE)
+        except Exception as exc:
+            error(
+                f"Pool component {type(component).__name__}.{hook} failed: {exc}"
+            )
+
     def start(self) -> None:
         """启动任务池"""
         with self._lifecycle_lock:
@@ -910,6 +946,12 @@ class TaskPool:
                         self._event_prune_loop()
                     )
 
+                # 可选后台组件在核心组件就绪后启动；失败时让 start() 抛出
+                for component in self._components:
+                    await asyncio.wait_for(
+                        component.on_start(), timeout=STARTUP_TIMEOUT
+                    )
+
                 info(f"TaskPool started with node_id: {self._config.node_id}")
 
             try:
@@ -989,6 +1031,10 @@ class TaskPool:
         info("Shutting down TaskPool...")
 
         async def shutdown_components():
+            # 可选后台组件先停止接收新工作（入站停拉取、注册标记 draining）
+            for component in self._components:
+                await self._run_component_hook(component, "on_shutdown_begin")
+
             # 停止接收新任务
             await self._queue_scheduler.disable()
 
@@ -1044,6 +1090,10 @@ class TaskPool:
 
             await self._executor.shutdown()
             await self._queue_scheduler.stop()
+
+            # 可选后台组件逆序收尾（出站冲刷、注册 stopped、释放连接）
+            for component in reversed(self._components):
+                await self._run_component_hook(component, "on_stop")
 
             if self._reporter_manager:
                 await self._reporter_manager.stop()

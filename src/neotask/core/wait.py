@@ -38,12 +38,38 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
 #: 跨进程/仓储回查间隔（秒）。与 v1.7 的 wait_all 轮询间隔保持一致。
 WAIT_POLL_INTERVAL = 0.05
 
+_HELPENX_META_KEY = "__helpenx__"
+
 _DoneListener = Callable[[str], None]
+
+
+def _assignment_fields(task: Task) -> Dict[str, Any]:
+    """从 ``data.__helpenx__`` 提取重派代次可选字段（v2.0 D11）。"""
+    data = getattr(task, "data", None)
+    if not isinstance(data, dict):
+        return {}
+    meta = data.get(_HELPENX_META_KEY)
+    if not isinstance(meta, dict):
+        return {}
+    assignment_id = meta.get("assignment_id")
+    generation = meta.get("assignment_generation")
+    if (
+        isinstance(assignment_id, str)
+        and 0 < len(assignment_id) <= 255
+        and isinstance(generation, int)
+        and not isinstance(generation, bool)
+        and generation >= 1
+    ):
+        return {
+            "assignment_id": assignment_id,
+            "assignment_generation": generation,
+        }
+    return {}
 
 
 def build_result_view(task: Task) -> Dict[str, Any]:
     """契约第 7 节任务结果视图（不含 data / priority / 重试策略等内部字段）。"""
-    return {
+    view = {
         "task_id": task.task_id,
         "status": task.status.value,
         "result": task.result,
@@ -62,6 +88,8 @@ def build_result_view(task: Task) -> Dict[str, Any]:
         "created_at": task.created_at.isoformat() if task.created_at else None,
         "completed_at": task.completed_at.isoformat() if task.completed_at else None,
     }
+    view.update(_assignment_fields(task))
+    return view
 
 
 class _ReadyNotifier:

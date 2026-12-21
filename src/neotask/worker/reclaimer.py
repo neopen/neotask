@@ -16,13 +16,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from neotask.common.constants import EventType, RequeueSource, SystemPriority
 from neotask.common.logger import warning
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.lock.base import TaskLock
 from neotask.lock.scanner import LockScanner, LockScannerConfig
+from neotask.models.event import EventDraft
 from neotask.models.retry import compute_retry_delay
 from neotask.models.task import Task, TaskStatus
 from neotask.queue.dead_letter import DeadLetterQueue, DeadLetterReason
@@ -106,7 +107,9 @@ class TaskReclaimer:
         event_bus: Optional[EventBus] = None,
         config: Optional[ReclaimerConfig] = None,
         node_manager: Optional[Any] = None,
-        dead_letter: Optional[DeadLetterQueue] = None
+        dead_letter: Optional[DeadLetterQueue] = None,
+        durable_events: bool = False,
+        node_id: str = "",
     ):
         self._task_repo = task_repo
         self._queue = queue_scheduler
@@ -115,6 +118,8 @@ class TaskReclaimer:
         self._config = config or ReclaimerConfig()
         self._node_manager = node_manager
         self._dead_letter = dead_letter
+        self._durable_events = bool(durable_events)
+        self._node_id = node_id
         self._orphan_reclaim_warned = False
         self._timeout_reclaim_warned = False
 
@@ -352,6 +357,21 @@ class TaskReclaimer:
 
         return results
 
+    def _reclaimed_event_drafts(
+            self, task_id: str, data: Dict[str, Any]
+    ) -> Tuple[EventDraft, ...]:
+        """构造与回收状态写入同事务提交的持久化事件（EventStore 启用时）。"""
+        if not self._durable_events:
+            return ()
+        return (
+            EventDraft(
+                EventType.RECLAIMED,
+                task_id,
+                data,
+                node_id=self._node_id,
+            ),
+        )
+
     async def _reclaim_single_task(self, task: Task, reason: ReclaimReason) -> ReclaimResult:
         """回收单个任务
 
@@ -394,6 +414,14 @@ class TaskReclaimer:
                             task,
                             ("status", "retry_count", "error", "error_info", "node_id"),
                             TaskStatus.RUNNING,
+                            events=self._reclaimed_event_drafts(
+                                task.task_id,
+                                {
+                                    "reason": reason.value,
+                                    "retry_count": new_retry_count,
+                                    "action": "requeued",
+                                },
+                            ),
                     ):
                         return None
 
@@ -442,6 +470,10 @@ class TaskReclaimer:
                                 task,
                                 ("status", "error", "completed_at"),
                                 TaskStatus.PENDING,
+                                events=self._reclaimed_event_drafts(
+                                    task.task_id,
+                                    {"reason": reason.value, "action": "failed"},
+                                ),
                         ):
                             return None
                     return requeued
@@ -506,6 +538,10 @@ class TaskReclaimer:
                         task,
                         ("status", "error", "completed_at"),
                         TaskStatus.RUNNING,
+                        events=self._reclaimed_event_drafts(
+                            task.task_id,
+                            {"reason": reason.value, "action": "failed"},
+                        ),
                 ):
                     return ReclaimResult(
                         task_id=task.task_id,

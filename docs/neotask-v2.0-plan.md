@@ -1,9 +1,9 @@
 # NeoTask v2.0.0 实施计划（NeoFlow 执行面接入）— 骨架
 
-> 状态：计划骨架（2026-12-19），未启动；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）；下一步为 C1 评审与细化
+> 状态：C1 评审已确认（E1–E10，2026-12-21），C1 在 `feat/v2.0` 分支基于 `main` 实现；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
 > 版本归属：v2.0.0（major，按路线图定位为可选执行面接入）
 > 前置版本：v1.13.0（已发布 2026-12-20；v1.12.0 已发布 2026-12-18）
-> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节，2026-12-21 冻结）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
+> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节，2026-12-21 冻结）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
 > 边界：只做执行面接入（任务入站、事件上报、实例注册三个单向端口）；DAG 拆解、状态推进、任务下发与放置策略归 NeoFlow；1.x 公开结构与本地行为不变，2.0 能力作为可选依赖提供
 
 ## 0. 一句话范围
@@ -21,7 +21,7 @@
 3. [投递语义设计](./neotask-v2.0-delivery-semantics-design.md) 第十四节 D1–D11 已收口，
    写入本计划第 8 节。（已满足）
 4. 2.0 实现先出核心扩展点清单：能加可选钩子的先在 1.x 以向后兼容方式落盘，长期分支只做
-   增量。（待 C1 评审）
+   增量。（已满足：见 [neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md) 第 4 节，E1–E10 已确认；核心改动落 2.0 分支，1.x 保持冻结）
 
 ## 2. 目标与非目标
 
@@ -63,14 +63,27 @@
 
 ## 4. 设计（C 项骨架，对齐设计文档 S0–S5）
 
-### C1：端口接口与 no-op 实现（S0；契约第 12 节已冻结 2026-12-21）
+### C1：端口接口、配置入口与核心钩子（S0；E1–E10 已确认 2026-12-21）
 
-- 执行契约第 12 节信封、错误码与沙箱字段已冻结；C1 确定三端口抽象、接口签名与
-  `schema_version` 策略。
-- 端口接口（命名待 C1 评审）：`TaskSource`/`TaskConsumer`、`EventSink`/`EventReporter`、
-  `InstanceRegistry`；提供 no-op/内存实现用于测试与组合。
-- 给出 2.0 配置入口草案（可选 extra、默认关闭、未启用不实例化任何组件）。
-- 信封字段表与错误码已冻结；模块路径与接口签名待 C1 细化。
+详细设计见 [neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md)：
+
+- 模块：`src/neotask/flow/` 可选子包 + extra `neotask[flow]`（仅声明 `redis`）；不导出到
+  `neotask/__init__.py`，未 attach 时零额外对象/循环/连接。
+- 端口（`typing.Protocol`）：`TaskSource`、`EventSink`、`EventSource`、`InstanceRegistry`；
+  DTO（`SourceMessage` / `OutboundEvent` / `PublishResult` / `DeliveryRecord` /
+  `RegistrationPayload`）与契约 §12 错误码；提供 `Noop*` 与 `InMemory*` 实现。
+- 配置入口（E2）：`FlowIntegration.attach(pool_or_scheduler, FlowConfig(...))`；不改
+  `TaskPoolConfig` / `SchedulerConfig`；`TaskEngine` 不在 2.0.0 范围（E3）。
+- 核心扩展点（E5：全部落 2.0 分支，1.x 保持冻结）：
+  - `TaskPool.add_pool_component` 三阶段生命周期钩子（`on_start` / `on_shutdown_begin` /
+    `on_stop`，E4）；
+  - D6 `task.reclaimed` 与状态同事务持久化到 EventStore；
+  - D11 `build_result_view` 在存在 `data.__helpenx__` 代次字段时回传
+    `assignment_id` / `assignment_generation`；
+  - 其余复用 `submit_async`、`cancel_async`/`pause_async`/`resume_async`、
+    `EventRepository.list_after`、EventBus、`ExecutorRegistry`。
+- 入站任务 JSON → `submit_async` 映射与幂等键载体（E7：信封顶层可选 `idempotency_key`，
+  契约 12.2 已按增量补记）。
 
 ### C2：出站 `EventReporter` + Delivery State（S1）
 
@@ -161,6 +174,23 @@
 | D10 | 批量与压缩 | 默认 `batch_max_events = 50`、`batch_max_bytes = 1 MiB`、`flush_interval = 1.0s`；2.0.0 默认不压缩（保留 `Content-Encoding: gzip` 协商）；重试 `base_delay = 1.0s`、×2、`max_delay = 60s`、`max_attempts = 10`、±20% 抖动 |
 | D11 | assignment generation | `data.__helpenx__.assignment_id`（1–255 字符）与 `assignment_generation`（int ≥ 1）成对出现；NeoTask 在 2.0 出站事件信封与结果视图原样回传，控制面拒绝旧代次；本地仍按 `task_id` 唯一 |
 
+### 8.1 C1 决策（E1–E10，已确认 2026-12-21）
+
+详见 [neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md) 第 6 节：
+
+| 编号 | 决策点 | 结论 |
+| :--- | :--- | :--- |
+| E1 | 模块路径与 extra | `src/neotask/flow/` + `neotask[flow]`（依赖 `redis`），`full` 纳入 `flow` |
+| E2 | 配置入口 | `FlowIntegration.attach(pool_or_scheduler, FlowConfig(...))`，不改 `TaskPoolConfig` / `SchedulerConfig` |
+| E3 | 接入入口范围 | 2.0.0 仅 `TaskPool` / `TaskScheduler`；`TaskEngine` 不支持 |
+| E4 | 生命周期钩子形态 | 三阶段 `PoolComponent`：`on_start` / `on_shutdown_begin` / `on_stop` |
+| E5 | 核心钩子落点 | 全部落 2.0 分支；1.x 保持冻结 |
+| E6 | 出站未启用 EventStore | 默认 fail-fast（`attach` 抛 `ValueError`），2.0.0 不做降级尽力而为 |
+| E7 | 入站 `idempotency_key` 载体 | 信封可选顶层字段 `idempotency_key`（1–255），已补记契约 12.2 |
+| E8 | 入站死信归属 | 适配器管理（`TaskSource.dead_letter` / `list_dead_letters` / `replay_dead_letter`） |
+| E9 | HTTPS webhook 依赖 | 标准库 `urllib.request` + `asyncio.to_thread`，不新增三方依赖 |
+| E10 | D11 结果回传落点 | 改 `core/wait.py:build_result_view`，仅带代次元数据时追加可选键 |
+
 ## 9. 测试与验收
 
 ### 单元 / 集成 / 混沌 / 性能（骨架，详见设计文档第十一节）
@@ -215,6 +245,7 @@
 ## 12. 文档更新清单（开工后同步）
 
 - `docs/neotask-execution-contract.md`：第 12 节已冻结（2026-12-21），实现期只做增量同步；第 8 节/错误码关联项。
+- `docs/neotask-v2.0-c1-design.md`：C1 端口接口、模块路径、配置入口与核心扩展点（E1–E10 已确认）。
 - `docs/neotask-v2.0-delivery-semantics-design.md`：按契约定稿回写。
 - `docs/neotask-roadmap.md`：版本表与 v2.0 状态、章节更新。
 - `README.md` / `README_zh.md`：2.0 能力、可选安装与 1.x 兼容声明。

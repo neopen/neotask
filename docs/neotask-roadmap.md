@@ -59,7 +59,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已发布（2026-12-18），见 v1.12 计划 |
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
-| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 开发中：契约第 12 节已冻结、D1–D11 与 C1 E1–E10 已收口（2026-12-21），`releases/release_2.x` 分支进行 C1 |
+| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 开发中：C1–C5 核心运行组件与 Redis Streams 三端口已实现并通过 NeoFlow 真实联调（2026-12-21）；HTTPS webhook 与 C6 收口待续 |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
 > 见第七点七 / 七点八节。
@@ -1151,9 +1151,12 @@ gVisor、Firecracker 或云端沙箱 SDK。
 
 ## 八、v2.0.0 — NeoFlow 执行面接入（DAG）
 
-**状态**：开发中（2026-12-21）：前置条件已收口 —— v1.13.0 已发布、执行契约第 12 节已冻结、
-D1–D11 已收口、C1 评审 E1–E10 已确认；在 `releases/release_2.x` 分支基于 `main` 开工，当前进行 C1
-（端口接口、配置入口、核心钩子，见 [neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md)）。
+**状态**：开发中（2026-12-21）：前置条件已收口并完成核心纵向闭环 —— C1 端口/配置/核心钩子已交付；
+C2 出站 `EventReporter` + Delivery State（Memory/SQLite/Redis）、C3 `TaskConsumer` + Redis Stream 入站、
+C4 取消控制回执、C5 `RegistryReporter` + Shared Contracts 0.4.0 注册/心跳均已实现。已在真实 NeoFlow 0.3
+（Postgres + Redis Streams + SQLite 执行面）上验证注册 → 心跳 → 派发 → 确认 → 执行 → 结果闭环，以及
+`execution.cancel` → 本地取消 → ACK/COMPLETED 回执，详见 [联调说明](./neotask-v2.0-neoflow-integration.md)。
+待续：HTTPS webhook 出站（D3）、Lease 续期/Checkpoint/Inventory 主动端口、C6 指标/混沌/性能与文档收口。
 
 **目标**：让 NeoTask 作为执行面被 NeoFlow 驱动，同时不改变 1.x 公开结构与使用方式。
 

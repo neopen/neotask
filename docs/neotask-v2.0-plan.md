@@ -1,6 +1,6 @@
 # NeoTask v2.0.0 实施计划（NeoFlow 执行面接入）— 骨架
 
-> 状态：C1 评审已确认（E1–E10，2026-12-21），C1 在 `releases/release_2.x` 分支基于 `main` 实现；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
+> 状态：2026-12-21 进展：C1 已落地；C2/C3/C4/C5 的核心运行组件与 NeoFlow Redis Streams 三端口适配器已实现，并完成真实 NeoFlow 0.3 联调（成功闭环 + 取消控制，见 [联调说明](./neotask-v2.0-neoflow-integration.md)）。HTTPS webhook 出站适配器（D3）与 C6 可观测性/混沌/性能收口待续。C1 评审 E1–E10 已确认（2026-12-21）；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
 > 版本归属：v2.0.0（major，按路线图定位为可选执行面接入）
 > 前置版本：v1.13.0（已发布 2026-12-20；v1.12.0 已发布 2026-12-18）
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节，2026-12-21 冻结）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
@@ -85,34 +85,36 @@
 - 入站任务 JSON → `submit_async` 映射与幂等键载体（E7：信封顶层可选 `idempotency_key`，
   契约 12.2 已按增量补记）。
 
-### C2：出站 `EventReporter` + Delivery State（S1）
+### C2：出站 `EventReporter` + Delivery State（S1，已交付核心；HTTPS webhook 待续）
 
 - 依赖 EventStore（未启用时明确降级为尽力而为，不声称可靠）。
 - 独立 Delivery State 状态机（`pending` / `inflight` / `acked` / `dead`）、租约、指数退避、
   4xx/5xx 分类、按目标隔离死信与重放、多目标发布。
-- 首个适配器：HTTPS webhook（D3 已确认）；安全要求：TLS 校验、防 SSRF、凭证不入载荷。
+- 已交付：`flow/outbound/{source,delivery,reporter}.py`、`flow/storage/{memory,sqlite,redis}.py`，以及面向 NeoFlow 的 Redis Streams `EventSink`；`task.reclaimed` 随生命周期事件进入 EventStore。
+- 待续：HTTPS webhook 出站适配器（D3；TLS 校验、防 SSRF、凭证不入载荷）与多目标出站。
 - 批量与重试默认值见 D10；状态机表、存储 schema、配置项命名与指标名待 C2 细化。
 
-### C3：入站 `TaskConsumer` 收件箱与 ACK（S2）
+### C3：入站 `TaskConsumer` 收件箱与 ACK（S2，已交付核心）
 
 - 接收事务：validate → persist(task + enqueue [+ `created`]) → ACK；崩溃窗口与重投查重。
 - 重复收敛：`task_id` / `idempotency_key`；同键不同参数按幂等冲突；入站拒绝与入站死信分类。
 - 长任务不占用消息租约；执行期仍由本地队列、重试与恢复负责。
-- 首个适配器：Redis Stream（D2 已确认）；适配器边界只做传输与租约。
+- 已交付：`flow/inbound/consumer.py`、`flow/adapters/redis_stream.py` 的 Redis Stream `TaskSource`；支持 NeoFlow `execution.assign` 授权派发（租约/接受截止/能力/沙箱 fail-closed）与 C1 通用 `task.submit` 信封；重复投递幂等收敛、容量退避、拒绝/死信分类。
 - 死信分类与错误码已随第 12 节冻结；收件流程细节、背压上限待 C3 细化。
 
-### C4：控制消息（S3）
+### C4：控制消息（S3，已交付核心）
 
 - `control.cancel` / `control.pause` / `control.resume`：按 `message_id` 幂等；状态约束复用 1.x；
   `pause` / `resume` 仅实例级（D9）。
+- 已交付：`execution.cancel` 在本地校验 `assignment_id + fencing_token` 后调用 `cancel_async`，并回写 NeoFlow `control.acknowledgement` / `control.result`；`execution.pause` / `resume` 按 D9 返回 `UNSUPPORTED_COMMAND`；通用 C1 `control.cancel/pause/resume` 复用本地控制。
 - 控制消息先于任务到达的有界退避重试（默认 5 次 / 60 秒）与控制死信（D4）；不预写 tombstone。
 - 消息类型、合法状态与错误码已随第 12 节冻结；实现细节待 C4。
 
-### C5：`InstanceRegistry` 能力/资源/用量与 `sandbox_support`（S4）
+### C5：`InstanceRegistry` 能力/资源/用量与 `sandbox_support`（S4，已交付核心）
 
 - 启动注册 + 周期心跳；静态 `capabilities`、动态 `resources`（带单位、采样时间、TTL）、
   `status` 取值沿用 1.x `NodeStatus`；`sandbox_support` 按契约 12.7 上报。
-- 与 Shared Contracts `runtime-registration` 字段对齐；注册失败退避重试，不影响本地执行。
+- 已交付：`flow/registry.py` 周期心跳/状态上报；`flow/adapters/redis_stream.py` 的 `NeoFlowInstanceRegistry` 按 Shared Contracts 0.4.0 构造 `runtime.register` 与 `runtime.heartbeat`（含能力声明与 `sandbox_support`）；注册失败退避重试，不影响本地执行。
 - 默认心跳 10s、资源快照 TTL 30s；载荷 schema 引用与能力来源（executor/任务能力/伴随组件）待 C5 细化。
 
 ### C6：混合传输、可观测性、混沌、文档与示例（S5）
@@ -192,6 +194,8 @@
 | E10 | D11 结果回传落点 | 改 `core/wait.py:build_result_view`，仅带代次元数据时追加可选键 |
 
 ## 9. 测试与验收
+
+> 2026-12-21 已交付测试：v2.0 新增单元 55 例（v2.0 相关共 87 例，覆盖协议/适配器/出站/消费/注册/生命周期集成）；Redis 7 集成 2 例；真实 NeoFlow 联调 2 例（成功闭环与取消控制），运行方式见 [联调说明](./neotask-v2.0-neoflow-integration.md)。
 
 ### 单元 / 集成 / 混沌 / 性能（骨架，详见设计文档第十一节）
 

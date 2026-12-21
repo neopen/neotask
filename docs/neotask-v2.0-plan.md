@@ -1,9 +1,9 @@
 # NeoTask v2.0.0 实施计划（NeoFlow 执行面接入）— 骨架
 
-> 状态：草案骨架（2026-12-19），未启动；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20），待与 NeoFlow 联调冻结执行契约第 12 节后再评审开工
+> 状态：计划骨架（2026-12-19），未启动；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）；下一步为 C1 评审与细化
 > 版本归属：v2.0.0（major，按路线图定位为可选执行面接入）
 > 前置版本：v1.13.0（已发布 2026-12-20；v1.12.0 已发布 2026-12-18）
-> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节草案）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
+> 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节，2026-12-21 冻结）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
 > 边界：只做执行面接入（任务入站、事件上报、实例注册三个单向端口）；DAG 拆解、状态推进、任务下发与放置策略归 NeoFlow；1.x 公开结构与本地行为不变，2.0 能力作为可选依赖提供
 
 ## 0. 一句话范围
@@ -15,12 +15,13 @@
 
 ## 1. 开工前置条件
 
-1. v1.13.0 已发布，2.0 分支基于 `main` 创建（`dev`/`main` 继续承载 1.x）。
-2. 与 NeoFlow 完成联调口径对齐，冻结执行契约第 12 节（端口信封、`schema_version`、ACK 时机、
-   投递状态机、错误码）；契约未定稿前不进入实现。
-3. [投递语义设计](./neotask-v2.0-delivery-semantics-design.md) 第十四节待确认决策逐项收口，
-   写入本计划第 8 节。
-4. 2.0 实现先出核心扩展点清单：能加可选钩子的先在 1.x 以向后兼容方式落盘，长期分支只做增量。
+1. v1.13.0 已发布，2.0 分支基于 `main` 创建（`dev`/`main` 继续承载 1.x）。（已满足）
+2. 执行契约第 12 节已冻结（2026-12-21）：端口信封、`schema_version`、ACK 时机、投递状态机、
+   错误码与沙箱字段；后续与 NeoFlow 联调如发现差异，只按契约 12.1 的增量规则修订。（已满足）
+3. [投递语义设计](./neotask-v2.0-delivery-semantics-design.md) 第十四节 D1–D11 已收口，
+   写入本计划第 8 节。（已满足）
+4. 2.0 实现先出核心扩展点清单：能加可选钩子的先在 1.x 以向后兼容方式落盘，长期分支只做
+   增量。（待 C1 评审）
 
 ## 2. 目标与非目标
 
@@ -50,7 +51,7 @@
 
 （骨架占位，开工前按代码复核补全，参考投递语义设计 1.1 节）
 
-| 能力 | 当前状态（1.12 基线） | 2.0 缺口 / 处理 |
+| 能力 | 当前状态（1.13 基线） | 2.0 缺口 / 处理 |
 | :--- | :--- | :--- |
 | 任务提交原子性 | SQLite/Redis 单事务完成创建 + 入队 | 外部消息与本地存储不能同事务，需收件箱 + ACK 时机定义 |
 | 事件持久化 | 可选 EventStore（默认关闭），消费者位点与死信已有 | 缺外部 Publisher、按目标 Delivery State（不复用本地位点） |
@@ -62,43 +63,44 @@
 
 ## 4. 设计（C 项骨架，对齐设计文档 S0–S5）
 
-### C1：契约定稿、端口接口与 no-op 实现（S0）
+### C1：端口接口与 no-op 实现（S0；契约第 12 节已冻结 2026-12-21）
 
-- 冻结执行契约第 12 节与第 8 节相关字段；确定三端口抽象与 `schema_version` 策略。
-- 端口接口草案（命名待定）：`TaskSource`/`TaskConsumer`、`EventSink`/`EventReporter`、
+- 执行契约第 12 节信封、错误码与沙箱字段已冻结；C1 确定三端口抽象、接口签名与
+  `schema_version` 策略。
+- 端口接口（命名待 C1 评审）：`TaskSource`/`TaskConsumer`、`EventSink`/`EventReporter`、
   `InstanceRegistry`；提供 no-op/内存实现用于测试与组合。
 - 给出 2.0 配置入口草案（可选 extra、默认关闭、未启用不实例化任何组件）。
-- 占位：错误码清单、信封字段表、接口签名、模块路径。
+- 信封字段表与错误码已冻结；模块路径与接口签名待 C1 细化。
 
 ### C2：出站 `EventReporter` + Delivery State（S1）
 
 - 依赖 EventStore（未启用时明确降级为尽力而为，不声称可靠）。
 - 独立 Delivery State 状态机（`pending` / `inflight` / `acked` / `dead`）、租约、指数退避、
   4xx/5xx 分类、按目标隔离死信与重放、多目标发布。
-- 首个适配器候选：HTTPS webhook（待确认，见第 8 节）；安全要求：TLS 校验、防 SSRF、凭证不入载荷。
-- 占位：状态机表、存储 schema、配置项、指标名。
+- 首个适配器：HTTPS webhook（D3 已确认）；安全要求：TLS 校验、防 SSRF、凭证不入载荷。
+- 批量与重试默认值见 D10；状态机表、存储 schema、配置项命名与指标名待 C2 细化。
 
 ### C3：入站 `TaskConsumer` 收件箱与 ACK（S2）
 
 - 接收事务：validate → persist(task + enqueue [+ `created`]) → ACK；崩溃窗口与重投查重。
 - 重复收敛：`task_id` / `idempotency_key`；同键不同参数按幂等冲突；入站拒绝与入站死信分类。
 - 长任务不占用消息租约；执行期仍由本地队列、重试与恢复负责。
-- 首个适配器候选：Redis Stream（待确认，见第 8 节）；适配器边界只做传输与租约。
-- 占位：收件流程、幂等冲突语义、死信分类、背压上限。
+- 首个适配器：Redis Stream（D2 已确认）；适配器边界只做传输与租约。
+- 死信分类与错误码已随第 12 节冻结；收件流程细节、背压上限待 C3 细化。
 
 ### C4：控制消息（S3）
 
 - `control.cancel` / `control.pause` / `control.resume`：按 `message_id` 幂等；状态约束复用 1.x；
-  `pause` 作用域（实例级/任务级）待确认。
-- 控制消息先于任务到达的有界退避重试与控制死信；不预写 tombstone。
-- 占位：消息类型表、合法状态、幂等与重试规则。
+  `pause` / `resume` 仅实例级（D9）。
+- 控制消息先于任务到达的有界退避重试（默认 5 次 / 60 秒）与控制死信（D4）；不预写 tombstone。
+- 消息类型、合法状态与错误码已随第 12 节冻结；实现细节待 C4。
 
 ### C5：`InstanceRegistry` 能力/资源/用量与 `sandbox_support`（S4）
 
 - 启动注册 + 周期心跳；静态 `capabilities`、动态 `resources`（带单位、采样时间、TTL）、
   `status` 取值沿用 1.x `NodeStatus`；`sandbox_support` 按契约 12.7 上报。
 - 与 Shared Contracts `runtime-registration` 字段对齐；注册失败退避重试，不影响本地执行。
-- 占位：载荷 schema 引用、采样与 TTL 配置、能力来源（executor/任务能力/伴随组件）。
+- 默认心跳 10s、资源快照 TTL 30s；载荷 schema 引用与能力来源（executor/任务能力/伴随组件）待 C5 细化。
 
 ### C6：混合传输、可观测性、混沌、文档与示例（S5）
 
@@ -107,22 +109,31 @@
   不记录凭证与宿主路径。
 - 文档与示例收口（见第 11 节）；2.0 升级指南与 1.x 兼容声明。
 
-## 5. 契约与错误码变更（待定稿）
+## 5. 契约与错误码变更（已冻结 2026-12-21）
 
 - 变更入口：先改 [neotask-execution-contract.md](./neotask-execution-contract.md) 第 12 节并
-  同步第 8 节/沙箱字段，再写实现；本计划与设计文档冲突以契约定稿为准并回写。
-- 错误码：契约 12.2 声明“稳定错误码在 2.0 定稿时补充”，本骨架不预造码值；C1 产出：
-  - 入站拒绝 / 入站死信分类错误码：TBD
-  - 出站投递/目标错误分类：TBD
-  - 注册与能力校验错误码：TBD
-  - 沙箱相关错误码沿用契约 12.7 既有列表
+  同步第 8 节/沙箱字段，再写实现；本计划与设计文档冲突以契约第 12 节为准并回写。
+- 错误码：已随契约第 12 节冻结（2026-12-21）：
+  - 入站拒绝/死信：`SCHEMA_INVALID` / `UNSUPPORTED_VERSION` / `CAPACITY_REJECTED` /
+    `INBOUND_RETRY_EXHAUSTED` / `CONTROL_UNKNOWN_TASK` / `CONTROL_UNSUPPORTED`；
+    `IDEMPOTENCY_CONFLICT` 复用既有错误码（ack，不重试，仅审计）。
+  - 出站投递/目标错误：可重试 `TARGET_NETWORK_ERROR` / `TARGET_TIMEOUT` /
+    `TARGET_RATE_LIMITED` / `TARGET_SERVER_ERROR`；不可重试 `TARGET_AUTH_ERROR` /
+    `TARGET_CLIENT_ERROR` / `TARGET_REDIRECT_REJECTED` / `TARGET_TLS_ERROR`；重试耗尽
+    `DELIVERY_MAX_ATTEMPTS`。
+  - 注册与能力校验：`REGISTRATION_PAYLOAD_INVALID` / `REGISTRATION_REJECTED` /
+    `REGISTRATION_UNAVAILABLE`。
+  - 沙箱相关错误码沿用契约 12.7 既有列表。
+  - 以上端口错误码不写入任务 `error_info`（任务失败仍用契约第 13 节任务错误码）。
 - 版本兼容：新增字段可选、接收方忽略未知字段；破坏性变更提升 `schema_version` 并至少兼容一个 minor。
 
 ## 6. 配置与开关（占位）
 
 - 2.0 入口形态（独立命名空间/可选子包/extras 名称）：TBD（C1 评审）。
 - 默认关闭；未启用时零行为变化、零额外循环/连接/线程。
-- 三端口配置：传输、目标地址、重试/死信上限、心跳间隔、资源采样间隔、批大小：TBD（见第 8 节）。
+- 三端口配置：传输与目标地址在 C1 细化；默认值已定：心跳间隔 10s、资源快照 TTL 30s、
+  出站批量 50 条 / 1 MiB / 1.0s、重试 1.0s ×2 上限 60s / 10 次、转发租约 30s、
+  控制消息早到重试 5 次 / 60s（D4 / D7 / D10）。
 
 ## 7. 存储与迁移（占位）
 
@@ -132,21 +143,23 @@
   所有队列与表有界，容量不足背压或拒绝。
 - 无 1.x 数据迁移；2.0 新增表/键族不污染 1.x；回退 1.x 时忽略即可：TBD 验证。
 
-## 8. 待评审关键决策（继承设计文档第十四节，待与 NeoFlow 联调收口）
+## 8. 关键决策（D1–D11，已收口 2026-12-21）
 
-| 编号 | 决策点 | 当前建议 | 结论 |
-| :--- | :--- | :--- | :--- |
-| D1 | ACK 时机 | 先持久化接收再 ACK（修正契约 12.2 草案） | 待定 |
-| D2 | 入站首个适配器 | Redis Stream 优先 | 待定 |
-| D3 | 出站首个适配器 | HTTPS webhook 优先 | 待定 |
-| D4 | 控制消息早到 | 有界重试 + 控制死信，不预写 tombstone | 待定 |
-| D5 | 沙箱事件持久化 | 伴随组件独立流 | 待定 |
-| D6 | `task.reclaimed` 持久化 | 是否在 2.0 前纳入 EventStore | 待定 |
-| D7 | 多进程转发租约 | 复用 1.7.1 锁 + fence，或目标侧幂等 | 待定 |
-| D8 | 多节点部署要求 | 共享 Redis；SQLite 明确单节点 | 待定 |
-| D9 | `pause` 作用域 | 实例级 | 待定 |
-| D10 | 批量与压缩 | 出站默认批大小、刷新间隔、是否压缩 | 待定 |
-| D11 | assignment generation | 字段名与语义（`assignment_id` / `assignment_generation`） | 待定 |
+结论已同步到执行契约第 12 节与投递语义设计第十四节：
+
+| 编号 | 决策点 | 结论 |
+| :--- | :--- | :--- |
+| D1 | ACK 时机 | 先持久化接收（任务 + 入队 [+ `created` 事件]）再 ACK；ACK 不等于完成，执行期不占消息租约 |
+| D2 | 入站首个适配器 | Redis Stream 优先（消费组 + PEL + XACK）；端口保持传输无关，不绑定 MQ SDK |
+| D3 | 出站首个适配器 | HTTPS webhook 优先；TLS 证书/主机名校验、防 SSRF、凭证不入载荷 |
+| D4 | 控制消息早到 | 有界退避重试（默认最多 5 次、窗口 60 秒）+ 控制死信（`CONTROL_UNKNOWN_TASK`），不预写 tombstone |
+| D5 | 沙箱事件持久化 | 方案 A：`neotask-sandbox` 独立持久化事件流经 `EventSource` 并入 `EventReporter`；核心 EventStore 保持 task-only |
+| D6 | `task.reclaimed` 持久化 | 纳入 2.0 C2 的 EventStore 生命周期集合（只增不改；未启用 EventStore 的 1.x 行为不变） |
+| D7 | 多进程转发租约 | 按 `target_id` 分片，复用 1.7.1 Redis 锁原语 + fence，默认 `lease_ttl = 30s`；目标侧按 `event_id` 幂等兜底；SQLite 单写入者单转发器 |
+| D8 | 多节点部署要求 | 多节点共享执行要求共享 Redis；SQLite 明确仅支持单节点（同一存储只对应一个执行节点，重派依赖 `assignment_generation`）；Memory 仅进程内/测试 |
+| D9 | `pause` 作用域 | 仅实例级；`control.pause` / `control.resume` 不需要 `task_id`，携带 `task_id` 按 `CONTROL_UNSUPPORTED` 处理；不定义任务级暂停 |
+| D10 | 批量与压缩 | 默认 `batch_max_events = 50`、`batch_max_bytes = 1 MiB`、`flush_interval = 1.0s`；2.0.0 默认不压缩（保留 `Content-Encoding: gzip` 协商）；重试 `base_delay = 1.0s`、×2、`max_delay = 60s`、`max_attempts = 10`、±20% 抖动 |
+| D11 | assignment generation | `data.__helpenx__.assignment_id`（1–255 字符）与 `assignment_generation`（int ≥ 1）成对出现；NeoTask 在 2.0 出站事件信封与结果视图原样回传，控制面拒绝旧代次；本地仍按 `task_id` 唯一 |
 
 ## 9. 测试与验收
 
@@ -164,7 +177,7 @@
 
 ### 退出条件
 
-1. C1–C6 完成，契约第 12 节定稿并同步实现；第 8 节决策全部有结论并记录。
+1. C1–C6 完成，契约第 12 节已冻结（2026-12-21）并同步实现；第 8 节 D1–D11 已收口并记录。
 2. 验收标准（设计文档第十二节）逐条通过：任意崩溃窗口不丢已提交任务、重复不产生第二条任务、
    单任务最多一个终态且旧 fence 写入被拒绝、长任务不依赖消息租约、终态事件可重放上报、
    目标故障隔离、资源快照过期不用于放置、单端口故障不拖垮本地。
@@ -201,7 +214,7 @@
 
 ## 12. 文档更新清单（开工后同步）
 
-- `docs/neotask-execution-contract.md`：第 12 节定稿、第 8 节/错误码关联项。
+- `docs/neotask-execution-contract.md`：第 12 节已冻结（2026-12-21），实现期只做增量同步；第 8 节/错误码关联项。
 - `docs/neotask-v2.0-delivery-semantics-design.md`：按契约定稿回写。
 - `docs/neotask-roadmap.md`：版本表与 v2.0 状态、章节更新。
 - `README.md` / `README_zh.md`：2.0 能力、可选安装与 1.x 兼容声明。

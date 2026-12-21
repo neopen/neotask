@@ -166,6 +166,7 @@ receive → validate → persist(task + enqueue [+ created event]) → ACK
   "schema_version": 1,
   "sent_at": 1790000000.0,
   "partition_key": "TSK2601011200000000abcdef",
+  "idempotency_key": null,
   "task": {}
 }
 ```
@@ -184,6 +185,8 @@ receive → validate → persist(task + enqueue [+ created event]) → ACK
 ```
 
 - `task` 负载沿用契约第 6 节；`data` 仍为 JSON 字符串。
+- 入站幂等键（E7）：信封可选顶层字段 `idempotency_key`（1–255 字符），映射到
+  `submit(idempotency_key=...)`；缺省时仅按 `task_id` 查重。
 - `control.pause` / `control.resume` 仅支持实例级（D9），省略 `partition_key` 与 `task_id`；
   携带 `task_id` 的 `pause` / `resume` 按 `CONTROL_UNSUPPORTED` 处理（ack 后告警）。
 - 未知 `message_type`：ACK 后告警，不重投；不认识的字段忽略。

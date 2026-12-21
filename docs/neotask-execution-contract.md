@@ -681,6 +681,7 @@ Handler 执行、本地重试、Checkpoint 与正在执行的取消/暂停语义
 | `sent_at` | float | 是 | 发送时刻 epoch 秒 |
 | `trace_id` | string \| null | 否 | 链路标识，原样透传 |
 | `partition_key` | string \| null | 否 | 建议使用 `task_id`，用于同任务保序 |
+| `idempotency_key` | string \| null | 否 | 可选幂等键（1–255 字符），语义同第 4.1 节；同键不同参数按 `IDEMPOTENCY_CONFLICT` 处理（2026-12-21 C1 增量） |
 | `task` | object | `task.submit` 必填 | 第 6 节任务 JSON |
 | `control` | object | `control.*` 必填 | 控制指令负载，见下方控制消息 |
 
@@ -692,6 +693,7 @@ Handler 执行、本地重试、Checkpoint 与正在执行的取消/暂停语义
   "sent_at": 1790000000.0,
   "trace_id": null,
   "partition_key": "TSK2601011200000000abcdef",
+  "idempotency_key": null,
   "task": {}
 }
 ```
@@ -712,7 +714,7 @@ receive → validate → persist(task + enqueue [+ created]) → ack
                           └─ local WorkerPool: execute / retry / wait / recover
 ```
 
-- 重复消息按 `task_id`（及可选 `idempotency_key`）收敛：已存在则 ack，不重复创建；同键
+- 重复消息按 `task_id`（及信封可选顶层字段 `idempotency_key`）收敛：已存在则 ack，不重复创建；同键
   不同参数按 `IDEMPOTENCY_CONFLICT` 处理（ack，不重试，记录审计/指标）。执行期仍由状态
   CAS + fence 拒绝旧执行者的终态写入。
 - 控制面重派代次（D11）：任务可在 `data.__helpenx__` 携带 `assignment_id`（string，

@@ -1,6 +1,6 @@
 # NeoTask v2.0.0 实施计划（NeoFlow 执行面接入）— 骨架
 
-> 状态：C1 评审已确认（E1–E10，2026-12-21），C1 在 `feat/v2.0` 分支基于 `main` 实现；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
+> 状态：C1 评审已确认（E1–E10，2026-12-21），C1 在 `releases/release_2.x` 分支基于 `main` 实现；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
 > 版本归属：v2.0.0（major，按路线图定位为可选执行面接入）
 > 前置版本：v1.13.0（已发布 2026-12-20；v1.12.0 已发布 2026-12-18）
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节，2026-12-21 冻结）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)

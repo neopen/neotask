@@ -1,6 +1,6 @@
 # NeoTask v2.0 C1 评审 — 端口接口、模块路径、配置入口与核心扩展点
 
-> 状态：已确认（2026-12-21）：E1–E10 全部按推荐确认；随 C1 在 `feat/v2.0` 分支实现
+> 状态：已确认（2026-12-21）：E1–E10 全部按推荐确认；随 C1 在 `releases/release_2.x` 分支实现
 > 契约基线：[neotask-execution-contract.md](./neotask-execution-contract.md) 第 12 节（2026-12-21 冻结，含 E7 幂等键增量）
 > 关联文档：[neotask-v2.0-plan.md](./neotask-v2.0-plan.md)、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)
 
@@ -294,7 +294,7 @@ pool.shutdown()   # 钩子按阶段停止并刷新
 | # | 扩展点 | 改动内容 | 落点 | 用途 | 兼容性 | 建议落点 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | `TaskPool` 通用后台组件生命周期钩子（E4） | 新增组件注册（建议 `add_pool_component(component)`）与三阶段回调：`on_start()`、`on_shutdown_begin()`、`on_stop()` | `api/task_pool.py`：`__init__` 初始化空列表；`_start` 的 `start_components` 在 core 组件启动且 `ensure_ready` 之后、返回前启动；`_shutdown` 在 `queue_scheduler.disable()` 之前调用 `on_shutdown_begin`，在 `worker_pool.stop` / `queue_scheduler.stop` 之后、`event_bus.stop` 之前调用 `on_stop` | 启动/停止 `TaskConsumer`、`EventReporter`、`RegistryReporter`；入站停机即停拉取，出站等排空后刷完再停，注册先标 `draining` | 纯新增，未注册组件时无行为变化；启动阶段抛错使 `pool.start()` 失败；停机阶段异常记录日志不阻塞其余关闭 | 2.0 分支（1.x 功能冻结，见 E5） |
-| 2 | D6 `task.reclaimed` 持久化 | 在 reclaimer 的 3 个状态写入分支（4 处 `save_fields_if_status`，`worker/reclaimer.py:393,425,441,505`）带 `EventDraft(EventType.RECLAIMED, ...)`，与状态同事务写入；`TaskReclaimer` 增加 `durable_events` / `node_id` 参数，由 `TaskPool` 构造处传入 | `worker/reclaimer.py`、`api/task_pool.py` 的 reclaimer 构造（`:400-415`、`:512-520`） | 出站必投事件 `task.reclaimed` 进入 EventStore | 仅 EventStore 启用时多写入一种生命周期事件；未启用时 1.x 行为不变；消费方按未知事件忽略规则兼容 | 2.0 分支（C2 随出站一起交付） |
+| 2 | D6 `task.reclaimed` 持久化 | 在 reclaimer 的 3 个状态写入分支（requeued / requeue-full failed / max-retries failed，对应 `worker/reclaimer.py:393,441,505`）带 `EventDraft(EventType.RECLAIMED, ...)`，与状态同事务写入；requeue 异常回滚分支（`:425`）不写回收事件。`TaskReclaimer` 增加 `durable_events` / `node_id` 参数，由 `TaskPool` 构造处传入 | `worker/reclaimer.py`、`api/task_pool.py` 的 reclaimer 构造（`:400-415`、`:512-520`） | 出站必投事件 `task.reclaimed` 进入 EventStore | 仅 EventStore 启用时多写入一种生命周期事件；未启用时 1.x 行为不变；消费方按未知事件忽略规则兼容 | 2.0 分支（C2 随出站一起交付） |
 | 3 | D11 结果视图回传 `assignment_id` / `assignment_generation` | `build_result_view` 在 `task.data.__helpenx__` 同时含两字段时追加同名可选键；先用子串快速判断再解析 JSON，避免影响无元数据任务 | `core/wait.py:44-64`（覆盖 `get_result`、`wait_all`、`wait_any`、`iter_results_async`、`as_completed`） | 契约 12.2 要求结果视图原样回传重派代次 | 纯增量可选键；无该元数据的任务视图逐字段不变 | 2.0 分支（若希望 1.x 也能回传，可提前放 1.x 补丁） |
 | 4 | 可选模块读取核心内部服务（内部约定，不改核心） | `flow/integration.py` 一处集中读取 `pool._event_repo`（可能为 `None`）、`pool._task_repo`、`pool._storage_config`、`pool._event_bus`、`pool._config`；不新增公开 API | `src/neotask/flow/integration.py` | EventStore 扫描、Delivery State 仓储选型、事件唤醒 | 同包私有约定；1.x 重构私有属性时由 2.0 测试兜底 | 文档化约定即可；若评审偏好显式接口，可改为 `TaskPool` 只读属性（保持 1.x 增量） |
 
@@ -372,4 +372,4 @@ pool.shutdown()   # 钩子按阶段停止并刷新
 | E10 | D11 结果回传落点 | 改 `core/wait.py:build_result_view` 追加可选键（仅带代次元数据时） | 只在 2.0 出站信封回传可避免改核心，但不满足契约 12.2 的"结果视图"要求 |
 
 E1–E10 已按推荐确认（2026-12-21）；结论已写回 `docs/neotask-v2.0-plan.md` 第 8 节与契约 12.2（E7），
-C1 在 `feat/v2.0` 分支从 `main` 开工，按端口、配置、核心钩子与测试拆分提交。
+C1 在 `releases/release_2.x` 分支从 `main` 开工，按端口、配置、核心钩子与测试拆分提交。

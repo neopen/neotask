@@ -12,7 +12,7 @@ See LICENSE File For Details.
 
 from __future__ import annotations
 
-from typing import Protocol, Sequence, runtime_checkable
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from neotask.flow.models import (
     InboundDeadLetter,
@@ -85,3 +85,32 @@ class InstanceRegistry(Protocol):
     async def stop(self) -> None: ...
 
     async def report(self, payload: RegistrationPayload) -> None: ...
+
+
+@runtime_checkable
+class ExecutionChannel(Protocol):
+    """执行面主动端口：Lease 续期、Checkpoint 上报、Inventory 上报与响应回执。"""
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    async def publish_lease_renewal(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None: ...
+
+    async def publish_checkpoint(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None: ...
+
+    async def publish_inventory(self, payload: Mapping[str, Any]) -> None: ...
+
+    async def receive_responses(
+        self, *, max_messages: int = 10, block_seconds: float = 0.0
+    ) -> Sequence[SourceMessage]: ...
+
+    async def ack_response(self, message: SourceMessage) -> None: ...
+
+    async def dead_letter_response(
+        self, message: SourceMessage, *, error_code: str, detail: str = ""
+    ) -> None: ...

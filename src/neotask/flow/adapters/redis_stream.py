@@ -724,6 +724,120 @@ class NeoFlowTaskSource:
         )
 
 
+class NeoFlowExecutionChannel:
+    """执行面主动端口：发布续期/检查点/清单并消费定向响应 Stream。"""
+
+    def __init__(
+        self,
+        transport: RedisStreamTransport,
+        *,
+        worker_instance_id: str,
+        neotask_instance_id: str = "",
+    ) -> None:
+        if not worker_instance_id:
+            raise ValueError("worker_instance_id must not be empty")
+        self._transport = transport
+        self.worker_instance_id = worker_instance_id
+        self.neotask_instance_id = neotask_instance_id
+        self.consumer_group = f"neotask-exec-{worker_instance_id}"
+        self.consumer_name = worker_instance_id
+        self.response_topics = (
+            protocol.TOPIC_EXECUTION_LEASE_RENEW_PREFIX + worker_instance_id,
+            protocol.TOPIC_EXECUTION_CHECKPOINT_ACK_PREFIX + worker_instance_id,
+        )
+        self._started = False
+        self._groups_ready = False
+
+    async def start(self) -> None:
+        await self._transport.start()
+        self._started = True
+
+    async def stop(self) -> None:
+        self._started = False
+        await self._transport.stop()
+
+    async def _ensure_groups(self) -> None:
+        if self._groups_ready:
+            return
+        for topic in self.response_topics:
+            await self._transport.ensure_group(topic, self.consumer_group)
+        self._groups_ready = True
+
+    async def publish_lease_renewal(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None:
+        subject = payload.get("assignment_id") or payload.get("lease_id") or message_id
+        await self._transport.publish(
+            protocol.TOPIC_EXECUTION_LEASE_RENEWAL_IN,
+            message_id=message_id,
+            message_type=protocol.TYPE_LEASE_RENEWAL,
+            subject=str(subject),
+            payload=dict(payload),
+        )
+
+    async def publish_checkpoint(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None:
+        subject = payload.get("checkpoint_id") or message_id
+        await self._transport.publish(
+            protocol.TOPIC_EXECUTION_CHECKPOINT_IN,
+            message_id=message_id,
+            message_type=protocol.TYPE_CHECKPOINT_REPORTED,
+            subject=str(subject),
+            payload=dict(payload),
+        )
+
+    async def publish_inventory(self, payload: Mapping[str, Any]) -> None:
+        await self._transport.publish(
+            protocol.TOPIC_RUNTIME_INVENTORY,
+            message_id=f"inventory-msg-{uuid.uuid4().hex}",
+            message_type=protocol.TYPE_EXECUTION_INVENTORY,
+            subject=self.worker_instance_id,
+            payload=dict(payload),
+        )
+
+    async def receive_responses(
+        self, *, max_messages: int = 10, block_seconds: float = 0.0
+    ) -> list[SourceMessage]:
+        if max_messages <= 0:
+            return []
+        try:
+            await self._ensure_groups()
+            pending = await self._transport.read_pending(
+                self.response_topics,
+                group=self.consumer_group,
+                consumer=self.consumer_name,
+                count=max_messages,
+            )
+            ready = pending[:max_messages]
+            if len(ready) >= max_messages:
+                return ready
+            fresh = await self._transport.read_group(
+                self.response_topics,
+                group=self.consumer_group,
+                consumer=self.consumer_name,
+                count=max_messages - len(ready),
+                block_ms=max(0, int(block_seconds * 1000)),
+            )
+            return ready + fresh
+        except AdapterError as exc:
+            warning(f"NeoFlow execution channel receive failed: {exc}")
+            return []
+
+    async def ack_response(self, message: SourceMessage) -> None:
+        await self._transport.ack(message.delivery_id, group=self.consumer_group)
+
+    async def dead_letter_response(
+        self, message: SourceMessage, *, error_code: str, detail: str = ""
+    ) -> None:
+        await self._transport.dead_letter(
+            message.delivery_id,
+            group=self.consumer_group,
+            error_code=error_code,
+            detail=detail[:2048],
+        )
+
+
 class NeoFlowEventSink:
     """把 EventStore 生命周期事件映射为 NeoFlow I-08/I-09 消息的 ``EventSink``。"""
 
@@ -1018,6 +1132,11 @@ class NeoFlowAdapter:
         )
         self.event_sink = NeoFlowEventSink(
             self.transport, producer_id=f"{config.worker_instance_id}:{config.neotask_instance_id}"
+        )
+        self.execution_channel = NeoFlowExecutionChannel(
+            self.transport,
+            worker_instance_id=config.worker_instance_id,
+            neotask_instance_id=config.neotask_instance_id,
         )
         self.instance_registry = NeoFlowInstanceRegistry(
             self.transport,

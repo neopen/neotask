@@ -16,7 +16,7 @@ import json
 import time
 from collections import deque
 from dataclasses import replace
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from neotask.flow.models import (
     InboundDeadLetter,
@@ -299,3 +299,126 @@ class InMemoryInstanceRegistry:
         if self._failures:
             raise self._failures.popleft()
         self.reports.append(payload)
+
+
+class NoopExecutionChannel:
+    """丢弃全部主动上报与响应回执的执行面通道适配器。"""
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    async def publish_lease_renewal(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None:
+        return None
+
+    async def publish_checkpoint(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None:
+        return None
+
+    async def publish_inventory(self, payload: Mapping[str, Any]) -> None:
+        return None
+
+    async def receive_responses(
+        self, *, max_messages: int = 10, block_seconds: float = 0.0
+    ) -> Sequence[SourceMessage]:
+        return []
+
+    async def ack_response(self, message: SourceMessage) -> None:
+        return None
+
+    async def dead_letter_response(
+        self, message: SourceMessage, *, error_code: str, detail: str = ""
+    ) -> None:
+        return None
+
+
+class InMemoryExecutionChannel:
+    """内存执行面通道：记录主动上报并支持脚本化响应。"""
+
+    def __init__(
+        self,
+        *,
+        worker_instance_id: str = "",
+        neotask_instance_id: str = "",
+    ) -> None:
+        self.worker_instance_id = worker_instance_id
+        self.neotask_instance_id = neotask_instance_id
+        self.started = False
+        self.lease_renewals: list[tuple[str, dict[str, Any]]] = []
+        self.checkpoints: list[tuple[str, dict[str, Any]]] = []
+        self.inventories: list[dict[str, Any]] = []
+        self.acked_responses: list[SourceMessage] = []
+        self.dead_letters: list[tuple[SourceMessage, str, str]] = []
+        self._responses: deque[SourceMessage] = deque()
+        self._failures: deque[BaseException] = deque()
+        self._response_seq = 0
+
+    def fail_next(self, error: BaseException) -> None:
+        self._failures.append(error)
+
+    def push_response(
+        self,
+        body: str | bytes,
+        *,
+        delivery_id: str | None = None,
+        redelivered: bool = False,
+    ) -> SourceMessage:
+        if delivery_id is None:
+            self._response_seq += 1
+            delivery_id = f"response-{self._response_seq}"
+        message = SourceMessage(
+            delivery_id=delivery_id,
+            body=body,
+            redelivered=redelivered,
+        )
+        self._responses.append(message)
+        return message
+
+    def _maybe_fail(self) -> None:
+        if self._failures:
+            raise self._failures.popleft()
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.started = False
+
+    async def publish_lease_renewal(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None:
+        self._maybe_fail()
+        self.lease_renewals.append((message_id, dict(payload)))
+
+    async def publish_checkpoint(
+        self, payload: Mapping[str, Any], *, message_id: str
+    ) -> None:
+        self._maybe_fail()
+        self.checkpoints.append((message_id, dict(payload)))
+
+    async def publish_inventory(self, payload: Mapping[str, Any]) -> None:
+        self._maybe_fail()
+        self.inventories.append(dict(payload))
+
+    async def receive_responses(
+        self, *, max_messages: int = 10, block_seconds: float = 0.0
+    ) -> Sequence[SourceMessage]:
+        if max_messages <= 0:
+            return []
+        batch: list[SourceMessage] = []
+        while self._responses and len(batch) < max_messages:
+            batch.append(self._responses.popleft())
+        return batch
+
+    async def ack_response(self, message: SourceMessage) -> None:
+        self.acked_responses.append(message)
+
+    async def dead_letter_response(
+        self, message: SourceMessage, *, error_code: str, detail: str = ""
+    ) -> None:
+        self.dead_letters.append((message, error_code, detail))

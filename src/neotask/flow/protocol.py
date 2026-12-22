@@ -60,6 +60,10 @@ TYPE_EXECUTION_FAILED = "execution.failed"
 TYPE_CONTROL_ACK = "control.acknowledgement"
 TYPE_CONTROL_RESULT = "control.result"
 TYPE_EXECUTION_INVENTORY = "execution.inventory.reported"
+TYPE_LEASE_RENEWAL = "execution.lease.renewal"
+TYPE_LEASE_RENEWED = "execution.lease.renew"
+TYPE_CHECKPOINT_REPORTED = "execution.checkpoint.persisted"
+TYPE_CHECKPOINT_ACK = "execution.checkpoint.acknowledged"
 
 # 任务拒绝码（task-rejection / assignment-acknowledgement）。
 REJECT_INVALID_TARGET = "INVALID_TARGET"
@@ -316,6 +320,18 @@ class AssignmentDispatch:
                 "agent_version": assignment.get("agent_version"),
             },
         }
+        lease = assignment.get("lease")
+        if isinstance(lease, Mapping):
+            for source_key, meta_key in (
+                ("issued_at", "lease_issued_at"),
+                ("expires_at", "lease_expires_at"),
+            ):
+                value = lease.get(source_key)
+                if isinstance(value, str) and value:
+                    meta[meta_key] = value
+            renew_count = lease.get("renew_count")
+            if isinstance(renew_count, int) and not isinstance(renew_count, bool):
+                meta["lease_renew_count"] = renew_count
         for key in (
             "workflow_version",
             "node_definition_version",
@@ -644,3 +660,119 @@ def build_execution_result_payload(event: Any) -> dict[str, Any]:
         "retryable": retryable,
     }
     return payload
+
+
+def build_lease_renewal_payload(
+    *,
+    renewal_id: str,
+    lease_id: str,
+    assignment_id: str,
+    fencing_token: int,
+    worker_instance_id: str,
+    neotask_instance_id: str | None = None,
+    requested_at: str | None = None,
+    requested_expires_at: str,
+) -> dict[str, Any]:
+    """构造 lease-renewal 载荷（I-06）。"""
+    document: dict[str, Any] = {
+        "renewal_id": _require_text("renewal_id", renewal_id),
+        "lease_id": _require_text("lease_id", lease_id),
+        "assignment_id": _require_text("assignment_id", assignment_id),
+        "fencing_token": _require_int("fencing_token", fencing_token, minimum=1),
+        "worker_instance_id": _require_text("worker_instance_id", worker_instance_id),
+        "requested_at": requested_at or utc_now_iso(),
+        "requested_expires_at": _require_text("requested_expires_at", requested_expires_at),
+    }
+    if neotask_instance_id:
+        document["neotask_instance_id"] = _require_text(
+            "neotask_instance_id", neotask_instance_id
+        )
+    parse_utc_epoch(document["requested_at"])
+    parse_utc_epoch(document["requested_expires_at"])
+    return document
+
+
+def build_checkpoint_payload(
+    *,
+    checkpoint_id: str,
+    execution_id: str,
+    assignment_id: str,
+    fencing_token: int,
+    sequence: int,
+    state_version: int,
+    resource: Mapping[str, Any],
+    created_at: str | None = None,
+    trace_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造 checkpoint 上报载荷（I-16）。"""
+    resource_doc = _require_mapping("resource", resource)
+    _require_text("resource.resource_id", resource_doc.get("resource_id"))
+    _require_text("resource.resource_type", resource_doc.get("resource_type"))
+    document: dict[str, Any] = {
+        "checkpoint_id": _require_text("checkpoint_id", checkpoint_id),
+        "execution_id": _require_text("execution_id", execution_id),
+        "assignment_id": _require_text("assignment_id", assignment_id),
+        "fencing_token": _require_int("fencing_token", fencing_token, minimum=1),
+        "sequence": _require_int("sequence", sequence, minimum=1),
+        "state_version": _require_int("state_version", state_version, minimum=0),
+        "resource": dict(resource_doc),
+        "created_at": created_at or utc_now_iso(),
+    }
+    parse_utc_epoch(document["created_at"])
+    if isinstance(trace_context, Mapping):
+        trace_id = trace_context.get("trace_id")
+        if isinstance(trace_id, str) and trace_id:
+            trace: dict[str, Any] = {"trace_id": trace_id}
+            span_id = trace_context.get("span_id")
+            if isinstance(span_id, str) and span_id:
+                trace["span_id"] = span_id
+            parent_span_id = trace_context.get("parent_span_id")
+            if isinstance(parent_span_id, str) and parent_span_id:
+                trace["parent_span_id"] = parent_span_id
+            document["trace_context"] = trace
+    return document
+
+
+def build_inventory_payload(
+    *,
+    inventory_id: str,
+    worker_instance_id: str,
+    executions: Sequence[Mapping[str, Any]],
+    neotask_instance_id: str | None = None,
+    reported_at: str | None = None,
+    trace_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造 execution-inventory 载荷（I-20）。"""
+    entries: list[dict[str, Any]] = []
+    for item in executions:
+        entry = _require_mapping("executions[]", item)
+        normalized: dict[str, Any] = {
+            "task_id": _require_text("entry.task_id", entry.get("task_id")),
+            "execution_id": _require_text("entry.execution_id", entry.get("execution_id")),
+            "assignment_id": _require_text("entry.assignment_id", entry.get("assignment_id")),
+            "fencing_token": _require_int(
+                "entry.fencing_token", entry.get("fencing_token"), minimum=1
+            ),
+            "state": _require_text("entry.state", entry.get("state")),
+        }
+        for key in ("checkpoint_id", "message", "updated_at"):
+            value = entry.get(key)
+            if isinstance(value, str) and value:
+                normalized[key] = value
+        entries.append(normalized)
+    document: dict[str, Any] = {
+        "inventory_id": _require_text("inventory_id", inventory_id),
+        "worker_instance_id": _require_text("worker_instance_id", worker_instance_id),
+        "reported_at": reported_at or utc_now_iso(),
+        "executions": entries,
+    }
+    if neotask_instance_id:
+        document["neotask_instance_id"] = _require_text(
+            "neotask_instance_id", neotask_instance_id
+        )
+    parse_utc_epoch(document["reported_at"])
+    if isinstance(trace_context, Mapping):
+        trace_id = trace_context.get("trace_id")
+        if isinstance(trace_id, str) and trace_id:
+            document["trace_context"] = {"trace_id": trace_id}
+    return document

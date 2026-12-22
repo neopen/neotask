@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 from neotask.flow.config import (
+    ExecutionConfig,
     FlowConfig,
     InboundConfig,
     OutboundConfig,
@@ -28,6 +29,7 @@ from neotask.flow.errors import (
     RegistryUnavailableError,
     TargetErrorCode,
 )
+from neotask.flow.execution import ExecutionReporter
 from neotask.flow.inbound.consumer import TaskConsumer
 from neotask.flow.integration import FlowIntegration
 from neotask.flow.models import (
@@ -42,15 +44,23 @@ from neotask.flow.models import (
 from neotask.flow.noop import (
     InMemoryEventSink,
     InMemoryEventSource,
+    InMemoryExecutionChannel,
     InMemoryInstanceRegistry,
     InMemoryTaskSource,
     NoopEventSink,
     NoopEventSource,
+    NoopExecutionChannel,
     NoopInstanceRegistry,
     NoopTaskSource,
 )
 from neotask.flow.outbound.reporter import EventReporter
-from neotask.flow.ports import EventSink, EventSource, InstanceRegistry, TaskSource
+from neotask.flow.ports import (
+    EventSink,
+    EventSource,
+    ExecutionChannel,
+    InstanceRegistry,
+    TaskSource,
+)
 from neotask.flow.registry import RegistryReporter
 
 __all__ = [
@@ -61,11 +71,15 @@ __all__ = [
     "EventReporter",
     "EventSink",
     "EventSource",
+    "ExecutionChannel",
+    "ExecutionConfig",
+    "ExecutionReporter",
     "FlowConfig",
     "FlowError",
     "FlowIntegration",
     "InMemoryEventSink",
     "InMemoryEventSource",
+    "InMemoryExecutionChannel",
     "InMemoryInstanceRegistry",
     "InMemoryTaskSource",
     "InboundConfig",
@@ -75,6 +89,7 @@ __all__ = [
     "InstanceRegistry",
     "NoopEventSink",
     "NoopEventSource",
+    "NoopExecutionChannel",
     "NoopInstanceRegistry",
     "NoopTaskSource",
     "OutboundConfig",

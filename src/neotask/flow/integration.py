@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from neotask.common.logger import error
 from neotask.flow.config import FlowConfig
+from neotask.flow.execution import ExecutionReporter
 from neotask.flow.inbound.consumer import TaskConsumer
 from neotask.flow.outbound.reporter import EventReporter
 from neotask.flow.registry import RegistryReporter
@@ -67,6 +68,7 @@ class FlowIntegration:
         self._consumer: TaskConsumer | None = None
         self._reporter: EventReporter | None = None
         self._registry_reporter: RegistryReporter | None = None
+        self._execution_reporter: ExecutionReporter | None = None
         self._started = False
         self._validate()
 
@@ -123,6 +125,10 @@ class FlowIntegration:
     def registry_reporter(self) -> RegistryReporter | None:
         return self._registry_reporter
 
+    @property
+    def execution_reporter(self) -> ExecutionReporter | None:
+        return self._execution_reporter
+
     def _validate(self) -> None:
         config = self._config
         ports: list[Any] = []
@@ -170,6 +176,24 @@ class FlowIntegration:
             _require_methods("registry.transport", transport, ("start", "stop", "report"))
             ports.append(transport)
 
+        if config.execution is not None:
+            channel = config.execution.transport
+            _require_methods(
+                "execution.transport",
+                channel,
+                (
+                    "start",
+                    "stop",
+                    "publish_lease_renewal",
+                    "publish_checkpoint",
+                    "publish_inventory",
+                    "receive_responses",
+                    "ack_response",
+                    "dead_letter_response",
+                ),
+            )
+            ports.append(channel)
+
         self._ports = _dedupe_ports(ports)
 
     def _build_components(self) -> None:
@@ -209,6 +233,24 @@ class FlowIntegration:
                 config.registry,
                 instance_id=instance_id,
             )
+        if config.execution is not None:
+            execution_transport = config.execution.transport
+            execution_worker_instance_id = worker_instance_id or getattr(
+                execution_transport, "worker_instance_id", None
+            )
+            execution_neotask_instance_id = neotask_instance_id or getattr(
+                execution_transport, "neotask_instance_id", None
+            )
+            if not execution_worker_instance_id:
+                raise ValueError(
+                    "FlowConfig.execution requires worker_instance_id on the transport or registry"
+                )
+            self._execution_reporter = ExecutionReporter(
+                self._pool,
+                config.execution,
+                worker_instance_id=execution_worker_instance_id,
+                neotask_instance_id=execution_neotask_instance_id,
+            )
 
     async def on_start(self) -> None:
         started_ports: list[Any] = []
@@ -227,6 +269,9 @@ class FlowIntegration:
             if self._registry_reporter is not None:
                 await self._registry_reporter.on_start()
                 started_components.append(self._registry_reporter)
+            if self._execution_reporter is not None:
+                await self._execution_reporter.on_start()
+                started_components.append(self._execution_reporter)
         except Exception:
             for component in reversed(started_components):
                 try:
@@ -241,6 +286,7 @@ class FlowIntegration:
             self._consumer = None
             self._reporter = None
             self._registry_reporter = None
+            self._execution_reporter = None
             raise
         self._started = True
 
@@ -260,6 +306,11 @@ class FlowIntegration:
                 await self._registry_reporter.on_shutdown_begin()
             except Exception as exc:
                 error(f"Flow registry shutdown_begin failed: {exc}")
+        if self._execution_reporter is not None:
+            try:
+                await self._execution_reporter.on_shutdown_begin()
+            except Exception as exc:
+                error(f"Flow execution shutdown_begin failed: {exc}")
 
     async def on_stop(self) -> None:
         if self._registry_reporter is not None:
@@ -267,6 +318,11 @@ class FlowIntegration:
                 await self._registry_reporter.on_stop()
             except Exception as exc:
                 error(f"Flow registry stop failed: {exc}")
+        if self._execution_reporter is not None:
+            try:
+                await self._execution_reporter.on_stop()
+            except Exception as exc:
+                error(f"Flow execution stop failed: {exc}")
         if self._reporter is not None:
             try:
                 await self._reporter.on_stop()
@@ -280,6 +336,7 @@ class FlowIntegration:
         self._consumer = None
         self._reporter = None
         self._registry_reporter = None
+        self._execution_reporter = None
         for port in reversed(self._ports):
             try:
                 await port.stop()

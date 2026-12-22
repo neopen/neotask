@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from neotask.flow.ports import (
         EventSink,
         EventSource,
+        ExecutionChannel,
         InstanceRegistry,
         TaskSource,
     )
@@ -135,22 +136,66 @@ class RegistryConfig:
 
 
 @dataclass
+class ExecutionConfig:
+    """执行面主动端口配置：Lease 续期、Checkpoint 上报与 Inventory 上报。"""
+
+    transport: ExecutionChannel
+    poll_interval_seconds: float = 0.5
+    response_batch_size: int = 10
+    response_block_seconds: float = 0.0
+    inventory_interval_seconds: float = 30.0
+    lease_retry_seconds: float = 1.0
+    checkpoint_retry_seconds: float = 2.0
+    max_scan_tasks: int = 1000
+    max_inventory_entries: int = 1000
+    terminal_inventory_window_seconds: float = 300.0
+
+    def __post_init__(self) -> None:
+        if self.transport is None:
+            raise ValueError("ExecutionConfig.transport is required")
+        _require_positive("poll_interval_seconds", self.poll_interval_seconds)
+        _require_positive_int("response_batch_size", self.response_batch_size)
+        _require_positive(
+            "response_block_seconds", self.response_block_seconds, allow_zero=True
+        )
+        _require_positive("inventory_interval_seconds", self.inventory_interval_seconds)
+        _require_positive("lease_retry_seconds", self.lease_retry_seconds)
+        _require_positive("checkpoint_retry_seconds", self.checkpoint_retry_seconds)
+        _require_positive_int("max_scan_tasks", self.max_scan_tasks)
+        _require_positive_int("max_inventory_entries", self.max_inventory_entries)
+        if self.max_inventory_entries > 1000:
+            raise ValueError("max_inventory_entries must be <= 1000")
+        _require_positive(
+            "terminal_inventory_window_seconds",
+            self.terminal_inventory_window_seconds,
+            allow_zero=True,
+        )
+
+
+@dataclass
 class FlowConfig:
     """v2.0 执行面接入总配置；子配置为 None 表示对应端口未启用。"""
 
     inbound: InboundConfig | None = None
     outbound: OutboundConfig | None = None
     registry: RegistryConfig | None = None
+    execution: ExecutionConfig | None = None
 
     def __post_init__(self) -> None:
-        if self.inbound is None and self.outbound is None and self.registry is None:
+        if (
+            self.inbound is None
+            and self.outbound is None
+            and self.registry is None
+            and self.execution is None
+        ):
             raise ValueError(
-                "FlowConfig requires at least one of inbound/outbound/registry"
+                "FlowConfig requires at least one of inbound/outbound/registry/execution"
             )
         for name, value, expected in (
             ("inbound", self.inbound, InboundConfig),
             ("outbound", self.outbound, OutboundConfig),
             ("registry", self.registry, RegistryConfig),
+            ("execution", self.execution, ExecutionConfig),
         ):
             if value is not None and not isinstance(value, expected):
                 raise TypeError(

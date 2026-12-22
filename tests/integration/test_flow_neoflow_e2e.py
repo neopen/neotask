@@ -16,11 +16,20 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
-from neotask import TaskPool, TaskPoolConfig
+from neotask import (
+    CHECKPOINT_DATA_KEY,
+    TaskPool,
+    TaskPoolConfig,
+    save_checkpoint,
+)
 from neotask.flow import (
+    ExecutionConfig,
+    ExecutionReporter,
     FlowConfig,
     FlowIntegration,
     InboundConfig,
@@ -29,6 +38,7 @@ from neotask.flow import (
 )
 from neotask.flow.adapters import NeoFlowAdapter, NeoFlowAdapterConfig
 from neotask.models.config import EventStoreConfig, StorageType
+from neotask.models.task import TaskStatus
 
 BASE = os.environ.get("NEOFLOW_E2E_BASE_URL", "").rstrip("/")
 REDIS_URL = os.environ.get("NEOFLOW_E2E_REDIS_URL", "")
@@ -118,7 +128,7 @@ spec:
 
 
 @contextlib.contextmanager
-def _running_worker(tmp_path, handler):
+def _running_worker(tmp_path, handler, *, with_execution=True):
     harness = _Harness(tmp_path)
     pool = TaskPool(
         executor=handler,
@@ -148,7 +158,19 @@ def _running_worker(tmp_path, handler):
             environment=ENVIRONMENT,
         )
     )
-    FlowIntegration.attach(
+    execution_config = (
+        ExecutionConfig(
+            transport=adapter.execution_channel,
+            poll_interval_seconds=0.05,
+            response_block_seconds=0.05,
+            inventory_interval_seconds=0.3,
+            lease_retry_seconds=0.2,
+            checkpoint_retry_seconds=0.2,
+        )
+        if with_execution
+        else None
+    )
+    integration = FlowIntegration.attach(
         pool,
         FlowConfig(
             inbound=InboundConfig(source=adapter.task_source, block_seconds=0.1),
@@ -166,8 +188,11 @@ def _running_worker(tmp_path, handler):
                 heartbeat_interval_seconds=1.0,
                 collect_resources=True,
             ),
+            execution=execution_config,
         ),
     )
+    harness.adapter = adapter
+    harness.integration = integration
     pool.start()
     try:
         yield harness, pool
@@ -280,3 +305,231 @@ def test_cancel_control_cancels_local_task_and_reports_result(tmp_path):
             return False
 
         assert _wait_until(control_completed, timeout=10), matched_controls()
+
+
+def _stream_group_state(client, stream):
+    groups = client.xinfo_groups(stream) if client.exists(stream) else []
+    states = []
+    for group in groups:
+        name = group.get("name")
+        if isinstance(name, bytes):
+            name = name.decode("utf-8")
+        pending = group.get("pending", 0)
+        last_delivered = group.get("last-delivered-id") or group.get("last_delivered_id")
+        if isinstance(last_delivered, bytes):
+            last_delivered = last_delivered.decode("utf-8")
+        states.append((name, int(pending), str(last_delivered or "0-0")))
+    return states
+
+
+def test_checkpoint_and_inventory_reports_are_consumed_by_neoflow(tmp_path):
+    import redis
+
+    seen = {}
+    checkpointed = threading.Event()
+    release = threading.Event()
+
+    async def handler(data):
+        meta = data.get("__helpenx__") or {}
+        task_id = meta.get("task_id") or seen.get("task_id")
+        seen.update({"task_id": task_id, "execution_id": meta.get("execution_id")})
+        version = await save_checkpoint({"step": 1})
+        seen["version"] = version
+        checkpointed.set()
+        deadline = time.monotonic() + 20
+        while not release.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return {"ok": True}
+
+    with _running_worker(tmp_path, handler) as (harness, _pool):
+        client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+        workflow_id, run_id = harness.create_workflow()
+        assert _wait_until(lambda: checkpointed.is_set(), timeout=20), seen
+
+        reporter = harness.integration.execution_reporter
+        assert reporter is not None
+
+        def checkpoint_processed():
+            if reporter.stats["checkpoints_acked"] < 1:
+                return False
+            states = _stream_group_state(client, f"{PREFIX}:{ENVIRONMENT}:in:execution.checkpoint")
+            return bool(states) and all(
+                pending == 0 and last != "0-0" for _, pending, last in states
+            )
+
+        def inventory_processed():
+            if reporter.stats["inventories_sent"] < 1:
+                return False
+            states = _stream_group_state(client, f"{PREFIX}:{ENVIRONMENT}:in:runtime.inventory")
+            return bool(states) and all(
+                pending == 0 and last != "0-0" for _, pending, last in states
+            )
+
+        assert _wait_until(checkpoint_processed, timeout=15), (
+            reporter.stats,
+            _stream_group_state(client, f"{PREFIX}:{ENVIRONMENT}:in:execution.checkpoint"),
+        )
+        assert _wait_until(inventory_processed, timeout=15), (
+            reporter.stats,
+            _stream_group_state(client, f"{PREFIX}:{ENVIRONMENT}:in:runtime.inventory"),
+        )
+        release.set()
+        assert _wait_until(
+            lambda: harness.get_run(workflow_id, run_id)["run"]["state"] == "SUCCEEDED",
+            timeout=20,
+        )
+
+
+def test_lease_renewal_roundtrip_with_real_neoflow(tmp_path):
+    seen = {}
+    started = threading.Event()
+    release = threading.Event()
+
+    async def handler(data):
+        meta = data.get("__helpenx__") or {}
+        seen["meta"] = dict(meta)
+        started.set()
+        deadline = time.monotonic() + 25
+        while not release.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        return {"ok": True}
+
+    with _running_worker(tmp_path, handler, with_execution=False) as (harness, _pool):
+        workflow_id, run_id = harness.create_workflow()
+        assert _wait_until(started.is_set, timeout=20), seen
+        meta = dict(seen["meta"])
+        task_id = meta["task_id"]
+
+        now = time.time()
+        probe_meta = dict(meta)
+        probe_meta["lease_issued_at"] = (
+            datetime.fromtimestamp(now - 10, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        )
+        probe_meta["lease_expires_at"] = (
+            datetime.fromtimestamp(now + 2, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        )
+        probe_task = SimpleNamespace(
+            task_id=task_id,
+            status=TaskStatus.RUNNING,
+            data={"__helpenx__": probe_meta},
+        )
+
+        class _ProbeLifecycle:
+            async def list_tasks(self, status=None, limit=100, offset=0):
+                if offset > 0:
+                    return []
+                if status is None or status == TaskStatus.RUNNING:
+                    return [probe_task]
+                return []
+
+            async def get_task(self, target_id, refresh=True):
+                return probe_task if target_id == task_id else None
+
+        probe_pool = SimpleNamespace(_lifecycle=_ProbeLifecycle(), event_bus=None)
+        probe = ExecutionReporter(
+            probe_pool,
+            ExecutionConfig(
+                transport=harness.adapter.execution_channel,
+                poll_interval_seconds=0.05,
+                response_block_seconds=0.05,
+                inventory_interval_seconds=60.0,
+                lease_retry_seconds=0.2,
+                checkpoint_retry_seconds=0.2,
+            ),
+            worker_instance_id=harness.worker_instance_id,
+            neotask_instance_id=harness.neotask_instance_id,
+        )
+
+        async def run_probe():
+            await probe.on_start()
+            try:
+
+                def accepted():
+                    return probe.stats["lease_accepted"] >= 1 and probe.stats["lease_rejected"] == 0
+
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and not accepted():
+                    await asyncio.sleep(0.05)
+                return probe.stats, list(probe.leases.values())
+            finally:
+                await probe.on_stop()
+
+        stats, leases = asyncio.run(run_probe())
+        assert stats["lease_requests_sent"] >= 1, stats
+        assert stats["lease_accepted"] >= 1, stats
+        assert stats["lease_rejected"] == 0, stats
+        assert leases and leases[0].expires_at > now + 60, leases[0].expires_at
+
+        release.set()
+        assert _wait_until(
+            lambda: harness.get_run(workflow_id, run_id)["run"]["state"] == "SUCCEEDED",
+            timeout=20,
+        )
+
+
+def test_pause_and_resume_run_with_checkpoint_continuation(tmp_path):
+    seen = {"runs": []}
+    first_started = threading.Event()
+    resumed = threading.Event()
+
+    async def handler(data):
+        meta = data.get("__helpenx__") or {}
+        restored = data.get(CHECKPOINT_DATA_KEY)
+        seen["task_id"] = meta.get("task_id") or seen.get("task_id")
+        seen["execution_id"] = meta.get("execution_id")
+        seen["runs"].append(restored)
+        if restored is None:
+            await save_checkpoint({"step": 1})
+            first_started.set()
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            return {"resumed_from": None}
+        resumed.set()
+        return {"resumed_from": restored.get("step")}
+
+    with _running_worker(tmp_path, handler) as (harness, pool):
+        workflow_id, run_id = harness.create_workflow()
+        assert _wait_until(first_started.is_set, timeout=20), seen
+        reporter = harness.integration.execution_reporter
+        assert reporter is not None
+        assert _wait_until(lambda: reporter.stats["checkpoints_acked"] >= 1, timeout=15), (
+            reporter.stats
+        )
+
+        _, paused_view = _http_json(
+            "POST",
+            f"/v1/workflows/{workflow_id}/runs/{run_id}/pause",
+            tenant=harness.tenant,
+        )
+        assert paused_view["run"]["state"] in {"PAUSING", "PAUSED"}, paused_view
+        assert _wait_until(
+            lambda: harness.get_run(workflow_id, run_id)["run"]["state"] == "PAUSED",
+            timeout=20,
+        ), harness.get_run(workflow_id, run_id)
+
+        def local_paused():
+            task = pool.get_task(seen["task_id"])
+            return bool(task) and task.get("status") == "paused"
+
+        assert _wait_until(local_paused, timeout=10), pool.get_task(seen["task_id"])
+
+        _, resume_view = _http_json(
+            "POST",
+            f"/v1/workflows/{workflow_id}/runs/{run_id}/resume",
+            tenant=harness.tenant,
+        )
+        assert resume_view["run"]["state"] in {"RUNNING", "SUCCEEDED"}, resume_view
+        assert _wait_until(resumed.is_set, timeout=20), seen
+        assert _wait_until(
+            lambda: harness.get_run(workflow_id, run_id)["run"]["state"] == "SUCCEEDED",
+            timeout=20,
+        )
+        assert seen["runs"][0] is None, seen["runs"]
+        assert {"step": 1} in seen["runs"][1:], seen["runs"]
+        task_view = pool.get_task(seen["task_id"])
+        assert task_view is not None, seen
+        result = task_view.get("result")
+        if isinstance(result, str):
+            result = json.loads(result)
+        assert isinstance(result, dict) and result.get("resumed_from") == 1, task_view

@@ -18,9 +18,10 @@ import random
 import time
 from typing import Any, Sequence, cast
 
-from neotask.common.logger import error, warning
+from neotask.common.logger import error, log_with_context, warning
 from neotask.flow.config import OutboundConfig
 from neotask.flow.errors import TargetErrorCode
+from neotask.flow.metrics import LatencyMeter
 from neotask.flow.models import DeliveryRecord, DeliveryState, OutboundEvent
 from neotask.flow.outbound.delivery import decide_failure
 from neotask.flow.outbound.source import TaskEventSource
@@ -74,6 +75,65 @@ class EventReporter:
         self._running = False
         self._accepting = True
         self._rng = rng or random.Random()
+        self._stats: dict[str, int] = {
+            "scanned_events": 0,
+            "scan_errors": 0,
+            "publish_calls": 0,
+            "publish_events": 0,
+            "acked_events": 0,
+            "retryable_events": 0,
+            "dead_events": 0,
+            "publish_errors": 0,
+        }
+        self._error_codes: dict[str, int] = {}
+        self._publish_latency = LatencyMeter()
+        self._last_publish_at: float | None = None
+
+    @property
+    def stats(self) -> dict[str, int]:
+        return dict(self._stats)
+
+    async def metrics_snapshot(self, now: float | None = None) -> dict[str, Any]:
+        target_id = self._config.target_id
+        raw_counts = await self._repository.counts(target_id)
+        state_counts = {
+            state: int(raw_counts.get(state, 0))
+            for state in (
+                DeliveryState.PENDING,
+                DeliveryState.INFLIGHT,
+                DeliveryState.ACKED,
+                DeliveryState.DEAD,
+            )
+        }
+        cursors: dict[str, dict[str, int | None]] = {}
+        lag = 0
+        for source in self._sources:
+            key = str(getattr(source, "source_key", "core"))
+            cursor: int | None = None
+            latest: int | None = None
+            try:
+                cursor = int(await self._repository.get_cursor(target_id, key))
+                latest = int(await source.latest_sequence())
+                source_lag = max(0, latest - cursor)
+                lag += source_lag
+            except Exception:
+                source_lag = 0
+            cursors[key] = {
+                "cursor": cursor,
+                "latest": latest,
+                "lag": source_lag,
+            }
+        return {
+            "target_id": target_id,
+            "state_counts": state_counts,
+            "stats": dict(self._stats),
+            "error_codes": dict(self._error_codes),
+            "publish_latency": self._publish_latency.snapshot(),
+            "lag": lag,
+            "cursors": cursors,
+            "last_publish_at": self._last_publish_at,
+            "generated_at": time.time() if now is None else float(now),
+        }
 
     @property
     def repository(self) -> OutboundDeliveryRepository:
@@ -157,10 +217,20 @@ class EventReporter:
             try:
                 events = list(await source.list_after(cursor, 200))
             except Exception as exc:
-                warning(f"EventReporter scan {key} failed: {exc}")
+                self._stats["scan_errors"] += 1
+                log_with_context(
+                    "WARNING",
+                    "outbound source scan failed",
+                    {
+                        "target_id": target_id,
+                        "source_key": key,
+                        "error_type": type(exc).__name__,
+                    },
+                )
                 continue
             if not events:
                 continue
+            self._stats["scanned_events"] += len(events)
             last_sequence = cursor
             for event in events:
                 self._events[event.event_id] = event
@@ -243,11 +313,26 @@ class EventReporter:
 
         for chunk in chunks:
             events = [event for _, event in chunk]
+            started = time.perf_counter()
+            self._stats["publish_calls"] += 1
+            self._stats["publish_events"] += len(chunk)
             try:
                 result = await self._logical_sink.publish(events, target_id=target_id)
             except Exception as exc:
                 result = None
-                warning(f"EventSink publish failed for {target_id}: {exc}")
+                self._stats["publish_errors"] += 1
+                log_with_context(
+                    "WARNING",
+                    "outbound publish failed",
+                    {
+                        "target_id": target_id,
+                        "event_count": len(chunk),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            self._publish_latency.record_ms(elapsed_ms)
+            self._last_publish_at = now
             await self._apply_result(chunk, result, now)
             published += len(chunk)
         return published
@@ -268,6 +353,9 @@ class EventReporter:
             for _record, event in chunk:
                 if event.event_id in acked_ids:
                     self._events.pop(event.event_id, None)
+            self._stats["acked_events"] += sum(
+                1 for _record, event in chunk if event.event_id in acked_ids
+            )
             await self._repository.mark_acked(self._config.target_id, list(acked_ids), now=now)
         for record, event in chunk:
             if event.event_id in acked_ids:
@@ -314,6 +402,7 @@ class EventReporter:
             rng=self._rng,
         )
         if decision.state == DeliveryState.DEAD:
+            self._stats["dead_events"] += 1
             await self._repository.mark_dead(
                 self._config.target_id,
                 record.event_id,
@@ -322,12 +411,26 @@ class EventReporter:
                 attempt=decision.attempt,
                 now=now,
             )
-            warning(
-                f"outbound event dead-lettered: target={self._config.target_id} "
-                f"event_id={record.event_id} code={decision.code}"
+            self._error_codes[decision.code] = (
+                self._error_codes.get(decision.code, 0) + 1
+            )
+            log_with_context(
+                "WARNING",
+                "outbound event dead-lettered",
+                {
+                    "target_id": self._config.target_id,
+                    "event_id": record.event_id,
+                    "task_id": record.task_id,
+                    "code": decision.code,
+                    "attempt": decision.attempt,
+                },
             )
         else:
             assert decision.next_retry_at is not None
+            self._stats["retryable_events"] += 1
+            self._error_codes[decision.code] = (
+                self._error_codes.get(decision.code, 0) + 1
+            )
             await self._repository.mark_retryable(
                 self._config.target_id,
                 record.event_id,

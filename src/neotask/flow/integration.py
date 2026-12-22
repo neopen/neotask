@@ -12,13 +12,15 @@ See LICENSE File For Details.
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import TYPE_CHECKING, Any, Sequence
 
-from neotask.common.logger import error
+from neotask.common.logger import error, warning
 from neotask.flow.config import FlowConfig
 from neotask.flow.execution import ExecutionReporter
 from neotask.flow.inbound.consumer import TaskConsumer
+from neotask.flow.metrics import render_prometheus
 from neotask.flow.outbound.reporter import EventReporter
 from neotask.flow.registry import RegistryReporter
 from neotask.flow.storage.base import OutboundDeliveryRepository
@@ -132,6 +134,47 @@ class FlowIntegration:
     @property
     def execution_reporter(self) -> ExecutionReporter | None:
         return self._execution_reporter
+
+    async def collect_metrics(self, *, now: float | None = None) -> dict[str, Any]:
+        """采集各端口指标快照；未启用的端口不出现在结果中。"""
+        current = time.time() if now is None else float(now)
+        snapshot: dict[str, Any] = {
+            "generated_at": current,
+            "started": self._started,
+        }
+        if self._consumer is not None:
+            snapshot["inbound"] = self._consumer.metrics_snapshot(now=current)
+        if self._reporters:
+            outbound: list[dict[str, Any]] = []
+            for reporter in self._reporters:
+                try:
+                    outbound.append(await reporter.metrics_snapshot(now=current))
+                except Exception as exc:
+                    warning(
+                        f"Flow metrics collection failed for target "
+                        f"{reporter._config.target_id}: {exc}"
+                    )
+                    outbound.append(
+                        {
+                            "target_id": reporter._config.target_id,
+                            "state_counts": {},
+                            "stats": reporter.stats,
+                            "error_codes": {},
+                            "publish_latency": {},
+                            "lag": 0,
+                            "error_type": type(exc).__name__,
+                        }
+                    )
+            snapshot["outbound"] = outbound
+        if self._registry_reporter is not None:
+            snapshot["registry"] = self._registry_reporter.metrics_snapshot(now=current)
+        if self._execution_reporter is not None:
+            snapshot["execution"] = self._execution_reporter.metrics_snapshot(now=current)
+        return snapshot
+
+    async def render_metrics(self, *, now: float | None = None) -> str:
+        """采集指标并渲染为 Prometheus 文本格式。"""
+        return render_prometheus(await self.collect_metrics(now=now))
 
     def _validate(self) -> None:
         config = self._config

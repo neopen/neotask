@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
-from neotask.common.logger import error, warning
+from neotask.common.logger import log_with_context
 from neotask.contracts.helpenx import HELPENX_META_KEY
 from neotask.flow import protocol
 from neotask.flow.config import ExecutionConfig
@@ -221,6 +221,26 @@ class ExecutionReporter:
     def stats(self) -> dict[str, int]:
         return dict(self._stats)
 
+    def metrics_snapshot(self, now: float | None = None) -> dict[str, Any]:
+        active_leases = sum(1 for state in self._leases.values() if not state.expired)
+        expired_leases = sum(1 for state in self._leases.values() if state.expired)
+        pending_renewals = sum(
+            1
+            for state in self._leases.values()
+            if not state.expired and state.pending is not None
+        )
+        return {
+            "running": self._running,
+            "worker_instance_id": self.worker_instance_id,
+            "neotask_instance_id": self.neotask_instance_id,
+            "stats": dict(self._stats),
+            "active_leases": active_leases,
+            "expired_leases": expired_leases,
+            "pending_renewals": pending_renewals,
+            "pending_checkpoints": len(self._pending_checkpoints),
+            "generated_at": time.time() if now is None else float(now),
+        }
+
     @property
     def leases(self) -> Mapping[tuple[str, str, int], _LeaseState]:
         return dict(self._leases)
@@ -246,7 +266,14 @@ class ExecutionReporter:
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                warning(f"ExecutionReporter loop stopped with error: {exc}")
+                log_with_context(
+                    "WARNING",
+                    "execution reporter loop stopped with error",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
         self._unsubscribe_checkpoints()
 
     def _subscribe_checkpoints(self) -> None:
@@ -258,7 +285,14 @@ class ExecutionReporter:
         try:
             subscribe("task.checkpointed", handler)
         except Exception as exc:
-            warning(f"ExecutionReporter checkpoint subscribe failed: {exc}")
+            log_with_context(
+                "WARNING",
+                "execution reporter checkpoint subscribe failed",
+                {
+                    "worker_instance_id": self.worker_instance_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return
         self._event_bus = bus
         self._checkpoint_handler = handler
@@ -294,7 +328,14 @@ class ExecutionReporter:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                error(f"ExecutionReporter tick failed: {exc}")
+                log_with_context(
+                    "ERROR",
+                    "execution reporter tick failed",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
             try:
                 await asyncio.sleep(max(0.01, self._config.poll_interval_seconds))
             except asyncio.CancelledError:
@@ -325,7 +366,14 @@ class ExecutionReporter:
                 try:
                     batch = await lifecycle.list_tasks(None, requested, offset)
                 except Exception as exc:
-                    warning(f"ExecutionReporter list tasks failed: {exc}")
+                    log_with_context(
+                        "WARNING",
+                        "execution reporter list tasks failed",
+                        {
+                            "worker_instance_id": self.worker_instance_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
                     break
                 tasks.extend(batch)
                 if len(batch) < requested:
@@ -339,7 +387,15 @@ class ExecutionReporter:
                 try:
                     batch = await lifecycle.list_tasks(status, requested, offset)
                 except Exception as exc:
-                    warning(f"ExecutionReporter list {status.value} tasks failed: {exc}")
+                    log_with_context(
+                        "WARNING",
+                        "execution reporter list tasks failed",
+                        {
+                            "worker_instance_id": self.worker_instance_id,
+                            "status": status.value,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
                     break
                 tasks.extend(batch)
                 if len(batch) < requested:
@@ -407,9 +463,15 @@ class ExecutionReporter:
                 state.expired = True
                 state.pending = None
                 self._stats["lease_expired"] += 1
-                warning(
-                    f"lease expired without renewal: assignment={state.assignment_id} "
-                    f"lease={state.lease_id}"
+                log_with_context(
+                    "WARNING",
+                    "lease expired without renewal",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "assignment_id": state.assignment_id,
+                        "execution_id": state.execution_id,
+                        "lease_id": state.lease_id,
+                    },
                 )
                 continue
             if state.pending is not None:
@@ -425,8 +487,17 @@ class ExecutionReporter:
                 except Exception as exc:
                     state.last_error = str(exc)
                     state.next_attempt_at = now + retry_delay
-                    warning(
-                        f"lease renewal retry publish failed: assignment={state.assignment_id}: {exc}"
+                    log_with_context(
+                        "WARNING",
+                        "lease renewal retry publish failed",
+                        {
+                            "worker_instance_id": self.worker_instance_id,
+                            "assignment_id": state.assignment_id,
+                            "execution_id": state.execution_id,
+                            "lease_id": state.lease_id,
+                            "message_id": message_id,
+                            "error_type": type(exc).__name__,
+                        },
                     )
                     continue
                 state.pending["attempts"] += 1
@@ -461,7 +532,18 @@ class ExecutionReporter:
             except Exception as exc:
                 state.last_error = str(exc)
                 state.next_attempt_at = now + retry_delay
-                warning(f"lease renewal publish failed: assignment={state.assignment_id}: {exc}")
+                log_with_context(
+                    "WARNING",
+                    "lease renewal publish failed",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "assignment_id": state.assignment_id,
+                        "execution_id": state.execution_id,
+                        "lease_id": state.lease_id,
+                        "message_id": message_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
                 continue
             state.pending["attempts"] = 1
             state.pending["last_message_id"] = message_id
@@ -542,9 +624,16 @@ class ExecutionReporter:
                 state.pending = None
                 state.last_error = lease_status
                 self._stats["lease_rejected"] += 1
-                warning(
-                    f"lease renewal not active: assignment={state.assignment_id} "
-                    f"status={lease_status}"
+                log_with_context(
+                    "WARNING",
+                    "lease renewal not active",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "assignment_id": state.assignment_id,
+                        "execution_id": state.execution_id,
+                        "lease_id": state.lease_id,
+                        "lease_status": lease_status,
+                    },
                 )
             return
 
@@ -570,7 +659,17 @@ class ExecutionReporter:
             return
         state.expired = True
         self._stats["lease_rejected"] += 1
-        warning(f"lease renewal rejected: assignment={state.assignment_id} code={error_code}")
+        log_with_context(
+            "WARNING",
+            "lease renewal rejected",
+            {
+                "worker_instance_id": self.worker_instance_id,
+                "assignment_id": state.assignment_id,
+                "execution_id": state.execution_id,
+                "lease_id": state.lease_id,
+                "error_code": error_code,
+            },
+        )
 
     # ------------------------------------------------------------------
     # Checkpoint 上报
@@ -653,7 +752,16 @@ class ExecutionReporter:
                     raise
                 except Exception as exc:
                     pending.sent_at = now
-                    warning(f"checkpoint report retry failed: task={task_id}: {exc}")
+                    log_with_context(
+                        "WARNING",
+                        "checkpoint report retry failed",
+                        {
+                            "worker_instance_id": self.worker_instance_id,
+                            "task_id": task_id,
+                            "message_id": message_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
                     continue
                 pending.message_id = message_id
                 pending.sent_at = now
@@ -708,7 +816,18 @@ class ExecutionReporter:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                warning(f"checkpoint report publish failed: task={task_id}: {exc}")
+                log_with_context(
+                    "WARNING",
+                    "checkpoint report publish failed",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "task_id": task_id,
+                        "execution_id": meta["execution_id"],
+                        "assignment_id": meta["assignment_id"],
+                        "message_id": message_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
                 continue
             self._stats["checkpoints_sent"] += 1
 
@@ -743,9 +862,16 @@ class ExecutionReporter:
         current = self._reported_checkpoints.get(pending.task_id, 0)
         self._reported_checkpoints[pending.task_id] = max(current, pending.version)
         self._stats["checkpoints_rejected"] += 1
-        warning(
-            f"checkpoint report rejected: task={pending.task_id} "
-            f"checkpoint={pending.payload.get('checkpoint_id')} code={code}"
+        log_with_context(
+            "WARNING",
+            "checkpoint report rejected",
+            {
+                "worker_instance_id": self.worker_instance_id,
+                "task_id": pending.task_id,
+                "checkpoint_id": pending.payload.get("checkpoint_id"),
+                "message_id": pending.message_id,
+                "error_code": code,
+            },
         )
 
     # ------------------------------------------------------------------
@@ -761,7 +887,14 @@ class ExecutionReporter:
             raise
         except Exception as exc:
             self._stats["response_errors"] += 1
-            warning(f"ExecutionReporter receive responses failed: {exc}")
+            log_with_context(
+                "WARNING",
+                "execution receive responses failed",
+                {
+                    "worker_instance_id": self.worker_instance_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return
         for message in messages:
             try:
@@ -797,7 +930,15 @@ class ExecutionReporter:
                 raise
             except Exception as exc:
                 self._stats["response_errors"] += 1
-                warning(f"ExecutionReporter response handling failed: {exc}")
+                log_with_context(
+                    "WARNING",
+                    "execution response handling failed",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "message_id": getattr(message, "delivery_id", ""),
+                        "error_type": type(exc).__name__,
+                    },
+                )
                 continue
             try:
                 await self._transport.ack_response(message)
@@ -805,7 +946,15 @@ class ExecutionReporter:
                 raise
             except Exception as exc:
                 self._stats["response_errors"] += 1
-                warning(f"ExecutionReporter response ack failed: {exc}")
+                log_with_context(
+                    "WARNING",
+                    "execution response ack failed",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "message_id": getattr(message, "delivery_id", ""),
+                        "error_type": type(exc).__name__,
+                    },
+                )
 
     async def _safe_dead_letter(self, message: Any, error_code: str, detail: str) -> None:
         try:
@@ -815,7 +964,15 @@ class ExecutionReporter:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            warning(f"ExecutionReporter dead letter failed: {exc}")
+            log_with_context(
+                "WARNING",
+                "execution reporter dead letter failed",
+                {
+                    "worker_instance_id": self.worker_instance_id,
+                    "delivery_id": getattr(message, "delivery_id", ""),
+                    "error_type": type(exc).__name__,
+                },
+            )
 
     # ------------------------------------------------------------------
     # Inventory 上报
@@ -873,7 +1030,15 @@ class ExecutionReporter:
             raise
         except Exception as exc:
             self._stats["inventory_errors"] += 1
-            warning(f"execution inventory report failed: {exc}")
+            log_with_context(
+                "WARNING",
+                "execution inventory report failed",
+                {
+                    "worker_instance_id": self.worker_instance_id,
+                    "inventory_id": inventory_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return
         self._stats["inventories_sent"] += 1
 

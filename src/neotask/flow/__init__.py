@@ -32,6 +32,7 @@ from neotask.flow.errors import (
 from neotask.flow.execution import ExecutionReporter
 from neotask.flow.inbound.consumer import TaskConsumer
 from neotask.flow.integration import FlowIntegration
+from neotask.flow.metrics import LatencyMeter, render_prometheus
 from neotask.flow.models import (
     DeliveryRecord,
     DeliveryState,
@@ -87,6 +88,7 @@ __all__ = [
     "InboundErrorCode",
     "InboundValidationError",
     "InstanceRegistry",
+    "LatencyMeter",
     "NoopEventSink",
     "NoopEventSource",
     "NoopExecutionChannel",
@@ -106,4 +108,5 @@ __all__ = [
     "TargetErrorCode",
     "TaskConsumer",
     "TaskSource",
+    "render_prometheus",
 ]

@@ -13,11 +13,12 @@ See LICENSE File For Details.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from typing import Any, Mapping
 
-from neotask.common.logger import error, info, warning
+from neotask.common.logger import log_with_context
 from neotask.flow.config import RegistryConfig
 from neotask.flow.errors import RegistryRejectedError, RegistryUnavailableError
 from neotask.flow.models import RegistrationPayload
@@ -77,6 +78,17 @@ class RegistryReporter:
         self._rejected = False
         self._last_error: str | None = None
         self._reports = 0
+        self._failures: dict[str, int] = {
+            "rejected": 0,
+            "unavailable": 0,
+            "error": 0,
+        }
+        self._last_success_at: float | None = None
+        self._last_heartbeat_at: float | None = None
+        self._last_resources_at: float | None = None
+        self._last_reported_status: str | None = None
+        self._capabilities_signature: str | None = None
+        self._capability_changes = 0
 
     @property
     def running(self) -> bool:
@@ -93,6 +105,34 @@ class RegistryReporter:
     @property
     def last_error(self) -> str | None:
         return self._last_error
+
+    def metrics_snapshot(self, now: float | None = None) -> dict[str, Any]:
+        current = float(self._clock()) if now is None else float(now)
+        heartbeat_age = (
+            max(0.0, current - self._last_heartbeat_at)
+            if self._last_heartbeat_at is not None
+            else None
+        )
+        resources_age = (
+            max(0.0, current - self._last_resources_at)
+            if self._last_resources_at is not None
+            else None
+        )
+        return {
+            "instance_id": self.instance_id,
+            "running": self._running,
+            "status": self._last_reported_status,
+            "reports": self._reports,
+            "failures": dict(self._failures),
+            "rejected": self._rejected,
+            "last_error": self._last_error,
+            "heartbeat_age_seconds": heartbeat_age,
+            "resources_age_seconds": resources_age,
+            "capability_changes": self._capability_changes,
+            "last_success_at": self._last_success_at,
+            "last_heartbeat_at": self._last_heartbeat_at,
+            "last_resources_at": self._last_resources_at,
+        }
 
     async def on_start(self) -> None:
         if self._running:
@@ -116,7 +156,14 @@ class RegistryReporter:
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                warning(f"RegistryReporter loop stopped with error: {exc}")
+                log_with_context(
+                    "WARNING",
+                    "registry loop stopped with error",
+                    {
+                        "instance_id": self.instance_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
         try:
             await self._safe_report("stopped")
         finally:
@@ -153,7 +200,14 @@ class RegistryReporter:
                 if isinstance(raw, Mapping):
                     summary = raw
             except Exception as exc:
-                warning(f"RegistryReporter heartbeat summary failed: {exc}")
+                log_with_context(
+                    "WARNING",
+                    "registry heartbeat summary failed",
+                    {
+                        "instance_id": self.instance_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
         if summary:
             capabilities["storage"] = summary.get("storage")
             capabilities["worker_concurrency"] = summary.get("worker_concurrency")
@@ -176,6 +230,26 @@ class RegistryReporter:
             system = await _collect_system_resources()
             if system:
                 resources["system"] = system
+            self._last_resources_at = now
+        static_capabilities = {
+            key: value
+            for key, value in capabilities.items()
+            if key not in ("storage", "worker_concurrency", "workers")
+        }
+        signature = json.dumps(
+            {
+                "task_types": list(self._config.task_capabilities),
+                "collect_resources": bool(self._config.collect_resources),
+                "extra": static_capabilities,
+            },
+            sort_keys=True,
+            default=str,
+        )
+        if self._capabilities_signature is None:
+            self._capabilities_signature = signature
+        elif signature != self._capabilities_signature:
+            self._capabilities_signature = signature
+            self._capability_changes += 1
         return RegistrationPayload(
             instance_id=self.instance_id,
             version=self.version,
@@ -196,17 +270,58 @@ class RegistryReporter:
         except RegistryRejectedError as exc:
             self._rejected = True
             self._last_error = str(exc)
-            error(f"RegistryReporter registration rejected: {exc}")
+            self._failures["rejected"] += 1
+            log_with_context(
+                "ERROR",
+                "registry registration rejected",
+                {
+                    "instance_id": self.instance_id,
+                    "status": status,
+                    "error_code": exc.code,
+                },
+            )
             return False
         except RegistryUnavailableError as exc:
             self._last_error = str(exc)
-            warning(f"RegistryReporter registration unavailable: {exc}")
+            self._failures["unavailable"] += 1
+            log_with_context(
+                "WARNING",
+                "registry registration unavailable",
+                {
+                    "instance_id": self.instance_id,
+                    "status": status,
+                    "error_code": exc.code,
+                },
+            )
             return False
         except Exception as exc:
             self._last_error = str(exc)
-            warning(f"RegistryReporter report failed: {exc}")
+            self._failures["error"] += 1
+            log_with_context(
+                "WARNING",
+                "registry report failed",
+                {
+                    "instance_id": self.instance_id,
+                    "status": status,
+                    "error_type": type(exc).__name__,
+                },
+            )
             return False
+        now = float(self._clock())
         self._reports += 1
-        if status != "active":
-            info(f"RegistryReporter reported status={status}")
+        self._last_success_at = now
+        if status == "active":
+            self._last_heartbeat_at = now
+        previous = self._last_reported_status
+        self._last_reported_status = status
+        if status != "active" or previous != "active":
+            log_with_context(
+                "INFO",
+                "registry status reported",
+                {
+                    "instance_id": self.instance_id,
+                    "status": status,
+                    "reports": self._reports,
+                },
+            )
         return True

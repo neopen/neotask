@@ -21,7 +21,11 @@ from neotask.common.exceptions import (
     IdempotencyConflictError,
     TaskAlreadyExistsError,
 )
-from neotask.common.logger import debug, error, info, warning
+from neotask.common.logger import (
+    error,
+    log_with_context,
+    warning,
+)
 from neotask.contracts.helpenx import HELPENX_META_KEY
 from neotask.flow import protocol
 from neotask.flow.config import InboundConfig
@@ -32,6 +36,7 @@ from neotask.flow.inbound.mapping import (
     decode_message_body,
     validate_envelope,
 )
+from neotask.flow.metrics import LatencyMeter
 from neotask.flow.models import SourceMessage
 from neotask.models.task import TaskStatus
 
@@ -90,7 +95,15 @@ class TaskConsumer:
             "submitted": 0,
             "rejected": 0,
             "controls": 0,
+            "deduplicated": 0,
+            "receive_errors": 0,
+            "persist_errors": 0,
         }
+        self._dead_letter_by_reason: dict[str, int] = {}
+        self._rejected_by_code: dict[str, int] = {}
+        self._control_rejections_by_code: dict[str, int] = {}
+        self._persist_latency = LatencyMeter()
+        self._ack_latency = LatencyMeter()
 
     @property
     def running(self) -> bool:
@@ -99,6 +112,22 @@ class TaskConsumer:
     @property
     def stats(self) -> dict[str, int]:
         return dict(self._stats)
+
+    def metrics_snapshot(self, now: float | None = None) -> dict[str, Any]:
+        stats = dict(self._stats)
+        unacked = max(
+            0, stats["received"] - stats["acked"] - stats["dead_lettered"]
+        )
+        return {
+            "running": self._running,
+            "stats": stats,
+            "unacked": unacked,
+            "dead_letter_by_reason": dict(self._dead_letter_by_reason),
+            "rejected_by_code": dict(self._rejected_by_code),
+            "control_rejections_by_code": dict(self._control_rejections_by_code),
+            "persist_latency": self._persist_latency.snapshot(),
+            "ack_latency": self._ack_latency.snapshot(),
+        }
 
     async def on_start(self) -> None:
         if self._running:
@@ -137,7 +166,15 @@ class TaskConsumer:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                warning(f"TaskConsumer receive failed: {exc}")
+                self._stats["receive_errors"] += 1
+                log_with_context(
+                    "WARNING",
+                    "inbound receive failed",
+                    {
+                        "worker_instance_id": self.worker_instance_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
                 await asyncio.sleep(max(self._idle_delay, 0.2))
                 continue
             if not messages:
@@ -192,11 +229,13 @@ class TaskConsumer:
         delivery_count: int,
     ) -> bool:
         message_type = str(envelope.get("message_type"))
+        message_id = str(envelope.get("message_id") or message.delivery_id)
         if envelope.get("payload_error"):
             await self._dead_letter(
                 message,
                 InboundErrorCode.SCHEMA_INVALID,
                 str(envelope["payload_error"]),
+                context={"message_id": message_id},
             )
             return False
         payload = envelope.get("payload")
@@ -205,18 +244,26 @@ class TaskConsumer:
                 message,
                 InboundErrorCode.SCHEMA_INVALID,
                 "NeoFlow envelope payload must be a JSON object",
+                context={"message_id": message_id},
             )
             return False
         if message_type == protocol.TYPE_EXECUTION_ASSIGN:
-            return await self._handle_assignment(message, payload, delivery_count)
-        return await self._handle_control(message, message_type, payload, delivery_count)
+            return await self._handle_assignment(
+                message, payload, delivery_count, message_id=message_id
+            )
+        return await self._handle_control(
+            message, message_type, payload, delivery_count, message_id=message_id
+        )
 
     async def _handle_assignment(
         self,
         message: SourceMessage,
         payload: Mapping[str, Any],
         delivery_count: int,
+        *,
+        message_id: str = "",
     ) -> bool:
+        effective_message_id = message_id or message.delivery_id
         try:
             dispatch = protocol.parse_assignment_dispatch(
                 payload,
@@ -228,49 +275,129 @@ class TaskConsumer:
             )
         except protocol.AssignmentError as exc:
             await self._reject_assignment(payload, exc.rejection_code, str(exc))
-            await self._dead_letter(message, exc.rejection_code, str(exc))
+            await self._dead_letter(
+                message,
+                exc.rejection_code,
+                str(exc),
+                context={"message_id": effective_message_id},
+            )
             return False
 
         try:
             kwargs = dispatch.submit_kwargs()
         except protocol.AssignmentError as exc:
             await self._reject_assignment(payload, exc.rejection_code, str(exc))
-            await self._dead_letter(message, exc.rejection_code, str(exc))
+            await self._dead_letter(
+                message,
+                exc.rejection_code,
+                str(exc),
+                context={
+                    "message_id": effective_message_id,
+                    "task_id": dispatch.task_id,
+                    "assignment_id": dispatch.assignment_id,
+                    "execution_id": dispatch.execution_id,
+                },
+            )
             return False
 
+        existing_task = await self._get_task(dispatch.task_id)
+        persist_start = time.perf_counter()
         try:
             await self._pool.submit_async(**kwargs)
         except TaskAlreadyExistsError:
+            persist_ms = (time.perf_counter() - persist_start) * 1000.0
+            self._persist_latency.record_ms(persist_ms)
+            self._stats["deduplicated"] += 1
             await self._publish_assignment_ack(dispatch, "ACCEPTED")
+            log_with_context(
+                "INFO",
+                "inbound assignment duplicate",
+                {
+                    "message_id": effective_message_id,
+                    "task_id": dispatch.task_id,
+                    "assignment_id": dispatch.assignment_id,
+                    "execution_id": dispatch.execution_id,
+                    "worker_instance_id": self.worker_instance_id,
+                    "persist_ms": round(persist_ms, 3),
+                },
+            )
             await self._ack(message)
             return True
         except IdempotencyConflictError as exc:
+            persist_ms = (time.perf_counter() - persist_start) * 1000.0
+            self._persist_latency.record_ms(persist_ms)
+            self._stats["persist_errors"] += 1
             await self._reject_assignment(payload, InboundErrorCode.IDEMPOTENCY_CONFLICT, str(exc))
-            await self._dead_letter(message, InboundErrorCode.IDEMPOTENCY_CONFLICT, str(exc))
+            await self._dead_letter(
+                message,
+                InboundErrorCode.IDEMPOTENCY_CONFLICT,
+                str(exc),
+                context={
+                    "message_id": effective_message_id,
+                    "task_id": dispatch.task_id,
+                    "assignment_id": dispatch.assignment_id,
+                    "execution_id": dispatch.execution_id,
+                },
+            )
             return False
         except Exception as exc:
+            persist_ms = (time.perf_counter() - persist_start) * 1000.0
+            self._persist_latency.record_ms(persist_ms)
+            self._stats["persist_errors"] += 1
             disposition = classify_submit_exception(exc)
             if not disposition.retryable:
                 code = disposition.error_code or protocol.REJECT_INVALID_TASK
                 await self._reject_assignment(payload, code, str(exc))
                 if disposition.dead_letter:
-                    await self._dead_letter(message, code, str(exc))
+                    await self._dead_letter(
+                        message,
+                        code,
+                        str(exc),
+                        context={
+                            "message_id": effective_message_id,
+                            "task_id": dispatch.task_id,
+                            "assignment_id": dispatch.assignment_id,
+                            "execution_id": dispatch.execution_id,
+                        },
+                    )
                 else:
                     await self._ack(message)
                 return False
             if delivery_count >= self._config.control_retry_max_attempts:
                 await self._reject_assignment(payload, protocol.REJECT_CAPACITY_EXCEEDED, str(exc))
-                await self._dead_letter(message, InboundErrorCode.INBOUND_RETRY_EXHAUSTED, str(exc))
+                await self._dead_letter(
+                    message,
+                    InboundErrorCode.INBOUND_RETRY_EXHAUSTED,
+                    str(exc),
+                    context={
+                        "message_id": effective_message_id,
+                        "task_id": dispatch.task_id,
+                        "assignment_id": dispatch.assignment_id,
+                        "execution_id": dispatch.execution_id,
+                    },
+                )
                 return False
             await self._retry_message(message, delivery_count)
             return False
 
-        self._stats["submitted"] += 1
+        persist_ms = (time.perf_counter() - persist_start) * 1000.0
+        self._persist_latency.record_ms(persist_ms)
+        log_context = {
+            "message_id": effective_message_id,
+            "task_id": dispatch.task_id,
+            "assignment_id": dispatch.assignment_id,
+            "execution_id": dispatch.execution_id,
+            "worker_instance_id": self.worker_instance_id,
+            "delivery_count": delivery_count,
+            "persist_ms": round(persist_ms, 3),
+        }
+        if existing_task is not None:
+            self._stats["deduplicated"] += 1
+            log_with_context("INFO", "inbound assignment duplicate", log_context)
+        else:
+            self._stats["submitted"] += 1
+            log_with_context("INFO", "inbound assignment accepted", log_context)
         await self._publish_assignment_ack(dispatch, "ACCEPTED")
-        info(
-            f"accepted assignment {dispatch.assignment_id} "
-            f"execution={dispatch.execution_id} task={dispatch.task_id}"
-        )
         await self._ack(message)
         return True
 
@@ -302,6 +429,9 @@ class TaskConsumer:
             or not worker_instance_id
         ):
             return
+        self._rejected_by_code[rejection_code] = (
+            self._rejected_by_code.get(rejection_code, 0) + 1
+        )
         publisher = getattr(self._source, "publish_assignment_rejection", None)
         if not callable(publisher):
             return
@@ -335,7 +465,10 @@ class TaskConsumer:
         message_type: str,
         payload: Mapping[str, Any],
         delivery_count: int,
+        *,
+        message_id: str = "",
     ) -> bool:
+        effective_message_id = message_id or message.delivery_id
         control_id = payload.get("control_id")
         command_type = payload.get("command_type")
         target = payload.get("target")
@@ -349,6 +482,7 @@ class TaskConsumer:
                 message,
                 InboundErrorCode.SCHEMA_INVALID,
                 "control request requires control_id/command_type/target",
+                context={"message_id": effective_message_id},
             )
             return False
         subject_type = str(target.get("subject_type") or "EXECUTION")
@@ -358,6 +492,7 @@ class TaskConsumer:
                 message,
                 InboundErrorCode.SCHEMA_INVALID,
                 "control request target.subject_id is required",
+                context={"message_id": effective_message_id, "control_id": control_id},
             )
             return False
 
@@ -380,6 +515,10 @@ class TaskConsumer:
                     message,
                     InboundErrorCode.SCHEMA_INVALID,
                     "control apply_deadline_at is invalid",
+                    context={
+                        "message_id": effective_message_id,
+                        "control_id": str(control_id),
+                    },
                 )
                 return False
 
@@ -401,6 +540,11 @@ class TaskConsumer:
                 message,
                 InboundErrorCode.SCHEMA_INVALID,
                 "message type and command_type disagree",
+                context={
+                    "message_id": effective_message_id,
+                    "control_id": str(control_id),
+                    "subject_id": subject_id,
+                },
             )
             return False
 
@@ -554,6 +698,19 @@ class TaskConsumer:
             control_id, subject_type, subject_id, "COMPLETED", result_message
         )
         self._stats["controls"] += 1
+        log_with_context(
+            "INFO",
+            "inbound control applied",
+            {
+                "message_id": effective_message_id,
+                "control_id": control_id,
+                "command_type": command_type,
+                "task_id": task_id,
+                "assignment_id": request_assignment,
+                "execution_id": subject_id if subject_type == "EXECUTION" else "",
+                "worker_instance_id": self.worker_instance_id,
+            },
+        )
         await self._ack(message)
         return True
 
@@ -581,6 +738,21 @@ class TaskConsumer:
         rejection_code: str | None = None,
         rejection_message: str | None = None,
     ) -> None:
+        if not accepted and rejection_code:
+            self._control_rejections_by_code[rejection_code] = (
+                self._control_rejections_by_code.get(rejection_code, 0) + 1
+            )
+            log_with_context(
+                "WARNING",
+                "inbound control rejected",
+                {
+                    "control_id": control_id,
+                    "subject_type": subject_type,
+                    "subject_id": subject_id,
+                    "rejection_code": rejection_code,
+                    "worker_instance_id": self.worker_instance_id,
+                },
+            )
         publisher = getattr(self._source, "publish_control_ack", None)
         if not callable(publisher):
             return
@@ -639,21 +811,62 @@ class TaskConsumer:
         document: Mapping[str, Any],
         delivery_count: int,
     ) -> bool:
+        message_id = message.delivery_id
         try:
             envelope = validate_envelope(document)
+            message_id = envelope.message_id
             if envelope.message_type == "task.submit":
                 kwargs = build_submit_kwargs(
                     envelope.task or {}, idempotency_key=envelope.idempotency_key
                 )
-                await self._pool.submit_async(**kwargs)
+                persist_start = time.perf_counter()
+                try:
+                    await self._pool.submit_async(**kwargs)
+                except TaskAlreadyExistsError:
+                    persist_ms = (time.perf_counter() - persist_start) * 1000.0
+                    self._persist_latency.record_ms(persist_ms)
+                    self._stats["deduplicated"] += 1
+                    log_with_context(
+                        "INFO",
+                        "inbound task duplicate",
+                        {
+                            "message_id": message_id,
+                            "task_id": kwargs.get("task_id") or "",
+                            "worker_instance_id": self.worker_instance_id,
+                            "persist_ms": round(persist_ms, 3),
+                        },
+                    )
+                    await self._ack(message)
+                    return True
+                persist_ms = (time.perf_counter() - persist_start) * 1000.0
+                self._persist_latency.record_ms(persist_ms)
                 self._stats["submitted"] += 1
+                log_with_context(
+                    "INFO",
+                    "inbound task accepted",
+                    {
+                        "message_id": message_id,
+                        "task_id": kwargs.get("task_id") or "",
+                        "worker_instance_id": self.worker_instance_id,
+                        "persist_ms": round(persist_ms, 3),
+                    },
+                )
                 await self._ack(message)
                 return True
             control = envelope.control or {}
             if envelope.message_type == "control.cancel":
                 task_id = str(control["task_id"])
                 cancelled = await self._pool.cancel_async(task_id)
-                debug(f"generic cancel {task_id}: {cancelled}")
+                log_with_context(
+                    "INFO",
+                    "inbound generic control applied",
+                    {
+                        "message_id": message_id,
+                        "task_id": task_id,
+                        "command_type": "cancel",
+                        "cancelled": bool(cancelled),
+                    },
+                )
                 await self._ack(message)
                 return True
             if envelope.message_type == "control.pause":
@@ -662,6 +875,15 @@ class TaskConsumer:
                     await self._pool.pause_task_async(control_task_id)
                 else:
                     await self._pool.pause_async()
+                log_with_context(
+                    "INFO",
+                    "inbound generic control applied",
+                    {
+                        "message_id": message_id,
+                        "task_id": control_task_id if isinstance(control_task_id, str) else "",
+                        "command_type": "pause",
+                    },
+                )
                 await self._ack(message)
                 return True
             if envelope.message_type == "control.resume":
@@ -670,9 +892,24 @@ class TaskConsumer:
                     await self._pool.resume_task_async(control_task_id)
                 else:
                     await self._pool.resume_async()
+                log_with_context(
+                    "INFO",
+                    "inbound generic control applied",
+                    {
+                        "message_id": message_id,
+                        "task_id": control_task_id if isinstance(control_task_id, str) else "",
+                        "command_type": "resume",
+                    },
+                )
                 await self._ack(message)
                 return True
         except Exception as exc:
+            if isinstance(exc, TaskAlreadyExistsError):
+                self._stats["deduplicated"] += 1
+                await self._ack(message)
+                return True
+            if isinstance(exc, IdempotencyConflictError):
+                self._stats["persist_errors"] += 1
             disposition = classify_submit_exception(exc)
             if disposition.retryable:
                 if delivery_count >= self._config.control_retry_max_attempts:
@@ -680,14 +917,28 @@ class TaskConsumer:
                         message,
                         InboundErrorCode.INBOUND_RETRY_EXHAUSTED,
                         str(exc),
+                        context={"message_id": message_id},
                     )
                     return False
                 await self._retry_message(message, delivery_count)
                 return False
             if disposition.dead_letter:
                 await self._dead_letter(
-                    message, disposition.error_code or InboundErrorCode.SCHEMA_INVALID, str(exc)
+                    message,
+                    disposition.error_code or InboundErrorCode.SCHEMA_INVALID,
+                    str(exc),
+                    context={"message_id": message_id},
                 )
+            elif disposition.audit:
+                log_with_context(
+                    "WARNING",
+                    "inbound generic message rejected",
+                    {
+                        "message_id": message_id,
+                        "error_code": disposition.error_code or "",
+                    },
+                )
+                await self._ack(message)
             else:
                 await self._ack(message)
             return False
@@ -698,7 +949,9 @@ class TaskConsumer:
     # 传输处置
     # ------------------------------------------------------------------
     async def _ack(self, message: SourceMessage) -> None:
+        started = time.perf_counter()
         await self._source.ack(message)
+        self._ack_latency.record_ms((time.perf_counter() - started) * 1000.0)
         self._stats["acked"] += 1
 
     async def _retry_message(
@@ -717,9 +970,27 @@ class TaskConsumer:
         message: SourceMessage,
         error_code: str,
         detail: str,
+        *,
+        context: Mapping[str, Any] | None = None,
     ) -> None:
         await self._source.dead_letter(message, error_code=error_code, detail=detail)
         self._stats["dead_lettered"] += 1
+        self._dead_letter_by_reason[error_code] = (
+            self._dead_letter_by_reason.get(error_code, 0) + 1
+        )
+        log_context: dict[str, Any] = {
+            "message_id": message.delivery_id,
+            "error_code": error_code,
+        }
+        if context:
+            log_context.update(
+                {
+                    key: value
+                    for key, value in context.items()
+                    if value is not None and value != ""
+                }
+            )
+        log_with_context("WARNING", "inbound message dead-lettered", log_context)
 
     # 兼容 PoolComponent 命名 ------------------------------------------------
     async def start(self) -> None:

@@ -366,7 +366,7 @@ class LoopBoundSQLiteConnection:
                     cursor = await conn.executemany(sql, parameters)
                     await cursor.close()
                     await conn.commit()
-                except Exception:
+                except BaseException:
                     await conn.rollback()
                     raise
 
@@ -401,7 +401,7 @@ class LoopBoundSQLiteConnection:
                         cursor = await conn.execute(sql, parameters)
                         await cursor.close()
                     await conn.commit()
-                except Exception:
+                except BaseException:
                     await conn.rollback()
                     raise
 
@@ -430,7 +430,7 @@ class LoopBoundSQLiteConnection:
                     result = await factory(conn)
                     await conn.commit()
                     return result
-                except Exception:
+                except BaseException:
                     await conn.rollback()
                     raise
 

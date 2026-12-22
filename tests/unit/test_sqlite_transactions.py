@@ -117,5 +117,26 @@ async def test_statements_transaction_no_deadlock_within_timeout(conn):
             ),
             timeout=5,
         )
-
     assert await _scalar(conn, "SELECT v FROM kv WHERE k = 'counter'") == 20
+
+
+async def test_run_transaction_rolls_back_on_cancellation(conn):
+    """事务被取消时同样回滚，不遗留嵌套事务状态"""
+    started = asyncio.Event()
+
+    async def factory(db):
+        await db.execute("INSERT INTO log (note) VALUES (?)", ("cancelled",))
+        started.set()
+        await asyncio.sleep(10)
+
+    task = asyncio.create_task(conn.run_transaction(factory))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await _scalar(conn, "SELECT COUNT(*) FROM log") == 0
+    await conn.run_transaction(
+        lambda db: db.execute("INSERT INTO log (note) VALUES (?)", ("after",))
+    )
+    assert await _scalar(conn, "SELECT COUNT(*) FROM log") == 1

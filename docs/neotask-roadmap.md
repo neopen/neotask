@@ -59,7 +59,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已发布（2026-12-18），见 v1.12 计划 |
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
-| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 开发中：C1–C5 核心运行组件、Redis Streams 三端口、执行协调主动端口（Lease/Checkpoint/Inventory）与任务级暂停/恢复已实现（2026-12-22）；HTTPS webhook、真实 NeoFlow 主动端口联调与 C6 收口待续 |
+| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 待发布：C1–C6 已实现（四端口、Redis Streams 与 HTTPS Webhook 适配器、多目标出站、任务级暂停/恢复、指标/结构化日志、混沌/性能/示例/升级指南，2026-12-22）；真实 NeoFlow 0.3 联调通过（成功/取消/Lease/Checkpoint/Inventory/pause-resume，5 例） |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
 > 见第七点七 / 七点八节。
@@ -1151,12 +1151,16 @@ gVisor、Firecracker 或云端沙箱 SDK。
 
 ## 八、v2.0.0 — NeoFlow 执行面接入（DAG）
 
-**状态**：开发中（2026-12-21）：前置条件已收口并完成核心纵向闭环 —— C1 端口/配置/核心钩子已交付；
-C2 出站 `EventReporter` + Delivery State（Memory/SQLite/Redis）、C3 `TaskConsumer` + Redis Stream 入站、
-C4 取消控制回执、C5 `RegistryReporter` + Shared Contracts 0.4.0 注册/心跳均已实现。已在真实 NeoFlow 0.3
-（Postgres + Redis Streams + SQLite 执行面）上验证注册 → 心跳 → 派发 → 确认 → 执行 → 结果闭环，以及
-`execution.cancel` → 本地取消 → ACK/COMPLETED 回执，详见 [联调说明](./neotask-v2.0-neoflow-integration.md)。
-待续：HTTPS webhook 出站（D3）、Lease 续期/Checkpoint/Inventory 主动端口、C6 指标/混沌/性能与文档收口。
+**状态**：开发中（2026-12-22）：C1–C6 已实现 —— C1 端口/配置/核心钩子；C2 出站 `EventReporter` + Delivery State
+（Memory/SQLite/Redis）、多目标 `extra_outbounds` 与标准库 HTTPS Webhook（TLS/SSRF/凭证保护）；C3 `TaskConsumer` +
+Redis Stream 入站；C4 取消/暂停/恢复控制（任务级 `PAUSED` 与检查点续跑）；C5 `RegistryReporter` 与
+Shared Contracts 0.4.0 注册/心跳；C4.5 执行协调主动端口（Lease 续期 / Checkpoint / Inventory）；C6 指标/Prometheus
+渲染/结构化日志、混合传输与降级示例、混沌/性能测试、文档与升级指南。已在真实 NeoFlow 0.3
+（Postgres + Redis Streams + SQLite 执行面）上验证注册 → 心跳 → 派发 → 确认 → 执行 → 结果闭环、
+`execution.cancel` → 本地取消 → ACK/COMPLETED 回执、Checkpoint/Inventory 上报被消费确认、Lease 续期往返，
+以及任务级 pause → `PAUSED` → resume 从检查点续跑成功（5 例通过），详见
+[联调说明](./neotask-v2.0-neoflow-integration.md)。升级与安全说明见
+[v2.0 升级指南](./neotask-v2.0-upgrade-guide.md)。
 
 **目标**：让 NeoTask 作为执行面被 NeoFlow 驱动，同时不改变 1.x 公开结构与使用方式。
 

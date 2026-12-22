@@ -68,6 +68,7 @@
 - **Event Inspection** *(v1.6)* - Read-only event APIs (`/api/events`, SSE stream), a `neotask events` CLI, and an `event_store` section in `get_metrics()`
 - **Agent Embedding** *(v1.10)* - `current_task()` execution context, display-oriented `snapshot()`, progress substeps, `rate_limit_key` alias, dead-letter UI, and read-only `cluster status`
 - **Task Dependency & Execution Policies** *(v1.11)* - single-parent `depends_on` / `submit_chain`, deterministic release and failure propagation, `RetryPolicy` backoff, `explain_task()`, and PENDING `update_priority()`
+- **NeoFlow Execution Plane Integration** *(v2.0, optional `neotask[flow]`)* - task inbound, EventStore-driven outbound, instance registry, active execution coordination (lease renewal / checkpoint / inventory), task-level pause/resume, HTTPS webhook (certificate/hostname verification and SSRF protection), per-target isolation, Prometheus metrics and structured logs; zero extra overhead for 1.x when not attached
 
 
 
@@ -296,9 +297,12 @@ timeline
 
     section v2.0
         NeoFlow Execution Plane: Task Source / Consumer (pull)
-                                          : Event & State Reporting (EventSink)
+                                          : Event Reporting (EventSink / EventReporter + Delivery State)
+                                          : HTTPS Webhook Outbound / Registry & Multi-Target Isolation
                                           : Instance Registry: Capability & Resource
-                                          : Control Message Handling
+                                          : Execution Coordination (Lease / Checkpoint / Inventory)
+                                          : Task-level Pause/Resume & Control Messages
+                                          : Prometheus Metrics & Structured Logs
 
 
     section sandbox 1.0
@@ -321,7 +325,7 @@ timeline
 
 ### Installation
 
-**Requirements**: Python ≥ 3.10. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis (`neotask[redis]`), psutil (`neotask[monitor]`), the single-node operations panel (`neotask[ui]`), and the Prometheus exporter (`neotask[metrics]`) are optional extras.
+**Requirements**: Python ≥ 3.10. The base package depends on `aiosqlite` (SQLite storage) and `croniter` (Cron expressions); Redis (`neotask[redis]`), psutil (`neotask[monitor]`), the single-node operations panel (`neotask[ui]`), the Prometheus exporter (`neotask[metrics]`), and the optional NeoFlow execution-plane integration (`neotask[flow]`; declares the Redis adapter dependency, webhook uses stdlib only) are optional extras.
 
 ```sh
 # Basic installation
@@ -329,6 +333,9 @@ pip install neotask
 
 # With Redis distributed support
 pip install neotask[redis]
+
+# NeoFlow execution-plane integration (v2.0 optional subpackage)
+pip install "neotask[flow]"
 
 # Full installation
 pip install neotask[full]
@@ -544,6 +551,36 @@ async for view in pool.iter_results_async(ids, timeout=30):  # async generator
 - **Retry classification (C3 implemented)**: raising `NonRetryableError` from a handler finalizes the task as `FAILED` (`error_info.code="NON_RETRYABLE_ERROR"`, `retryable=false`, `failure_reason=null`) with no retry, no dead letter and unchanged `retry_count`. `neotask.report_failure(reason, detail="", *, retryable=False)` keeps its default behavior; `retryable=True` enters the existing auto-retry/backoff chain with `error_info.code="BUSINESS_FAILURE"` / `retryable=true` and preserved `failure_reason`, moves to the existing dead letter on exhaustion, and clears `failure_reason` on a successful retry. `pool.report_failure[_async]` remains direct-failure only (no `retryable` parameter, since the parent process cannot guarantee executor state or lock semantics). `explain_task` adds a deterministic `NON_RETRYABLE_ERROR` suggestion and the HelpenX contract maps it to `PERMANENT / retryable=false`.
 - **Agent practices (C4 implemented)**: `docs/agent-embedding.md` §15 covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
+
+### NeoFlow Execution Plane Integration (v2.0, optional)
+
+v2.0 exposes the optional `neotask.flow` subpackage for NeoFlow control-plane integration: inbound `TaskSource/TaskConsumer`, outbound `EventSink/EventReporter` (EventStore + Delivery State), `InstanceRegistry`, active execution coordination `ExecutionChannel/ExecutionReporter` (lease renewal, checkpoint/inventory reporting) and task-level `PAUSED` pause/resume. Ports can use different transports: Redis Streams (`NeoFlowAdapter`), stdlib HTTPS webhooks (`WebhookEventSink` / `WebhookInstanceRegistry` with certificate/hostname verification, SSRF protection, and credentials kept out of payloads), or custom implementations. Outbound supports multiple isolated targets through `FlowConfig.extra_outbounds`.
+
+```python
+from neotask import TaskPool, TaskPoolConfig
+from neotask.flow import FlowConfig, FlowIntegration, OutboundConfig, InboundConfig
+from neotask.flow.adapters import WebhookEventSink
+
+pool = TaskPool(
+    executor=handler,
+    config=TaskPoolConfig.production("sqlite", sqlite_path="data/tasks.db", durable_events=True),
+)
+FlowIntegration.attach(
+    pool,
+    FlowConfig(
+        inbound=InboundConfig(source=my_task_source),
+        outbound=OutboundConfig(
+            sink=WebhookEventSink(url="https://events.example.com/neotask"),
+            target_id="webhook-primary",
+        ),
+    ),
+)
+pool.start()
+```
+
+- Inspect per-port metrics with `await integration.collect_metrics()` and Prometheus text with `await integration.render_metrics()`; structured logs carry `task_id` / `message_id` / `event_id` / `target_id` / `instance_id`.
+- A single failing port does not block local execution or other ports; see `examples/40_flow_mixed_transport.py` and `examples/41_flow_port_resilience.py`.
+- 1.x users need no upgrade: when `FlowIntegration` is not attached, `neotask.flow` is not imported and no extra components, loops, or connections are created. See the [v2.0 upgrade guide](docs/neotask-v2.0-upgrade-guide.md), [NeoFlow integration notes](docs/neotask-v2.0-neoflow-integration.md), and [execution contract §12](docs/neotask-execution-contract.md).
 
 ### Reliable Durable Events (v1.6, opt-in)
 

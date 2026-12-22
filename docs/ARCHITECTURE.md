@@ -322,6 +322,23 @@ NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；宿主应用自
 
 边界：单父、线性、同存储；单机多进程（共享 Redis）释放与传播通过存储自然生效，不保证跨主机；Memory 仅进程内，SQLite 单写入者。阻塞子任务在统计中仍计入 `PENDING`，业务/运维应结合 `explain_task()["dependency"]["blocked"]` 或 Web 详情判断。延迟、周期与批量入口不接受依赖或 `retry_policy`；完整 DAG / 多父扇入 / 跨节点依赖归 2.0 / NeoFlow。
 
+### NeoFlow 执行面接入（v2.0，可选）
+
+v2.0 能力全部位于可选子包 `neotask.flow`，通过 `FlowIntegration.attach(pool_or_scheduler, FlowConfig(...))` 在 `start()` 前显式装配；未 attach 时不导入子包、不创建组件/循环/连接，1.x 路径零额外开销。
+
+| 组件 | 端口 | 职责 |
+| :--- | :--- | :--- |
+| `TaskConsumer`（`flow/inbound/consumer.py`） | `TaskSource` | 消费授权派发与控制消息；先持久化任务/入队再 ACK；查重/幂等冲突/容量退避/拒绝与死信分类；任务级 `PAUSED` 暂停/恢复 |
+| `EventReporter`（`flow/outbound/reporter.py`） | `EventSink` + `EventSource` | 从 EventStore/额外来源扫描事件，按目标 Delivery State 至少一次转发；租约过期回收、退避、死信与重放；`FlowConfig.extra_outbounds` 多目标隔离 |
+| `RegistryReporter`（`flow/registry.py`） | `InstanceRegistry` | 启动注册 + 周期心跳 + `draining/stopped` 收尾，上报能力与资源快照 |
+| `ExecutionReporter`（`flow/execution.py`） | `ExecutionChannel` | Lease 续期、Checkpoint 上报、Inventory 上报与定向响应处理 |
+| 传输适配器 | — | `flow/adapters/redis_stream.py`（NeoFlow Redis Streams）、`flow/adapters/webhook.py`（标准库 HTTPS Webhook：TLS 校验、防 SSRF、禁止重定向、凭证仅请求头） |
+| 可观测性 | — | 各组件 `metrics_snapshot()`；`FlowIntegration.collect_metrics()` / `render_metrics()`；`flow/metrics.py` Prometheus 渲染；结构化日志 `log_with_context` |
+
+- 端口彼此独立、可混用不同传输；单端口故障不影响本地执行与其他端口（`tests/integration/test_flow_resilience.py`）。
+- 出站/注册凭证不入载荷与日志；错误按契约 §12.3/§12.4 分类；Webhook 默认仅 HTTPS、校验证书/主机名、阻断私网/回环/保留地址并可固定已校验 IP。
+- 升级、混合传输配置、回退与边界见 [v2.0 升级指南](./neotask-v2.0-upgrade-guide.md) 与 [NeoFlow 联调说明](./neotask-v2.0-neoflow-integration.md)。
+
 ## 快速上手
 
 ### 安装
@@ -334,6 +351,9 @@ pip install neotask
 
 # 带 Redis 分布式支持
 pip install neotask[redis]
+
+# NeoFlow 执行面接入（v2.0 可选子包）
+pip install "neotask[flow]"
 
 # 完整安装
 pip install neotask[full]
@@ -782,8 +802,10 @@ timeline
         已交付 : 任务入站（TaskSource / TaskConsumer）
                : 事件与状态上报（EventSink / EventReporter）
                : 实例注册与能力/资源上报（InstanceRegistry）
-               : 控制消息处理（取消 + 拒绝对齐）
-        待续   : HTTPS webhook / C6 指标与混沌
+               : 控制消息处理（取消 / 任务级暂停恢复）
+               : 执行协调主动端口（Lease / Checkpoint / Inventory）
+               : HTTPS Webhook 出站/注册与多目标隔离
+               : 指标/Prometheus 与结构化日志
 ```
 
 ### 能力矩阵
@@ -808,7 +830,7 @@ timeline
 | 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`worker/pool.py`、`core/explain.py` |
 | 重试分类 `NonRetryableError` / `report_failure(..., retryable=True)` | ✅ 已交付（v1.13 C3） | `common/exceptions.py`、`core/failure.py`、`worker/pool.py`、`core/explain.py`、`contracts/helpenx.py` |
 | 智能体实践文档 / 示例 37–39 | ✅ 已交付（v1.13 C4，不改核心） | `docs/agent-embedding.md`、`examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py` |
-| NeoFlow 执行面接入（Redis Streams 三端口 + 执行协调主动端口 + Delivery State） | 🚧 进行中（v2.0，核心闭环已联调，Lease/Checkpoint/Inventory 与任务级暂停恢复已实现） | `flow/integration.py`、`flow/inbound/consumer.py`、`flow/outbound/reporter.py`、`flow/registry.py`、`flow/execution.py`、`flow/adapters/redis_stream.py`、`flow/storage/` |
+| NeoFlow 执行面接入（Redis Streams + HTTPS Webhook + 执行协调主动端口 + 多目标 + 指标） | 🚧 待发布（v2.0，C1–C6 已实现；真实 NeoFlow 0.3 联调 5 例通过） | `flow/integration.py`、`flow/inbound/consumer.py`、`flow/outbound/reporter.py`、`flow/registry.py`、`flow/execution.py`、`flow/adapters/redis_stream.py`、`flow/adapters/webhook.py`、`flow/metrics.py`、`flow/storage/` |
 
 ------
 

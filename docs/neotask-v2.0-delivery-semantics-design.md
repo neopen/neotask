@@ -562,6 +562,12 @@ PENDING → INFLIGHT → ACKED
 日志要求：结构化、带 `task_id` / `message_id` / `event_id` / `target_id` / `instance_id`；
 不记录凭证与宿主路径；同一错误降噪，避免重试风暴刷屏。
 
+实现落点（2026-12-22）：`flow/metrics.py`（`LatencyMeter` + Prometheus 渲染）与
+`FlowIntegration.collect_metrics()` / `render_metrics()`；各组件 `metrics_snapshot()` 暴露上表指标
+（含入站 persist/ack 延迟、按原因拒绝/死信、出站每目标状态与 lag、注册心跳/资源年龄与能力变更、
+执行协调活动/过期租约 gauge）。结构化日志统一使用 `neotask.common.logger.log_with_context`，
+出站按批次告警、死信单次告警。
+
 ---
 
 ## 十、兼容与版本
@@ -587,6 +593,13 @@ PENDING → INFLIGHT → ACKED
 - Redis Stream 入站：正常消费、重复投递、ACK 前崩溃、长任务不占消息租约。
 - 共享 Redis 多进程：唯一键、任务锁 + fence、旧执行者终态拒绝。
 - HTTPS 出站：2xx / 4xx / 5xx / 超时 / 证书失败 / 重复事件。
+- 混沌与降级：提交前/后与发布/ACK 崩溃窗口、Broker 断连、单端口故障降级矩阵。
+- 性能：未启用 2.0 时零导入/零组件；入站积压与出站批量排空。
+
+实现落点：`tests/unit/test_flow_webhook_adapter.py`（HTTPS 状态/超时/TLS/SSRF/凭证）、
+`tests/unit/test_flow_observability.py`、`tests/integration/test_flow_resilience.py`（混沌与四端口降级）、
+`tests/integration/test_flow_performance.py`、`tests/integration/test_flow_neoflow_e2e.py`、
+`tests/integration/test_flow_redis_delivery.py`。
 - 注册：注册失败重试、心跳过期、能力变更、资源快照过期。
 - 混合传输：入站 MQ + 出站 HTTPS + 注册 HTTP，单端口故障不影响其他端口。
 

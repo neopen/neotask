@@ -55,6 +55,7 @@
 - **事件巡检** *(v1.6)* - 只读事件接口（`/api/events`、SSE 流）、`neotask events` 命令，以及 `get_metrics()` 的 `event_store` 段
 - **智能体嵌入** *(v1.10)* - `current_task()` 执行上下文、`snapshot()` 展示快照、进度子步骤、`rate_limit_key` 别名、事件死信 UI 与只读 `cluster status`
 - **任务依赖与执行策略** *(v1.11)* - 单父 `depends_on` / `submit_chain`、确定性释放与失败传播、`RetryPolicy` 退避、`explain_task()` 与 PENDING 优先级调整
+- **NeoFlow 执行面接入** *(v2.0，可选 `neotask[flow]`)* - 任务入站、EventStore 驱动出站、实例注册与执行协调主动端口（Lease 续期 / Checkpoint / Inventory）、任务级暂停恢复、HTTPS Webhook（证书/主机名校验与防 SSRF）、多目标隔离、Prometheus 指标与结构化日志；未启用时 1.x 零额外开销
 
 ------
 
@@ -278,9 +279,12 @@ timeline
 
     section v2.0
         NeoFlow执行面接入 : 任务入站（TaskSource / TaskConsumer）
-                                 : 事件与状态上报（EventSink / EventReporter）
+                                 : 事件上报（EventSink / EventReporter + Delivery State）
+                                 : HTTPS Webhook 出站/注册与多目标隔离
                                  : 实例注册与能力/资源上报（InstanceRegistry）
-                                 : 控制消息处理
+                                 : 执行协调主动端口（Lease / Checkpoint / Inventory）
+                                 : 任务级暂停恢复与控制消息
+                                 : Prometheus 指标与结构化日志
 
 
     section sandbox 1.0
@@ -305,7 +309,7 @@ timeline
 
 ### 安装
 
-**环境要求**：Python ≥ 3.10。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis（`neotask[redis]`）、psutil（`neotask[monitor]`）、单节点操作台（`neotask[ui]`）与 Prometheus 导出器（`neotask[metrics]`）等为可选扩展，按需安装。
+**环境要求**：Python ≥ 3.10。基础包依赖 `aiosqlite`（SQLite 存储）与 `croniter`（Cron 表达式）两个库；Redis（`neotask[redis]`）、psutil（`neotask[monitor]`）、单节点操作台（`neotask[ui]`）、Prometheus 导出器（`neotask[metrics]`）与 NeoFlow 执行面接入（`neotask[flow]`，声明 Redis 适配器依赖；Webhook 仅用标准库）等为可选扩展，按需安装。
 
 ```sh
 # 基础安装
@@ -313,6 +317,9 @@ pip install neotask
 
 # 带 Redis 分布式支持
 pip install neotask[redis]
+
+# NeoFlow 执行面接入（v2.0 可选子包）
+pip install "neotask[flow]"
 
 # 完整安装
 pip install neotask[full]
@@ -528,6 +535,36 @@ async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
 - **重试分类（C3 已实现）**：执行体抛 `NonRetryableError` 时直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=null`），不重试、不进死信、`retry_count` 不变；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变，`retryable=True` 时走既有自动重试/退避链路并保留 `error_info.code="BUSINESS_FAILURE"` / `retryable=true` 与 `failure_reason`，重试耗尽后进入既有死信，重试成功清除 `failure_reason`。`pool.report_failure[_async]` 仅支持直接失败（不提供 `retryable` 参数，父进程无法保证执行器状态与锁语义）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
 - **智能体实践（C4 已实现）**：`docs/agent-embedding.md` 第 15 节覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
+
+### NeoFlow 执行面接入（v2.0，可选）
+
+v2.0 通过可选子包 `neotask.flow` 把 NeoTask 接入 NeoFlow 控制面：入站 `TaskSource/TaskConsumer`、出站 `EventSink/EventReporter`（EventStore + Delivery State）、实例注册 `InstanceRegistry`、执行协调 `ExecutionChannel/ExecutionReporter`（Lease 续期、Checkpoint/Inventory 上报）与任务级 `PAUSED` 暂停/恢复。四个端口可以使用不同传输：Redis Streams（`NeoFlowAdapter`）、标准库 HTTPS Webhook（`WebhookEventSink` / `WebhookInstanceRegistry`，TLS 证书与主机名校验、防 SSRF、凭证不入载荷）或自定义端口实现；出站支持 `FlowConfig.extra_outbounds` 多目标独立投递与死信。
+
+```python
+from neotask import TaskPool, TaskPoolConfig
+from neotask.flow import FlowConfig, FlowIntegration, OutboundConfig, InboundConfig
+from neotask.flow.adapters import WebhookEventSink
+
+pool = TaskPool(
+    executor=handler,
+    config=TaskPoolConfig.production("sqlite", sqlite_path="data/tasks.db", durable_events=True),
+)
+FlowIntegration.attach(
+    pool,
+    FlowConfig(
+        inbound=InboundConfig(source=my_task_source),
+        outbound=OutboundConfig(
+            sink=WebhookEventSink(url="https://events.example.com/neotask"),
+            target_id="webhook-primary",
+        ),
+    ),
+)
+pool.start()
+```
+
+- 通过 `await integration.collect_metrics()` / `await integration.render_metrics()` 获取分端口指标与 Prometheus 文本；结构化日志携带 `task_id` / `message_id` / `event_id` / `target_id` / `instance_id`。
+- 单端口故障不影响本地执行与其他端口；混传示例见 `examples/40_flow_mixed_transport.py`，降级示例见 `examples/41_flow_port_resilience.py`。
+- 1.x 用户无需升级：未 `FlowIntegration.attach` 时既不导入 `neotask.flow`，也不创建额外组件、循环或连接。升级、混合传输、安全边界与回退说明见 [v2.0 升级指南](docs/neotask-v2.0-upgrade-guide.md)，联调与契约见 [NeoFlow 联调说明](docs/neotask-v2.0-neoflow-integration.md) 与 [执行契约第 12 节](docs/neotask-execution-contract.md)。
 
 ### 可靠持久化事件（v1.6，默认关闭）
 

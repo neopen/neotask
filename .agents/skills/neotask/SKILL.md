@@ -253,6 +253,7 @@ async def call_model(data):
     return {"ok": True}
 ```
 - 执行器路由与进程内 fan-in 是示例配方（`examples/35_executor_routing.py`、`36_local_fan_in.py`），核心不新增执行器选择字段或核心多父依赖；SQLite 写批处理仅完成剖析，v1.12 未实现。
+- NeoFlow 执行面接入（v2.0，可选 `neotask[flow]`）：`FlowIntegration.attach(pool_or_scheduler, FlowConfig(...))` 在 `start()` 前装配入站 `TaskSource/TaskConsumer`（SQLite/Redis，先持久化再 ACK、查重、控制与任务级 `PAUSED` 暂停/恢复）、出站 `EventSink/EventReporter`（需 `EventStoreConfig(enabled=True)`；按 `(target_id, event_id)` Delivery State 至少一次、退避/死信/重放；`FlowConfig.extra_outbounds` 多目标隔离）、`RegistryReporter` 与 `ExecutionReporter`（Lease 续期/Checkpoint/Inventory）。传输适配器：`flow/adapters/redis_stream.py`（NeoFlowAdapter）、`flow/adapters/webhook.py`（标准库 HTTPS Webhook：TLS 证书/主机名校验、防 SSRF/DNS rebinding、不跟随重定向、凭证仅请求头）。观测：`await integration.collect_metrics()` / `render_metrics()`；示例 `examples/40_flow_mixed_transport.py`、`41_flow_port_resilience.py`；未 attach 时 1.x 零额外开销。升级见 `docs/neotask-v2.0-upgrade-guide.md`。
 
 ### 智能体实践（v1.13 C4 已实现）
 
@@ -261,7 +262,7 @@ async def call_model(data):
 - 实践文档：`docs/agent-embedding.md` 第 15 节（流式消费、预算护栏、重试分类、产物引用、取消边界、追踪透传，含选型与边界建议）。
 - 可运行示例：`examples/37_streaming_results.py`（`as_completed` / `iter_results_async`）、`38_budget_guard.py`（SQLite 预算护栏与 `remaining_budget()`）、`39_retry_classification.py`（普通异常 / `NonRetryableError` / `report_failure(..., retryable=True)`），均内置断言并打印 `断言通过`。
 
-新增示例请参考 `example-creator` skill；37–39 编号已占用。
+新增示例请参考 `example-creator` skill；37–41 编号已占用。
 
 ### 统计与监控
 

@@ -1,9 +1,9 @@
 # NeoTask v2.0 × NeoFlow 联调说明（Redis Streams 适配器）
 
-> 状态：2026-12-22 已通过真实 NeoFlow 0.3 控制面 + Redis Streams + SQLite 执行面联调（任务成功闭环与取消控制）；Lease 续期、Checkpoint 上报、Inventory 上报主动端口与任务级暂停/恢复已实现并通过单元测试。
+> 状态：2026-12-22 已通过真实 NeoFlow 0.3 控制面 + Redis Streams + SQLite 执行面联调（任务成功闭环、取消控制、Lease 续期、Checkpoint 上报、Inventory 上报、任务级暂停/恢复）；HTTPS webhook 适配器/多目标与 C6 可观测性/混沌/性能已实现并通过单元/集成测试。
 > 线协议以 Shared Contracts 0.4.0 与 NeoFlow `internal/protocol` 为准；契约入口见
 > [neotask-execution-contract.md](./neotask-execution-contract.md) 第 12 节。
-> 本文覆盖本次落地的 Redis Streams 适配器与运行组件；HTTPS webhook 适配器、C6 指标/混沌仍待后续阶段。
+> 升级、安全边界与回退说明见 [v2.0 升级指南](./neotask-v2.0-upgrade-guide.md)。
 
 ## 1. 组件与消息映射
 
@@ -121,8 +121,42 @@ pool.start()
 
 `NeoFlowAdapter` 共享同一 Redis Streams 传输并以引用计数启停；未 `attach` 时无任何后台循环或连接。
 
-## 5. 联调与验证
+### 4.1 HTTPS Webhook 与混合传输
 
+端口之间没有传输绑定；可以只用 NeoFlowAdapter 的 Redis Streams 端口，也可以混用 Webhook 或自定义端口：
+
+```python
+from neotask.flow.adapters import (
+    WebhookEventSink,
+    WebhookInstanceRegistry,
+)
+
+sink = WebhookEventSink(
+    url="https://control.example.com/neotask/events",
+    headers={"Authorization": "Bearer <token>"},
+    ca_bundle="/etc/ssl/certs/control-ca.pem",
+    allowed_hosts=("control.example.com",),
+)
+registry_transport = WebhookInstanceRegistry(
+    url="https://control.example.com/neotask/registry",
+    headers={"Authorization": "Bearer <token>"},
+)
+```
+
+- **安全默认值**：仅 HTTPS；强制 `CERT_REQUIRED` + 主机名校验；解析 DNS 后校验全部地址并固定连接到已校验地址（防 SSRF / DNS rebinding）；默认拒绝私网、回环、链路本地、保留与组播地址；不自动跟随 3xx；凭证仅在请求头、不进入事件或注册载荷、不写日志。
+- **出站批次**：`WebhookEventSink.publish` POST `{"schema_version": 1, "target_id": "...", "events": [envelope...]}`，按 HTTP 状态/异常映射契约 §12.3 目标错误码（2xx ack；408/429/5xx/网络/超时可重试；401/403/4xx/3xx/TLS 永久死信）。
+- **注册上报**：`WebhookInstanceRegistry.report` POST `RegistrationPayload.to_dict()`；4xx（除 408/429）抛 `RegistryRejectedError` 并停止重试，5xx/超时/网络/TLS 抛 `RegistryUnavailableError` 仅告警重试。
+- **演示开关**：`allow_insecure_http` / `allow_private_networks` 仅供本地示例与测试，生产保持默认。
+- **多目标出站**：`FlowConfig(extra_outbounds=(OutboundConfig(...),))`，`target_id` 必须全局唯一；每个目标有独立 `EventReporter`、Delivery State 与死信空间，单目标故障/重试/死信不影响其他目标与本地执行。
+- 混合传输可运行示例见 `examples/40_flow_mixed_transport.py`（四端口 + Webhook + 指标）与 `examples/41_flow_port_resilience.py`（单端口故障降级）。
+
+### 4.2 可观测性
+
+- `await integration.collect_metrics()` 返回结构化快照；`await integration.render_metrics()` 渲染 Prometheus 文本（`neotask_flow_inbound_*` / `neotask_flow_outbound_*` / `neotask_flow_registry_*` / `neotask_flow_execution_*`，含入站 persist/ack 延迟与出站 publish 延迟直方图）。
+- 关键指标：入站 receive/ack/retry/dead-letter/dedup 与按原因分类、unacked；出站每目标 pending/inflight/acked/dead、发布延迟、目标错误码、事件 lag；注册心跳年龄、资源快照年龄、失败分类、能力变更次数；执行协调活动/过期租约、待续期、待确认检查点与操作统计。
+- 结构化日志通过 `log_with_context` 输出，携带 `task_id` / `message_id` / `event_id` / `target_id` / `instance_id` / `assignment_id` / `execution_id` 上下文；不记录凭证与宿主路径，出站按批次告警、死信单次告警以避免重试风暴刷屏。
+
+## 5. 联调与验证
 本地可用性验证需先启动 NeoFlow（Postgres + Redis 7+，并指向 Shared Contracts `schemas` 目录与 `neoflow` 画像），
 然后运行集成测试：
 
@@ -131,7 +165,7 @@ pool.start()
 NEOTASK_TEST_REDIS_URL="redis://127.0.0.1:6379/0" \
   PYTHONPATH=src pytest tests/integration/test_flow_redis_delivery.py -q
 
-# 2) 真实 NeoFlow 端到端（成功闭环 + 取消控制）
+# 2) 真实 NeoFlow 端到端（成功/取消/Lease/Checkpoint/Inventory/pause-resume）
 NEOFLOW_E2E_BASE_URL="http://127.0.0.1:8080" \
 NEOFLOW_E2E_REDIS_URL="redis://127.0.0.1:6379/0" \
 NEOFLOW_E2E_REDIS_PREFIX="neoflow" \
@@ -142,13 +176,17 @@ NEOFLOW_E2E_REDIS_ENVIRONMENT="development" \
 2026-12-21 联调覆盖：注册 → 心跳 → 调度派发 → 授权 ACCEPTED → 任务执行 → `execution.succeeded` →
 NeoFlow 运行 `SUCCEEDED`；以及运行取消 → `execution.cancel` → 本地任务取消 → ACK ACCEPTED +
 result COMPLETED。NeoFlow 侧同时修复了心跳续期注册有效期与“结果先于确认到达”两个联调阻塞点。
-2026-12-22 新增覆盖（单元测试）：Lease 续期时序/重试/响应、Checkpoint 上报重试与确认、Inventory
-状态映射与周期上报、任务级暂停/恢复（含检查点续跑与取消暂停任务）。真实 NeoFlow 的 Lease /
-Checkpoint / Inventory / pause-resume 端到端联调待跨仓集成阶段补齐。
+2026-12-22 新增覆盖：Lease 续期时序/重试/响应、Checkpoint 上报重试与确认、Inventory 状态映射与周期上报、
+任务级暂停/恢复（含检查点续跑与取消暂停任务）、HTTPS webhook 状态/超时/TLS/SSRF/凭证测试、
+多目标隔离、混沌恢复与四端口降级矩阵、入站积压/出站批量排空与未启用零开销。
+2026-12-22 真实 NeoFlow 联调共 5 例通过，新增覆盖：
+- Checkpoint 上报被 NeoFlow 消费并确认（`checkpoints_acked >= 1`，Redis 消费组 pending=0）；
+  Inventory 周期上报被消费（`inventories_sent >= 1`，`in:runtime.inventory` 消费组 pending=0）。
+- Lease 续期与真实 NeoFlow 往返：真实任务授权元数据配合缩短后的本地租约时间触发续期，
+  收到 `ACTIVE` 响应并延长租约，`lease_rejected = 0`，运行成功收尾。
+- 任务级暂停/恢复：运行中保存检查点并等到 NeoFlow 确认 → HTTP pause 使运行进入 `PAUSED`、
+  本地任务为 `paused` → HTTP resume 后从检查点续跑并返回 `resumed_from=1`，运行 `SUCCEEDED`。
 
 ## 6. 尚未覆盖（后续阶段）
 
-- HTTPS webhook 出站适配器（D3 标准库实现与 SSRF/证书校验）与多目标出站。
-- 真实 NeoFlow 端到端的 Lease 续期、Checkpoint 上报、Inventory 上报与 pause/resume 闭环验证。
-- 独立指标、混合传输降级矩阵与混沌/性能验收（C6）。
 - 沙箱能力仍由伴随组件提供，当前对沙箱策略 fail-closed。

@@ -1,6 +1,6 @@
 # NeoTask v2.0.0 实施计划（NeoFlow 执行面接入）— 骨架
 
-> 状态：2026-12-22 进展：C1 已落地；C2/C3/C4/C5 的核心运行组件、NeoFlow Redis Streams 三端口适配器与执行协调主动端口（Lease 续期 / Checkpoint 上报 / Inventory 上报）已实现，并完成真实 NeoFlow 0.3 联调（成功闭环 + 取消控制）。任务级暂停/恢复（`PAUSED`）已落地，`execution.pause` / `resume` 与通用 C1 控制消息均支持任务级语义。HTTPS webhook 出站适配器（D3）与 C6 可观测性/混沌/性能收口待续。C1 评审 E1–E10 已确认（2026-12-21）；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口（D9 已按任务级暂停/恢复更新）；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
+> 状态：2026-12-22 进展：C1–C6 已落地；C2/C3/C4/C5 核心运行组件、NeoFlow Redis Streams 三端口适配器、执行协调主动端口（Lease 续期 / Checkpoint 上报 / Inventory 上报）、HTTPS webhook 出站/注册适配器（D3）与多目标出站、任务级暂停/恢复（`PAUSED`）、C6 可观测性/混合传输示例/混沌/性能测试与文档升级指南已实现。真实 NeoFlow 0.3 联调已覆盖成功闭环、取消控制、Lease 续期、Checkpoint/Inventory 上报与任务级 pause-resume。C1 评审 E1–E10 已确认（2026-12-21）；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口（D9 已按任务级暂停/恢复更新）；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
 > 版本归属：v2.0.0（major，按路线图定位为可选执行面接入）
 > 前置版本：v1.13.0（已发布 2026-12-20；v1.12.0 已发布 2026-12-18）
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节，2026-12-21 冻结）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
@@ -86,14 +86,14 @@
 - 入站任务 JSON → `submit_async` 映射与幂等键载体（E7：信封顶层可选 `idempotency_key`，
   契约 12.2 已按增量补记）。
 
-### C2：出站 `EventReporter` + Delivery State（S1，已交付核心；HTTPS webhook 待续）
+### C2：出站 `EventReporter` + Delivery State（S1，已交付含 HTTPS webhook 与多目标）
 
-- 依赖 EventStore（未启用时明确降级为尽力而为，不声称可靠）。
+- 依赖 EventStore（未启用时在 `attach` 时 fail-fast，不声称可靠）。
 - 独立 Delivery State 状态机（`pending` / `inflight` / `acked` / `dead`）、租约、指数退避、
   4xx/5xx 分类、按目标隔离死信与重放、多目标发布。
-- 已交付：`flow/outbound/{source,delivery,reporter}.py`、`flow/storage/{memory,sqlite,redis}.py`，以及面向 NeoFlow 的 Redis Streams `EventSink`；`task.reclaimed` 随生命周期事件进入 EventStore。
-- 待续：HTTPS webhook 出站适配器（D3；TLS 校验、防 SSRF、凭证不入载荷）与多目标出站。
-- 批量与重试默认值见 D10；状态机表、存储 schema、配置项命名与指标名待 C2 细化。
+- 已交付：`flow/outbound/{source,delivery,reporter}.py`、`flow/storage/{memory,sqlite,redis}.py`，面向 NeoFlow 的 Redis Streams `EventSink`，以及标准库 HTTPS webhook 适配器 `flow/adapters/webhook.py`（`WebhookEventSink` / `WebhookInstanceRegistry`：TLS 证书与主机名校验、DNS 解析校验 + 固定连接防 SSRF/DNS rebinding、禁止重定向、凭证仅走请求头不入载荷、2xx/4xx/5xx 与网络/超时/TLS 错误分类）。
+- 多目标：`FlowConfig.extra_outbounds` 支持追加目标，`target_id` 必须唯一；每个目标独立 `EventReporter`/Delivery State/死信，一个目标故障不阻塞其他目标与本地执行。
+- `task.reclaimed` 随生命周期事件进入 EventStore；批量与重试默认值见 D10；测试覆盖 2xx/4xx/5xx/429/408/3xx/超时/连接失败/证书失败/主机名不匹配与重复事件重试。
 
 ### C3：入站 `TaskConsumer` 收件箱与 ACK（S2，已交付核心）
 
@@ -136,12 +136,13 @@
 - 已交付：`flow/registry.py` 周期心跳/状态上报；`flow/adapters/redis_stream.py` 的 `NeoFlowInstanceRegistry` 按 Shared Contracts 0.4.0 构造 `runtime.register` 与 `runtime.heartbeat`（含能力声明与 `sandbox_support`）；注册失败退避重试，不影响本地执行。
 - 默认心跳 10s、资源快照 TTL 30s；载荷 schema 引用与能力来源（executor/任务能力/伴随组件）待 C5 细化。
 
-### C6：混合传输、可观测性、混沌、文档与示例（S5）
+### C6：混合传输、可观测性、混沌、文档与示例（S5，已交付）
 
-- 三端口与执行协调主动端口混合传输集成示例；单端口故障降级矩阵验证。
-- 指标与结构化日志（带 `task_id` / `message_id` / `event_id` / `target_id` / `instance_id`）；
-  不记录凭证与宿主路径。
-- 文档与示例收口（见第 11 节）；2.0 升级指南与 1.x 兼容声明。
+- 三端口与执行协调主动端口混合传输集成示例：`examples/40_flow_mixed_transport.py`（MQ 式入站 + Webhook 出站/注册 + 执行协调 + 指标输出）与 `examples/41_flow_port_resilience.py`（单端口故障降级）。
+- 单端口故障降级矩阵：`tests/integration/test_flow_resilience.py` 参数化覆盖 inbound/outbound/registry/execution 四个端口分别故障时本地任务与其他端口保持正常。
+- 指标与结构化日志：`flow/metrics.py` 提供 `LatencyMeter` 与 Prometheus 渲染；`FlowIntegration.collect_metrics()` / `render_metrics()` 汇总四端口快照（入站计数/延迟/查重/拒绝与死信原因、出站每目标状态与 lag、注册心跳/资源陈旧度/能力变更、执行协调租赁 gauge）；日志通过 `log_with_context` 携带 `task_id` / `message_id` / `event_id` / `target_id` / `instance_id` 等上下文，不记录凭证与宿主路径。
+- 混沌与性能：`tests/integration/test_flow_resilience.py` 覆盖提交前失败重试、提交后 ACK 前崩溃重投查重、发布后 ACK 前崩溃租约回收；`tests/integration/test_flow_performance.py` 验证未启用 2.0 时不导入 `neotask.flow`，以及 40 任务入站积压与出站批量排空。
+- 文档与示例收口：README 中英、AGENTS/CLAUDE、ARCHITECTURE、agent-embedding、示例索引 40/41、[v2.0 升级指南](./neotask-v2.0-upgrade-guide.md) 与 1.x 兼容声明。
 
 ## 5. 契约与错误码变更（已冻结 2026-12-21）
 
@@ -214,7 +215,7 @@
 
 ## 9. 测试与验收
 
-> 2026-12-22 已交付测试：v2.0 单元测试覆盖协议/适配器/出站/消费/注册/生命周期集成、执行协调主动端口（Lease 续期、Checkpoint 上报、Inventory 上报）与任务级暂停/恢复；Redis 7 集成 2 例；真实 NeoFlow 联调 2 例（成功闭环与取消控制），运行方式见 [联调说明](./neotask-v2.0-neoflow-integration.md)。
+> 2026-12-22 已交付测试：v2.0 单元测试覆盖协议/适配器/HTTPS webhook/出站与多目标/消费与查重/注册/生命周期集成、执行协调主动端口（Lease 续期、Checkpoint 上报、Inventory 上报）、任务级暂停/恢复与可观测性；集成测试覆盖混沌恢复与四端口降级矩阵、入站积压/出站批量排空与未启用零开销；示例 40/41 实跑断言；Redis 7 集成 2 例；真实 NeoFlow 联调 5 例通过，覆盖成功闭环、取消控制、Lease 续期、Checkpoint/Inventory 上报与任务级 pause-resume，运行方式见 [联调说明](./neotask-v2.0-neoflow-integration.md)。
 
 ### 单元 / 集成 / 混沌 / 性能（骨架，详见设计文档第十一节）
 
@@ -269,6 +270,7 @@
 
 - `docs/neotask-execution-contract.md`：第 12 节已冻结（2026-12-21），实现期只做增量同步；第 8 节/错误码关联项。
 - `docs/neotask-v2.0-c1-design.md`：C1 端口接口、模块路径、配置入口与核心扩展点（E1–E10 已确认）。
+- `docs/neotask-v2.0-upgrade-guide.md`：2.0 升级步骤、混合传输/多目标/安全/可观测性、回退与已知边界。
 - `docs/neotask-v2.0-delivery-semantics-design.md`：按契约定稿回写。
 - `docs/neotask-roadmap.md`：版本表与 v2.0 状态、章节更新。
 - `README.md` / `README_zh.md`：2.0 能力、可选安装与 1.x 兼容声明。

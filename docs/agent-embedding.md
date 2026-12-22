@@ -1,9 +1,10 @@
-# NeoTask 智能体嵌入指南（v1.12–v1.13）
+# NeoTask 智能体嵌入指南（v1.12–v1.13 / v2.0）
 
 NeoTask 是嵌入宿主进程的执行 SDK，不是独立服务。本文面向智能体/工作流宿主，说明
 v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方，
 以及 v1.13.0 已发布的流式结果回收（C1）、预算护栏（C2）、重试分类（C3）
-与智能体实践章节及示例（C4，`examples/37`–`39`）。
+与智能体实践章节及示例（C4，`examples/37`–`39`）；第 16 节说明 v2.0 可选的 NeoFlow
+执行面接入（`neotask.flow`）。
 
 > NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；容器化由宿主应用自行完成。
 > 跨节点聚合 UI、分布式令牌桶与完整 DAG 仍归 2.0 或可选伴随包。
@@ -18,6 +19,7 @@ v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限�
 pip install neotask              # 核心 SDK
 pip install "neotask[ui]"        # FastAPI / Web 操作台示例
 pip install "neotask[redis]"     # Redis 队列/锁/多进程
+pip install "neotask[flow]"      # v2.0 NeoFlow 执行面接入（可选）
 ```
 
 完整示例：
@@ -29,6 +31,8 @@ pip install "neotask[redis]"     # Redis 队列/锁/多进程
 - [examples/34_retry_policy.py](../examples/34_retry_policy.py)（v1.11）
 - [examples/35_executor_routing.py](../examples/35_executor_routing.py)（v1.12）
 - [examples/36_local_fan_in.py](../examples/36_local_fan_in.py)（v1.12）
+- [examples/40_flow_mixed_transport.py](../examples/40_flow_mixed_transport.py)（v2.0 混合传输）
+- [examples/41_flow_port_resilience.py](../examples/41_flow_port_resilience.py)（v2.0 端口降级）
 
 ## 2. 同步与异步等待
 
@@ -569,3 +573,51 @@ pool.submit(
   即可把生命周期事件、失败错误码、成本与外部 trace 关联；子任务提交时显式传递
   `trace_id` / `run_id` 到 `metadata`（`submit_chain` 的步骤条目同样支持 `metadata`）。
 - 仅把低基数、小体积标识写入 `metadata`；大段 span/日志留在宿主追踪系统，按 `trace_id` 关联。
+
+## 16. NeoFlow 执行面接入（v2.0，可选）
+
+当智能体宿主由 NeoFlow 等控制面编排时，可通过可选子包 `neotask.flow` 让 NeoTask 作为执行面接入；
+不需要控制面的嵌入场景继续停留在 1.x 用法即可，未 attach 时零额外开销。
+
+### 16.1 装配与端口
+
+```python
+from neotask.flow import FlowConfig, FlowIntegration, InboundConfig, OutboundConfig
+
+FlowIntegration.attach(
+    pool,
+    FlowConfig(
+        inbound=InboundConfig(source=my_task_source),       # TaskSource：MQ / Redis Streams
+        outbound=OutboundConfig(sink=my_event_sink),        # EventSink：HTTPS Webhook / MQ
+    ),
+)
+pool.start()
+```
+
+- 四个运行组件：`TaskConsumer`（入站任务与控制）、`EventReporter`（EventStore→Delivery State 至少一次出站）、
+  `RegistryReporter`（实例注册/心跳/能力资源）、`ExecutionReporter`（Lease 续期/Checkpoint/Inventory）。
+- 端口传输互不强绑，可混用 `NeoFlowAdapter`（Redis Streams）、`WebhookEventSink` /
+  `WebhookInstanceRegistry`（标准库 HTTPS）或自定义实现；`FlowConfig.extra_outbounds` 可按唯一
+  `target_id` 配置多目标并隔离投递/重试/死信。
+- 仅 `TaskPool` / `TaskScheduler` 支持 attach；入站需 SQLite/Redis 存储，出站需启用
+  `EventStoreConfig(enabled=True)`。
+
+### 16.2 安全与控制语义
+
+- Webhook 默认仅 HTTPS，强制校验证书链与主机名；DNS 解析后校验全部地址并固定连接，默认阻断私网/
+  回环/链路本地/保留/组播地址，不自动跟随 3xx；凭证仅通过请求头传递，不进入事件负载与日志。
+  `allow_insecure_http` / `allow_private_networks` 只用于本地演示/测试。
+- 控制消息携带 `assignment_id + fencing_token` 校验本地代次；`execution.pause` / `resume` 或通用
+  `control.pause` / `resume` 带 `task_id` 时执行任务级暂停（持久化 `PAUSED`、保存/复用检查点、中断
+  当前执行）与恢复（注入最近检查点并以内部高优先级重新入队）；省略 `task_id` 时仅暂停本地实例拉取/准入。
+
+### 16.3 观测与验证
+
+- `await integration.collect_metrics()` 返回四端口指标快照；`await integration.render_metrics()` 输出
+  Prometheus 文本。结构化日志携带 `task_id` / `message_id` / `event_id` / `target_id` / `instance_id`
+  等上下文，不记录凭证与宿主路径。
+- 单端口故障不影响本地执行与其他端口；混沌恢复与降级矩阵见 `tests/integration/test_flow_resilience.py`，
+  未启用零导入与积压排空见 `tests/integration/test_flow_performance.py`。
+- 可运行示例：`examples/40_flow_mixed_transport.py`、`examples/41_flow_port_resilience.py`。
+- 完整升级步骤、回退与已知边界见 [v2.0 升级指南](./neotask-v2.0-upgrade-guide.md) 与
+  [NeoFlow 联调说明](./neotask-v2.0-neoflow-integration.md)。

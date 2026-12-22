@@ -45,6 +45,8 @@ NeoTask 示例索引（examples/）
 37_streaming_results.py     流式结果回收    v1.13 批量提交 + as_completed/iter_results_async 乱序完成与失败视图
 38_budget_guard.py          预算护栏        v1.13 max_cost/max_tokens 越界 BUDGET_EXCEEDED、成本保留与 remaining_budget
 39_retry_classification.py  重试分类        v1.13 普通异常 / NonRetryableError / 可重试业务失败三档对比
+40_flow_mixed_transport.py  v2.0 混合传输    入站 MQ + Webhook 出站/注册 + 执行协调四端口示例（含指标输出）
+41_flow_port_resilience.py  v2.0 端口降级    单端口故障不阻塞本地执行与其他端口，展示错误与死信指标
 99_all_features.py       完整演示        即时+优先级+批量+事件+进度+统计+定时（约 7 秒）
 
 说明：

@@ -1,19 +1,20 @@
 # NeoTask v2.0 × NeoFlow 联调说明（Redis Streams 适配器）
 
-> 状态：2026-12-21 已通过真实 NeoFlow 0.3 控制面 + Redis Streams + SQLite 执行面联调（任务成功闭环与取消控制）。
+> 状态：2026-12-22 已通过真实 NeoFlow 0.3 控制面 + Redis Streams + SQLite 执行面联调（任务成功闭环与取消控制）；Lease 续期、Checkpoint 上报、Inventory 上报主动端口与任务级暂停/恢复已实现并通过单元测试。
 > 线协议以 Shared Contracts 0.4.0 与 NeoFlow `internal/protocol` 为准；契约入口见
 > [neotask-execution-contract.md](./neotask-execution-contract.md) 第 12 节。
-> 本文覆盖本次落地的 Redis Streams 三端口适配器与运行组件；HTTPS webhook 适配器、C6 指标/混沌仍待后续阶段。
+> 本文覆盖本次落地的 Redis Streams 适配器与运行组件；HTTPS webhook 适配器、C6 指标/混沌仍待后续阶段。
 
 ## 1. 组件与消息映射
 
-`FlowIntegration` 根据 `FlowConfig` 创建并编排三个运行组件：
+`FlowIntegration` 根据 `FlowConfig` 创建并编排四个运行组件：
 
 | 运行组件 | 端口 | 作用 |
 | :--- | :--- | :--- |
-| `TaskConsumer`（`flow/inbound/consumer.py`） | `TaskSource` | 消费授权派发与控制命令，提交/取消本地任务并回写确认 |
+| `TaskConsumer`（`flow/inbound/consumer.py`） | `TaskSource` | 消费授权派发与控制命令，提交/暂停/恢复/取消本地任务并回写确认 |
 | `EventReporter`（`flow/outbound/reporter.py`） | `EventSink` + `EventSource` | 扫描 EventStore，按 Delivery State 至少一次转发终态/进度事件 |
 | `RegistryReporter`（`flow/registry.py`） | `InstanceRegistry` | 启动注册 + 周期心跳，停机发送 `draining` / `stopped` |
+| `ExecutionReporter`（`flow/execution.py`） | `ExecutionChannel` | Lease 续期、Checkpoint 上报、Inventory 上报与定向响应处理 |
 
 NeoFlow 侧（Redis Stream 键 `{prefix}:{environment}:{topic}`）：
 
@@ -21,8 +22,13 @@ NeoFlow 侧（Redis Stream 键 `{prefix}:{environment}:{topic}`）：
 | :--- | :--- | :--- | :--- |
 | NeoFlow → NeoTask | `out:execution.assign.<worker_instance_id>` | `execution.assign` | 解析 `assignment-dispatch`，校验目标/租约/接受截止/能力/沙箱后映射为 `TaskPool.submit_async` |
 | NeoTask → NeoFlow | `in:execution.assignment` | `execution.assignment.accepted` / `rejected` | 提交成功后回写 ACCEPTED；校验或提交拒绝时按拒绝码回写 REJECTED |
-| NeoFlow → NeoTask | `out:execution.control.<worker_instance_id>` | `execution.cancel` / `pause` / `resume` | `cancel` 校验授权代次后调用 `cancel_async`；任务级 `pause/resume` 按 D9 返回 `UNSUPPORTED_COMMAND` |
-| NeoTask → NeoFlow | `in:execution.control` | `control.acknowledgement` / `control.result` | 取消执行后回写 ACK 与 `COMPLETED` / `NOT_APPLICABLE` / `REJECTED` |
+| NeoFlow → NeoTask | `out:execution.control.<worker_instance_id>` | `execution.cancel` / `pause` / `resume` | `cancel` 校验授权代次后调用 `cancel_async`；`pause` / `resume` 校验代次后调用 `pause_task_async` / `resume_task_async`，持久化 `PAUSED` 并从检查点恢复 |
+| NeoTask → NeoFlow | `in:execution.control` | `control.acknowledgement` / `control.result` | 控制执行后回写 ACK 与 `COMPLETED` / `NOT_APPLICABLE` / `REJECTED` |
+| NeoTask → NeoFlow | `in:execution.lease.renewal` | `execution.lease.renewal` | 在授权租约有效期 2/3 处发起续期，同一 `renewal_id` 重试使用新信封 `message_id` |
+| NeoFlow → NeoTask | `out:execution.lease.renew.<worker_instance_id>` | `execution.lease.renew` | 续期响应（授权租约或错误载荷），更新本地租约到期时间或标记过期 |
+| NeoTask → NeoFlow | `in:execution.checkpoint` | `execution.checkpoint.persisted` | 上报已保存的检查点版本，`message_id` 作为 `report_id` |
+| NeoFlow → NeoTask | `out:execution.checkpoint.acknowledgement.<worker_instance_id>` | `execution.checkpoint.acknowledged` | 确认检查点上报，推进已上报版本 |
+| NeoTask → NeoFlow | `in:runtime.inventory` | `execution.inventory.reported` | 启动后立即并周期上报执行清单（含 PENDING/RUNNING/WAITING/PAUSED 与窗口内终态） |
 | NeoTask → NeoFlow | `in:execution.result` | `execution.succeeded` / `execution.failed` | `task.completed` / `failed` / `cancelled` 事件映射为 `execution-result` |
 | NeoTask → NeoFlow | `in:execution.progress` | `execution.progress` | `task.progress` 事件映射为进度载荷（需 `__helpenx__.execution_id`） |
 | NeoTask → NeoFlow | `in:runtime.register` | `runtime.register` | 启动注册，携带能力声明（`capabilities`）与运行时版本 |
@@ -42,8 +48,12 @@ NeoFlow 侧（Redis Stream 键 `{prefix}:{environment}:{topic}`）：
 - 重复派发按 `task_id` / `idempotency_key` 幂等收敛并重复确认 ACCEPTED；同键不同参数按
   `IDEMPOTENCY_CONFLICT` 拒绝。容量不足退避重试，超过次数后以 `CAPACITY_EXCEEDED` 拒绝并死信。
 - 控制命令按 `assignment_id + fencing_token` 校验本地代次；未知任务、代次不匹配、过期命令
-  分别拒绝。已终态任务的取消返回 `NOT_APPLICABLE`。
-- 入站同时兼容通用 C1 信封（`task.submit` / `control.cancel` / `control.pause` / `control.resume`）。
+  分别拒绝。已终态任务的取消/暂停/恢复返回 `NOT_APPLICABLE`；重复暂停返回 `COMPLETED`。
+- 任务级暂停将任务持久化为 `PAUSED`，确保存在可恢复检查点并中断当前执行；恢复时注入最近检查点、
+  恢复为 `PENDING` 并以内部高优先级重新入队。省略 `task_id` 的通用 `control.pause` / `resume`
+  仍为实例级队列暂停/恢复。
+- 入站同时兼容通用 C1 信封（`task.submit` / `control.cancel` / `control.pause` / `control.resume`，
+  其中 `control.pause` / `control.resume` 携带 `task_id` 时走任务级语义）。
 
 ## 3. 出站与 Delivery State
 
@@ -61,6 +71,7 @@ NeoFlow 侧（Redis Stream 键 `{prefix}:{environment}:{topic}`）：
 ```python
 from neotask import TaskPool, TaskPoolConfig
 from neotask.flow import (
+    ExecutionConfig,
     FlowConfig,
     FlowIntegration,
     InboundConfig,
@@ -102,6 +113,7 @@ FlowIntegration.attach(
             heartbeat_interval_seconds=10.0,
             collect_resources=True,
         ),
+        execution=ExecutionConfig(transport=adapter.execution_channel),
     ),
 )
 pool.start()
@@ -130,10 +142,13 @@ NEOFLOW_E2E_REDIS_ENVIRONMENT="development" \
 2026-12-21 联调覆盖：注册 → 心跳 → 调度派发 → 授权 ACCEPTED → 任务执行 → `execution.succeeded` →
 NeoFlow 运行 `SUCCEEDED`；以及运行取消 → `execution.cancel` → 本地任务取消 → ACK ACCEPTED +
 result COMPLETED。NeoFlow 侧同时修复了心跳续期注册有效期与“结果先于确认到达”两个联调阻塞点。
+2026-12-22 新增覆盖（单元测试）：Lease 续期时序/重试/响应、Checkpoint 上报重试与确认、Inventory
+状态映射与周期上报、任务级暂停/恢复（含检查点续跑与取消暂停任务）。真实 NeoFlow 的 Lease /
+Checkpoint / Inventory / pause-resume 端到端联调待跨仓集成阶段补齐。
 
 ## 6. 尚未覆盖（后续阶段）
 
 - HTTPS webhook 出站适配器（D3 标准库实现与 SSRF/证书校验）与多目标出站。
-- Lease 续期、Checkpoint 上报、Inventory 上报的 NeoTask 主动端口。
-- 三端口独立指标、混合传输降级矩阵与混沌/性能验收（C6）。
-- 任务级暂停/恢复（D9 明确不做）；沙箱能力仍由伴随组件提供，当前对沙箱策略 fail-closed。
+- 真实 NeoFlow 端到端的 Lease 续期、Checkpoint 上报、Inventory 上报与 pause/resume 闭环验证。
+- 独立指标、混合传输降级矩阵与混沌/性能验收（C6）。
+- 沙箱能力仍由伴随组件提供，当前对沙箱策略 fail-closed。

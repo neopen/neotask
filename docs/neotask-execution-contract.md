@@ -657,7 +657,8 @@ Handler 执行、本地重试、Checkpoint 与正在执行的取消/暂停语义
 ### 12.1 通用原则
 
 1. 契约只约束消息信封、状态语义、幂等键与每个端口的最小保证，不约束具体传输。
-2. 三个端口彼此独立：出站积压不阻塞本地执行，入站暂停不取消在途任务，注册失败不改变任务状态。
+2. 各端口彼此独立：出站积压不阻塞本地执行，入站暂停不取消在途任务，注册失败不改变任务状态，
+   执行协调主动端口（12.8）故障不影响本地执行。
 3. 入站与出站端口至少一次投递；注册端口按周期快照 + TTL，不承诺每条心跳必达。
    不承诺跨系统 exactly-once 副作用，重复由接收方按稳定键幂等。
 4. 跨端口只通过稳定标识关联：`task_id` / `event_id` / `execution_id` / `sandbox_id` /
@@ -737,16 +738,20 @@ receive → validate → persist(task + enqueue [+ created]) → ack
 
 控制消息使用同一入站端口，`message_type` 为 `control.cancel` / `control.pause` /
 `control.resume`，负载为 `control` 对象（`cancel` 必带 `task_id`；`pause` / `resume`
-不需要 `task_id`）：
+携带 `task_id` 时作用于单任务，省略时为实例级）：
 
 - 按 `message_id` 幂等；对终态任务重复投递返回成功并对齐当前状态，不产生二次副作用。
-- `cancel` 只接受 `pending` / `running` / `waiting`，语义与 `pool.cancel()` 一致。
-- `pause` / `resume` 在 2.0 仅支持实例级（D9）：作用于接收端实例的本地拉取与准入，不取消
-  在途任务，不需要 `task_id`；携带 `task_id` 的 `pause` / `resume` 按 `CONTROL_UNSUPPORTED`
-  处理，不定义任务级暂停。
-- 针对单任务的控制消息（如 `cancel`）先于任务到达：按 `task_id` 有界退避重试（默认最多
-  5 次、窗口 60 秒，指数退避），超过上限进入控制死信并告警（`CONTROL_UNKNOWN_TASK`），
-  不预写 tombstone。实例级 `pause` / `resume` 不需要任务存在。
+- `cancel` 接受 `pending` / `running` / `waiting` / `paused`，语义与 `pool.cancel()` 一致。
+- 任务级 `pause`：将任务持久化为 `paused`，确保存在可恢复 checkpoint，中断当前执行并释放 worker /
+  锁；`paused` 为非终态，不可被恢复扫描或超时扫描按失败处理，仍保持活动授权与租约续期。
+- 任务级 `resume`：只对 `paused` 生效；注入最近 checkpoint 后恢复为 `pending`，以内部高优先级
+  重新入队。恢复执行可沿用当前仍有效的 Assignment / Lease / FencingToken；若原授权已失效，
+  由控制面重新派发新 Assignment。
+- 实例级 `pause` / `resume`：省略 `task_id` 时仅作用于接收端实例的本地拉取与准入，不取消在途任务，
+  不需要任务存在。
+- 针对单任务的控制消息（如 `cancel` / `pause` / `resume`）先于任务到达：按 `task_id` 有界退避重试
+  （默认最多 5 次、窗口 60 秒，指数退避），超过上限进入控制死信并告警（`CONTROL_UNKNOWN_TASK`），
+  不预写 tombstone。
 
 ### 12.3 方向二：事件与状态上报 `EventSink` / `EventReporter`
 
@@ -755,9 +760,9 @@ receive → validate → persist(task + enqueue [+ created]) → ack
   未启用 EventStore 时不承诺 `event_id` 稳定性与可靠上报），并可选携带 `assignment_id` /
   `assignment_generation`（见 12.2）。可携带沙箱事件（见 12.7）。
 - 必投事件：`task.created` / `started` / `completed` / `failed` / `cancelled` / `retry` /
-  `status_changed` / `waiting` / `signal_received` / `signal_reverted` / `deleted` /
-  `reclaimed`；`reclaimed` 在 2.0 起纳入 EventStore 持久化生命周期集合（只增不改）。
-  `progress` 可节流/采样；终态、重试、等待与控制相关事件不得丢弃。
+  `status_changed` / `waiting` / `paused` / `resumed` / `signal_received` / `signal_reverted` /
+  `deleted` / `reclaimed`；`reclaimed` 在 2.0 起纳入 EventStore 持久化生命周期集合（只增不改）。
+  `progress` 可节流/采样；终态、重试、等待、暂停/恢复与控制相关事件不得丢弃。
 - 沙箱事件（D5）：不进入核心 EventStore；由 `neotask-sandbox` 维护独立持久化事件流，经
   `EventSource` 端口并入 `EventReporter`，接收方按 `sandbox_id` / `execution_id` +
   `lease_generation` 幂等。
@@ -858,7 +863,7 @@ terminal commit → outbox → publish → target ack → mark acked
 
 ### 12.5 混合传输与关联规则
 
-- 三个端口可使用不同传输；契约不要求同一中间件。
+- 三个单向端口（加执行协调主动端口）可使用不同传输；契约不要求同一中间件。
 - 端到端状态以 `task_id` + 状态机为准，不以消息到达顺序为准；同一任务的事件必须可排序
   （`sequence` / `event_id`）。
 - 部署边界（D8）：多节点共享执行要求共享 Redis（共享队列、任务锁 + fence 与心跳）；
@@ -940,6 +945,24 @@ terminal commit → outbox → publish → target ack → mark acked
 | `SANDBOX_EXECUTION_ERROR` | 运行时异常终止或沙箱非正常退出 |
 | `WORKSPACE_UNAVAILABLE` | Workspace 不存在、不可挂载或配额不足 |
 | `WORKSPACE_TRUST_MISMATCH` | Workspace 与沙箱信任级别或归属不匹配 |
+
+### 12.8 执行协调主动端口 `ExecutionChannel`（NeoTask → NeoFlow）
+
+- 方向：NeoTask → NeoFlow 主动上报，并消费控制面定向响应；至少一次、接收方按稳定业务键幂等。
+- **Lease 续期**：在租约到期前（默认有效期 2/3 处）发送 `execution.lease.renewal` 到
+  `in:execution.lease.renewal`；响应主题 `out:execution.lease.renew.<worker_instance_id>`，
+  消息类型 `execution.lease.renew`（载荷为续期后的 lease 或错误对象）。重试保持同一
+  `renewal_id`，每轮使用新信封 `message_id`（接收方 Inbox 按 `message_id` 去重）。
+- **Checkpoint 上报**：为每个新 checkpoint 版本发送 `execution.checkpoint.persisted` 到
+  `in:execution.checkpoint`，信封 `message_id` 即 `report_id`；确认主题
+  `out:execution.checkpoint.acknowledgement.<worker_instance_id>`，消息类型
+  `execution.checkpoint.acknowledged`。未确认前以新 `message_id` 重试，确认后推进已上报版本；
+  被拒绝时记录告警并推进版本，避免无限循环。
+- **Inventory 上报**：启动后立即并周期发送 `execution.inventory.reported` 到
+  `in:runtime.inventory`；至少包含 `PENDING` / `RUNNING` / `WAITING` / `PAUSED` 与窗口内终态任务，
+  映射规范状态 `RUNNING` / `WAITING` / `PAUSED` / `SUCCEEDED` / `FAILED` / `CANCELLED`，
+  携带活动 assignment 与最近 checkpoint 标识。
+- 端口异常只记录告警与统计，不影响本地任务执行；本地无活动 assignment 的任务不上报 Lease/Checkpoint。
 
 ---
 

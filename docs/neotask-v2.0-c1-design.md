@@ -121,6 +121,7 @@ class TaskSource(Protocol):
 - 处理语义：`TaskConsumer` 先 `persist`（`pool.submit_async`，原子创建 + 入队 + `created` 事件）再 `ack`；容量/存储暂时失败调用 `retry`，超过上限调用 `dead_letter`；`receive` 返回空表示当前无消息。
 - 入站死信（E8）由适配器管理并提供 `list_dead_letters` / `replay_dead_letter`；`InboundDeadLetter` 含 `dead_letter_id, message_id, error_code, detail, redelivered_count, created_at`（可选保留原始 `body` 供重放）。
 - 实例级 `control.pause` / `control.resume` 不改变端口；`TaskConsumer` 在本地设置暂停标志，暂停期间不调用 `receive`，`resume` 后继续。
+  （2026-12-22 增量：携带 `task_id` 的控制消息走任务级语义，`pause` 持久化为 `PAUSED` 并保存/复用 checkpoint，`resume` 注入 checkpoint 后重新入队；见执行契约 12.2。）
 - `NoopTaskSource` 恒返回空；`InMemoryTaskSource` 内部维护待确认队列、重试延迟队列与死信列表，用于 C1 单元测试与组合验证。
 
 ### 2.3 `EventSink` — 出站事件适配器
@@ -306,7 +307,7 @@ pool.shutdown()   # 钩子按阶段停止并刷新
 | 入站幂等键 | `submit` 的 `idempotency_key` 参数（1–255 字符） | `core/dispatcher.py:174-206`、契约 §4.1 |
 | 出站事件读取 | `EventRepository.list_after(after_sequence, limit)` / `latest_sequence()` / `get()`；游标过期抛 `EventCursorExpiredError`，继电器必须停止并告警，不静默跳过 | `storage/base.py:922-944` |
 | 出站唤醒 | `pool.event_bus.subscribe_global`（公开属性，仅作唤醒，事实来源仍是 EventStore）+ `poll_interval` 兜底 | `api/task_pool.py:3426-3429`、`event/bus.py:53-167` |
-| 控制消息语义 | `pool.cancel_async` / `pause_async` / `resume_async`；`cancel` 仅接受非终态任务，终态幂等返回 | `api/task_pool.py:2397-2408`、`:3361-3371`；`core/lifecycle.py:2238-2300` |
+| 控制消息语义 | `pool.cancel_async` / `pause_task_async` / `resume_task_async`（任务级，`PAUSED` + checkpoint）与实例级 `pause_async` / `resume_async`；终态幂等返回 / 重复暂停幂等 `COMPLETED` | `api/task_pool.py`、`core/lifecycle.py`、`flow/inbound/consumer.py` |
 | 实例标识 | `pool._config.node_id`（默认 `hostname-pid`）；版本 `neotask.__version__` | `models/config.py:543-548`、`__init__.py:13` |
 | 执行器能力 | 内置 `async/thread/process` + `ExecutorRegistry.names()` | `executor/registry.py:47-95` |
 | 资源与队列统计 | `psutil` 懒加载（`monitor/extra`）；`pool._heartbeat_summary_async()` 返回 workers/running/waiting/retry_queue/storage/version | `monitor/metrics.py:477-500`、`api/task_pool.py:3088-3116` |

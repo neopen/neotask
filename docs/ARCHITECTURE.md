@@ -808,7 +808,7 @@ timeline
 | 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`worker/pool.py`、`core/explain.py` |
 | 重试分类 `NonRetryableError` / `report_failure(..., retryable=True)` | ✅ 已交付（v1.13 C3） | `common/exceptions.py`、`core/failure.py`、`worker/pool.py`、`core/explain.py`、`contracts/helpenx.py` |
 | 智能体实践文档 / 示例 37–39 | ✅ 已交付（v1.13 C4，不改核心） | `docs/agent-embedding.md`、`examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py` |
-| NeoFlow 执行面接入（Redis Streams 三端口 + Delivery State） | 🚧 进行中（v2.0，核心闭环已联调） | `flow/integration.py`、`flow/inbound/consumer.py`、`flow/outbound/reporter.py`、`flow/registry.py`、`flow/adapters/redis_stream.py`、`flow/storage/` |
+| NeoFlow 执行面接入（Redis Streams 三端口 + 执行协调主动端口 + Delivery State） | 🚧 进行中（v2.0，核心闭环已联调，Lease/Checkpoint/Inventory 与任务级暂停恢复已实现） | `flow/integration.py`、`flow/inbound/consumer.py`、`flow/outbound/reporter.py`、`flow/registry.py`、`flow/execution.py`、`flow/adapters/redis_stream.py`、`flow/storage/` |
 
 ------
 

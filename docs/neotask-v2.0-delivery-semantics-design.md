@@ -187,8 +187,8 @@ receive → validate → persist(task + enqueue [+ created event]) → ACK
 - `task` 负载沿用契约第 6 节；`data` 仍为 JSON 字符串。
 - 入站幂等键（E7）：信封可选顶层字段 `idempotency_key`（1–255 字符），映射到
   `submit(idempotency_key=...)`；缺省时仅按 `task_id` 查重。
-- `control.pause` / `control.resume` 仅支持实例级（D9），省略 `partition_key` 与 `task_id`；
-  携带 `task_id` 的 `pause` / `resume` 按 `CONTROL_UNSUPPORTED` 处理（ack 后告警）。
+- `control.pause` / `control.resume` 携带 `task_id` 时走任务级暂停/恢复（`paused` 状态 + checkpoint）；
+  省略 `task_id` 时仅为实例级（D9），作用于本地拉取与准入。
 - 未知 `message_type`：ACK 后告警，不重投；不认识的字段忽略。
 
 ### 4.3 接收事务
@@ -251,14 +251,15 @@ Memory 后端只保证进程内；2.0 入站要求 SQLite 或 Redis 作为持久
 
 ### 4.8 控制消息
 
-- `control.cancel`：仅对 `pending` / `running` / `waiting` 生效，语义与 `pool.cancel()` 一致；
+- `control.cancel`：仅对 `pending` / `running` / `waiting` / `paused` 生效，语义与 `pool.cancel()` 一致；
   终态任务重复投递返回成功并对齐状态，不产生副作用。
-- `control.pause` / `control.resume`：仅实例级（D9），只影响本地拉取与准入，不取消在途
-  任务，不需要 `task_id`；携带 `task_id` 按不支持的控制消息处理。
+- `control.pause` / `control.resume`：携带 `task_id` 时任务进入/退出 `paused`（保存并恢复 checkpoint，
+  暂停期间不占 worker，可由 `cancel` 终结）；省略 `task_id` 时为实例级（D9），只影响本地拉取与准入，
+  不取消在途任务。针对单任务的控制消息都需要任务存在。
 - 幂等键：`message_id`；同一命令重复投递不重复执行。
 - 与 `task.submit` 使用同一 `task_id` 作为分区键，保证同任务内顺序。
-- 针对单任务的控制消息（如 `cancel`）到达时任务尚不存在：有界退避重试（默认最多 5 次、
-  窗口 60 秒）；超过上限进入控制死信并告警（`CONTROL_UNKNOWN_TASK`），不预写 tombstone，
+- 针对单任务的控制消息（`cancel` / `pause` / `resume`）到达时任务尚不存在：有界退避重试（默认最多
+  5 次、窗口 60 秒）；超过上限进入控制死信并告警（`CONTROL_UNKNOWN_TASK`），不预写 tombstone，
   避免无界状态。实例级 `pause` / `resume` 不需要任务存在。
 - 不支持的控制消息：ACK 后告警（`CONTROL_UNSUPPORTED`），不重投。
 
@@ -654,8 +655,9 @@ PENDING → INFLIGHT → ACKED
    `lease_ttl = 30s`；目标侧按 `event_id` 幂等兜底；SQLite 单写入者单转发器。
 8. **D8 多节点部署要求**：多节点共享执行要求共享 Redis；SQLite 明确仅支持单节点（同一存储
    只对应一个执行节点，重派依赖 `assignment_generation`）；Memory 仅进程内/测试。
-9. **D9 `pause` 作用域**：仅实例级；`control.pause` / `control.resume` 不需要 `task_id`，
-   携带 `task_id` 按 `CONTROL_UNSUPPORTED` 处理；不定义任务级暂停。
+9. **D9 `pause` 作用域（2026-12-22 更新）**：支持任务级与实例级。携带 `task_id` 时任务进入
+   `paused`（保存/复用 checkpoint、中断执行，可被 `cancel`），`resume` 从最近 checkpoint 恢复为
+   `pending` 重新入队；省略 `task_id` 时仍为实例级队列暂停/恢复。
 10. **D10 批量与压缩**：默认 `batch_max_events = 50`、`batch_max_bytes = 1 MiB`、
     `flush_interval = 1.0s`；2.0.0 默认不压缩（保留 `Content-Encoding: gzip` 协商）；
     重试 `base_delay = 1.0s`、×2、`max_delay = 60s`、`max_attempts = 10`、±20% 抖动。

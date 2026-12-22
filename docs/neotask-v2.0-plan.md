@@ -1,17 +1,17 @@
 # NeoTask v2.0.0 实施计划（NeoFlow 执行面接入）— 骨架
 
-> 状态：2026-12-21 进展：C1 已落地；C2/C3/C4/C5 的核心运行组件与 NeoFlow Redis Streams 三端口适配器已实现，并完成真实 NeoFlow 0.3 联调（成功闭环 + 取消控制，见 [联调说明](./neotask-v2.0-neoflow-integration.md)）。HTTPS webhook 出站适配器（D3）与 C6 可观测性/混沌/性能收口待续。C1 评审 E1–E10 已确认（2026-12-21）；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
+> 状态：2026-12-22 进展：C1 已落地；C2/C3/C4/C5 的核心运行组件、NeoFlow Redis Streams 三端口适配器与执行协调主动端口（Lease 续期 / Checkpoint 上报 / Inventory 上报）已实现，并完成真实 NeoFlow 0.3 联调（成功闭环 + 取消控制）。任务级暂停/恢复（`PAUSED`）已落地，`execution.pause` / `resume` 与通用 C1 控制消息均支持任务级语义。HTTPS webhook 出站适配器（D3）与 C6 可观测性/混沌/性能收口待续。C1 评审 E1–E10 已确认（2026-12-21）；执行契约第 12 节已冻结（2026-12-21），D1–D11 已收口（D9 已按任务级暂停/恢复更新）；前置的 v1.12.0 / v1.13.0 均已发布（2026-12-18 / 2026-12-20）
 > 版本归属：v2.0.0（major，按路线图定位为可选执行面接入）
 > 前置版本：v1.13.0（已发布 2026-12-20；v1.12.0 已发布 2026-12-18）
 > 关联文档：[neotask-roadmap.md](./neotask-roadmap.md)（第八节）、[neotask-execution-contract.md](./neotask-execution-contract.md)（第 12 节，2026-12-21 冻结）、[neotask-v2.0-delivery-semantics-design.md](./neotask-v2.0-delivery-semantics-design.md)、[neotask-v2.0-c1-design.md](./neotask-v2.0-c1-design.md)、[neotask-v1.13-plan.md](./neotask-v1.13-plan.md)、[neotask-v1.12-plan.md](./neotask-v1.12-plan.md)
-> 边界：只做执行面接入（任务入站、事件上报、实例注册三个单向端口）；DAG 拆解、状态推进、任务下发与放置策略归 NeoFlow；1.x 公开结构与本地行为不变，2.0 能力作为可选依赖提供
+> 边界：只做执行面接入（任务入站、事件上报、实例注册三个单向端口，以及 Lease 续期 / Checkpoint 上报 / Inventory 上报执行协调主动端口）；DAG 拆解、状态推进、任务下发与放置策略归 NeoFlow；1.x 公开结构与本地行为不变，2.0 能力作为可选依赖提供
 
 ## 0. 一句话范围
 
 在不改变 1.x 公开结构与本地使用方式的前提下，让 NeoTask 作为执行面被 NeoFlow 控制面驱动：
-新增 `TaskSource/TaskConsumer` 入站端口、`EventSink/EventReporter` 出站端口与
-`InstanceRegistry` 注册端口；传输以适配器边界隔离，核心包不绑定具体 MQ/SDK；未启用 2.0 时
-运行时零额外开销。
+新增 `TaskSource/TaskConsumer` 入站端口、`EventSink/EventReporter` 出站端口、
+`InstanceRegistry` 注册端口与 `ExecutionChannel/ExecutionReporter` 执行协调主动端口；
+传输以适配器边界隔离，核心包不绑定具体 MQ/SDK；未启用 2.0 时运行时零额外开销。
 
 ## 1. 开工前置条件
 
@@ -35,9 +35,10 @@
    快照；快照带 TTL 与采样时间；注册失败不影响本地执行。
 4. **控制消息**：经入站端口处理 `control.cancel` / `control.pause` / `control.resume` 等已定义
    指令，语义复用 1.x 本地控制，按 `message_id` 幂等。
-5. **可选与隔离**：2.0 作为可选 extras 提供；三个端口可各自使用不同传输；未安装/未启用时
+5. **可选与隔离**：2.0 作为可选 extras 提供；三端口与执行协调主动端口可各自使用不同传输；未安装/未启用时
    1.x 全量测试与性能无回退。
 6. **可观测性**：三端口独立指标（入站 lag/ack、出站 pending/retry/dead、注册心跳年龄与陈旧度）。
+7. **执行协调主动上报**：`ExecutionChannel` / `ExecutionReporter` 负责 Lease 续期、Checkpoint 上报与 Inventory 上报，按契约消息与定向响应完成确认。
 
 ### 非目标
 
@@ -69,9 +70,9 @@
 
 - 模块：`src/neotask/flow/` 可选子包 + extra `neotask[flow]`（仅声明 `redis`）；不导出到
   `neotask/__init__.py`，未 attach 时零额外对象/循环/连接。
-- 端口（`typing.Protocol`）：`TaskSource`、`EventSink`、`EventSource`、`InstanceRegistry`；
-  DTO（`SourceMessage` / `OutboundEvent` / `PublishResult` / `DeliveryRecord` /
-  `RegistrationPayload`）与契约 §12 错误码；提供 `Noop*` 与 `InMemory*` 实现。
+- 端口（`typing.Protocol`）：`TaskSource`、`EventSink`、`EventSource`、`InstanceRegistry`、
+  `ExecutionChannel`；DTO（`SourceMessage` / `OutboundEvent` / `PublishResult` / `DeliveryRecord` /
+  `RegistrationPayload`）与契约 §12 错误码；提供 `Noop*`、`InMemory*` 实现与 `InMemoryExecutionChannel`。
 - 配置入口（E2）：`FlowIntegration.attach(pool_or_scheduler, FlowConfig(...))`；不改
   `TaskPoolConfig` / `SchedulerConfig`；`TaskEngine` 不在 2.0.0 范围（E3）。
 - 核心扩展点（E5：全部落 2.0 分支，1.x 保持冻结）：
@@ -102,13 +103,31 @@
 - 已交付：`flow/inbound/consumer.py`、`flow/adapters/redis_stream.py` 的 Redis Stream `TaskSource`；支持 NeoFlow `execution.assign` 授权派发（租约/接受截止/能力/沙箱 fail-closed）与 C1 通用 `task.submit` 信封；重复投递幂等收敛、容量退避、拒绝/死信分类。
 - 死信分类与错误码已随第 12 节冻结；收件流程细节、背压上限待 C3 细化。
 
-### C4：控制消息（S3，已交付核心）
+### C4：控制消息（S3，已交付核心，含任务级暂停/恢复）
 
 - `control.cancel` / `control.pause` / `control.resume`：按 `message_id` 幂等；状态约束复用 1.x；
-  `pause` / `resume` 仅实例级（D9）。
-- 已交付：`execution.cancel` 在本地校验 `assignment_id + fencing_token` 后调用 `cancel_async`，并回写 NeoFlow `control.acknowledgement` / `control.result`；`execution.pause` / `resume` 按 D9 返回 `UNSUPPORTED_COMMAND`；通用 C1 `control.cancel/pause/resume` 复用本地控制。
+  携带 `task_id` 时作用于单任务，省略 `task_id` 时仍保留实例级队列暂停/恢复（D9 已更新）。
+- 已交付：`execution.cancel` / `pause` / `resume` 在本地校验 `assignment_id + fencing_token` 后分别调用
+  `cancel_async` / `pause_task_async` / `resume_task_async`，并回写 NeoFlow `control.acknowledgement` /
+  `control.result`；任务级暂停持久化为 `PAUSED`（保存/复用检查点并中断执行），恢复时注入最近检查点
+  并以 PENDING 重新入队；通用 C1 `control.cancel/pause/resume` 同时支持任务级与实例级。
 - 控制消息先于任务到达的有界退避重试（默认 5 次 / 60 秒）与控制死信（D4）；不预写 tombstone。
-- 消息类型、合法状态与错误码已随第 12 节冻结；实现细节待 C4。
+- 消息类型、合法状态与错误码已随第 12 节冻结。
+
+### C4.5：执行协调主动端口（已交付）
+
+- `ExecutionChannel` / `ExecutionReporter`（`flow/execution.py`）：周期扫描本地任务，完成三类主动上报：
+  - **Lease 续期**：在任务租约有效期的 2/3 处发送 `execution.lease.renewal`（主题
+    `in:execution.lease.renewal`），接收 `out:execution.lease.renew.<worker_instance_id>` 定向响应；
+    支持重试（新信封 `message_id`、同一 `renewal_id`）、成功续期与拒绝/过期处理。
+  - **Checkpoint 上报**：为新检查点版本发送 `execution.checkpoint.persisted`（主题
+    `in:execution.checkpoint`），接收 `out:execution.checkpoint.acknowledgement.<worker_instance_id>`；
+    未确认前按新 `message_id` 重试，确认后推进已上报版本。
+  - **Inventory 上报**：启动后立即并周期发送 `execution.inventory.reported`（主题
+    `in:runtime.inventory`），上报 PENDING/RUNNING/WAITING/PAUSED 与窗口内终态任务。
+- Redis Streams 适配器 `NeoFlowExecutionChannel` 已实现主题映射、响应消费组与死信；`FlowConfig.execution`
+  配置端口与周期参数；`NoopExecutionChannel` / `InMemoryExecutionChannel` 用于测试与未启用场景。
+- PAUSED 任务继续纳入 Lease 续期与 Inventory 上报，避免控制面在暂停期间将活动授权租约判为过期。
 
 ### C5：`InstanceRegistry` 能力/资源/用量与 `sandbox_support`（S4，已交付核心）
 
@@ -119,7 +138,7 @@
 
 ### C6：混合传输、可观测性、混沌、文档与示例（S5）
 
-- 三端口混合传输集成示例；单端口故障降级矩阵验证。
+- 三端口与执行协调主动端口混合传输集成示例；单端口故障降级矩阵验证。
 - 指标与结构化日志（带 `task_id` / `message_id` / `event_id` / `target_id` / `instance_id`）；
   不记录凭证与宿主路径。
 - 文档与示例收口（见第 11 节）；2.0 升级指南与 1.x 兼容声明。
@@ -172,7 +191,7 @@
 | D6 | `task.reclaimed` 持久化 | 纳入 2.0 C2 的 EventStore 生命周期集合（只增不改；未启用 EventStore 的 1.x 行为不变） |
 | D7 | 多进程转发租约 | 按 `target_id` 分片，复用 1.7.1 Redis 锁原语 + fence，默认 `lease_ttl = 30s`；目标侧按 `event_id` 幂等兜底；SQLite 单写入者单转发器 |
 | D8 | 多节点部署要求 | 多节点共享执行要求共享 Redis；SQLite 明确仅支持单节点（同一存储只对应一个执行节点，重派依赖 `assignment_generation`）；Memory 仅进程内/测试 |
-| D9 | `pause` 作用域 | 仅实例级；`control.pause` / `control.resume` 不需要 `task_id`，携带 `task_id` 按 `CONTROL_UNSUPPORTED` 处理；不定义任务级暂停 |
+| D9 | `pause` 作用域 | 支持任务级与实例级：携带 `task_id` 时任务进入 `PAUSED`（保存检查点、中断当前执行，可被 `cancel`），`resume` 从最近检查点恢复为 `PENDING` 重新入队；省略 `task_id` 时仅暂停接收端实例的本地拉取与准入，不影响在途任务 |
 | D10 | 批量与压缩 | 默认 `batch_max_events = 50`、`batch_max_bytes = 1 MiB`、`flush_interval = 1.0s`；2.0.0 默认不压缩（保留 `Content-Encoding: gzip` 协商）；重试 `base_delay = 1.0s`、×2、`max_delay = 60s`、`max_attempts = 10`、±20% 抖动 |
 | D11 | assignment generation | `data.__helpenx__.assignment_id`（1–255 字符）与 `assignment_generation`（int ≥ 1）成对出现；NeoTask 在 2.0 出站事件信封与结果视图原样回传，控制面拒绝旧代次；本地仍按 `task_id` 唯一 |
 
@@ -195,7 +214,7 @@
 
 ## 9. 测试与验收
 
-> 2026-12-21 已交付测试：v2.0 新增单元 55 例（v2.0 相关共 87 例，覆盖协议/适配器/出站/消费/注册/生命周期集成）；Redis 7 集成 2 例；真实 NeoFlow 联调 2 例（成功闭环与取消控制），运行方式见 [联调说明](./neotask-v2.0-neoflow-integration.md)。
+> 2026-12-22 已交付测试：v2.0 单元测试覆盖协议/适配器/出站/消费/注册/生命周期集成、执行协调主动端口（Lease 续期、Checkpoint 上报、Inventory 上报）与任务级暂停/恢复；Redis 7 集成 2 例；真实 NeoFlow 联调 2 例（成功闭环与取消控制），运行方式见 [联调说明](./neotask-v2.0-neoflow-integration.md)。
 
 ### 单元 / 集成 / 混沌 / 性能（骨架，详见设计文档第十一节）
 

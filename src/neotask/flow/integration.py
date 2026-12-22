@@ -66,7 +66,7 @@ class FlowIntegration:
         self._config = config
         self._ports: list[Any] = []
         self._consumer: TaskConsumer | None = None
-        self._reporter: EventReporter | None = None
+        self._reporters: list[EventReporter] = []
         self._registry_reporter: RegistryReporter | None = None
         self._execution_reporter: ExecutionReporter | None = None
         self._started = False
@@ -119,7 +119,11 @@ class FlowIntegration:
 
     @property
     def reporter(self) -> EventReporter | None:
-        return self._reporter
+        return self._reporters[0] if self._reporters else None
+
+    @property
+    def reporters(self) -> tuple[EventReporter, ...]:
+        return tuple(self._reporters)
 
     @property
     def registry_reporter(self) -> RegistryReporter | None:
@@ -156,20 +160,21 @@ class FlowIntegration:
                 raise ValueError("FlowConfig.inbound requires sqlite or redis storage backend")
             ports.append(source)
 
-        if config.outbound is not None:
-            sink = config.outbound.sink
-            _require_methods("outbound.sink", sink, ("start", "stop", "publish"))
+        if config.outbound_configs:
             if not self._pool._config.event_store.enabled:
                 raise ValueError(
                     "FlowConfig.outbound requires TaskPoolConfig.event_store.enabled=True"
                 )
-            for extra_source in config.outbound.extra_sources:
-                _require_methods(
-                    "outbound.extra_sources",
-                    extra_source,
-                    ("list_after", "latest_sequence"),
-                )
-            ports.append(sink)
+            for outbound in config.outbound_configs:
+                sink = outbound.sink
+                _require_methods("outbound.sink", sink, ("start", "stop", "publish"))
+                for extra_source in outbound.extra_sources:
+                    _require_methods(
+                        "outbound.extra_sources",
+                        extra_source,
+                        ("list_after", "latest_sequence"),
+                    )
+                ports.append(sink)
 
         if config.registry is not None:
             transport = config.registry.transport
@@ -217,13 +222,17 @@ class FlowIntegration:
                 neotask_instance_id=neotask_instance_id,
                 supported_capabilities=supported_capabilities,
             )
-        if config.outbound is not None:
-            self._reporter = EventReporter(
-                self._pool,
-                config.outbound,
-                _build_delivery_repository(self._pool),
-                owner=f"{neotask_instance_id or 'neotask'}-{uuid.uuid4().hex[:8]}",
-            )
+        if config.outbound_configs:
+            owner_prefix = neotask_instance_id or "neotask"
+            for outbound in config.outbound_configs:
+                self._reporters.append(
+                    EventReporter(
+                        self._pool,
+                        outbound,
+                        _build_delivery_repository(self._pool),
+                        owner=f"{owner_prefix}-{uuid.uuid4().hex[:8]}",
+                    )
+                )
         if config.registry is not None:
             instance_id = config.registry.instance_id or getattr(
                 registry_transport, "neotask_instance_id", None
@@ -263,9 +272,9 @@ class FlowIntegration:
             if self._consumer is not None:
                 await self._consumer.on_start()
                 started_components.append(self._consumer)
-            if self._reporter is not None:
-                await self._reporter.on_start()
-                started_components.append(self._reporter)
+            for reporter in self._reporters:
+                await reporter.on_start()
+                started_components.append(reporter)
             if self._registry_reporter is not None:
                 await self._registry_reporter.on_start()
                 started_components.append(self._registry_reporter)
@@ -284,7 +293,7 @@ class FlowIntegration:
                 except Exception as exc:
                     error(f"Flow port stop after failed start: {exc}")
             self._consumer = None
-            self._reporter = None
+            self._reporters = []
             self._registry_reporter = None
             self._execution_reporter = None
             raise
@@ -296,9 +305,9 @@ class FlowIntegration:
                 await self._consumer.on_shutdown_begin()
             except Exception as exc:
                 error(f"Flow consumer shutdown_begin failed: {exc}")
-        if self._reporter is not None:
+        for reporter in self._reporters:
             try:
-                await self._reporter.on_shutdown_begin()
+                await reporter.on_shutdown_begin()
             except Exception as exc:
                 error(f"Flow reporter shutdown_begin failed: {exc}")
         if self._registry_reporter is not None:
@@ -323,9 +332,9 @@ class FlowIntegration:
                 await self._execution_reporter.on_stop()
             except Exception as exc:
                 error(f"Flow execution stop failed: {exc}")
-        if self._reporter is not None:
+        for reporter in reversed(self._reporters):
             try:
-                await self._reporter.on_stop()
+                await reporter.on_stop()
             except Exception as exc:
                 error(f"Flow reporter stop failed: {exc}")
         if self._consumer is not None:
@@ -334,7 +343,7 @@ class FlowIntegration:
             except Exception as exc:
                 error(f"Flow consumer stop failed: {exc}")
         self._consumer = None
-        self._reporter = None
+        self._reporters = []
         self._registry_reporter = None
         self._execution_reporter = None
         for port in reversed(self._ports):

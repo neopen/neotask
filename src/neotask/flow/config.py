@@ -180,24 +180,43 @@ class FlowConfig:
     outbound: OutboundConfig | None = None
     registry: RegistryConfig | None = None
     execution: ExecutionConfig | None = None
+    extra_outbounds: tuple[OutboundConfig, ...] = ()
 
     def __post_init__(self) -> None:
-        if (
+        self.extra_outbounds = tuple(self.extra_outbounds or ())
+        for extra in self.extra_outbounds:
+            if not isinstance(extra, OutboundConfig):
+                raise TypeError(
+                    f"extra_outbounds must contain OutboundConfig, got {type(extra)!r}"
+                )
+        for name, option, expected in (
+            ("inbound", self.inbound, InboundConfig),
+            ("outbound", self.outbound, OutboundConfig),
+            ("registry", self.registry, RegistryConfig),
+            ("execution", self.execution, ExecutionConfig),
+        ):
+            if option is not None and not isinstance(option, expected):
+                raise TypeError(
+                    f"{name} must be {expected.__name__}, got {type(option)!r}"
+                )
+        if not self.outbound_configs and (
             self.inbound is None
-            and self.outbound is None
             and self.registry is None
             and self.execution is None
         ):
             raise ValueError(
                 "FlowConfig requires at least one of inbound/outbound/registry/execution"
             )
-        for name, value, expected in (
-            ("inbound", self.inbound, InboundConfig),
-            ("outbound", self.outbound, OutboundConfig),
-            ("registry", self.registry, RegistryConfig),
-            ("execution", self.execution, ExecutionConfig),
-        ):
-            if value is not None and not isinstance(value, expected):
-                raise TypeError(
-                    f"{name} must be {expected.__name__}, got {type(value)!r}"
+        seen_targets: set[str] = set()
+        for outbound in self.outbound_configs:
+            if outbound.target_id in seen_targets:
+                raise ValueError(
+                    f"outbound target_id must be unique: {outbound.target_id!r}"
                 )
+            seen_targets.add(outbound.target_id)
+
+    @property
+    def outbound_configs(self) -> tuple[OutboundConfig, ...]:
+        """所有已启用的出站目标配置（主目标在首位）。"""
+        primary = (self.outbound,) if self.outbound is not None else ()
+        return primary + self.extra_outbounds

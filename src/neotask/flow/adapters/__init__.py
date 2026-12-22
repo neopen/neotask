@@ -19,6 +19,11 @@ from neotask.flow.adapters.redis_stream import (
     NeoFlowTaskSource,
     RedisStreamTransport,
 )
+from neotask.flow.adapters.webhook import (
+    WebhookConfig,
+    WebhookEventSink,
+    WebhookInstanceRegistry,
+)
 
 __all__ = [
     "NeoFlowAdapter",
@@ -28,4 +33,7 @@ __all__ = [
     "NeoFlowInstanceRegistry",
     "NeoFlowTaskSource",
     "RedisStreamTransport",
+    "WebhookConfig",
+    "WebhookEventSink",
+    "WebhookInstanceRegistry",
 ]

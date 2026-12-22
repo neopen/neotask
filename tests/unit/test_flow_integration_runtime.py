@@ -202,7 +202,93 @@ class TestFlowIntegrationRuntime:
         assert registry.reports[-1].status == "stopped"
 
 
+class _AlwaysFailSink:
+    def __init__(self):
+        self.started = False
+        self.attempts = 0
+
+    async def start(self):
+        self.started = True
+
+    async def stop(self):
+        self.started = False
+
+    async def publish(self, events, *, target_id):
+        self.attempts += 1
+        raise RuntimeError("target unavailable")
+
+
 class TestFlowIntegrationPortsWiring:
+    async def test_extra_outbounds_isolated_from_primary_failure(self, tmp_path):
+        async def handler(_data):
+            return {"ok": True}
+
+        pool = TaskPool(executor=handler, config=_pool_config(tmp_path))
+        failing = _AlwaysFailSink()
+        healthy = InMemoryEventSink()
+        integration = FlowIntegration.attach(
+            pool,
+            FlowConfig(
+                outbound=OutboundConfig(
+                    sink=failing,
+                    target_id="broken-target",
+                    retry_max_attempts=1,
+                    retry_base_delay=0.01,
+                    retry_max_delay=0.05,
+                    retry_jitter=0.0,
+                    poll_interval=0.02,
+                ),
+                extra_outbounds=(
+                    OutboundConfig(
+                        sink=healthy,
+                        target_id="healthy-target",
+                        retry_max_attempts=3,
+                        retry_base_delay=0.01,
+                        retry_max_delay=0.05,
+                        retry_jitter=0.0,
+                        poll_interval=0.02,
+                    ),
+                ),
+            ),
+        )
+        pool.start()
+        try:
+            assert len(integration.reporters) == 2
+            assert integration.reporter is integration.reporters[0]
+            assert [r._config.target_id for r in integration.reporters] == [
+                "broken-target",
+                "healthy-target",
+            ]
+            assert failing.started and healthy.started
+            pool.submit({"value": 1})
+
+            import asyncio
+
+            deadline = time.monotonic() + 8.0
+            healthy_ok = False
+            dead_ok = False
+            while time.monotonic() < deadline and not (healthy_ok and dead_ok):
+                healthy_ok = any(
+                    event.event_type == "task.completed"
+                    for _, batch in healthy.batches
+                    for event in batch
+                )
+                dead_ok = bool(
+                    await integration.reporters[0].repository.list_dead(
+                        "broken-target"
+                    )
+                )
+                if not (healthy_ok and dead_ok):
+                    await asyncio.sleep(0.02)
+            assert healthy_ok
+            assert dead_ok
+            assert failing.attempts >= 1
+            assert integration.reporters[0].repository is not integration.reporters[1].repository
+        finally:
+            pool.shutdown(graceful=False, timeout=2)
+        assert failing.started is False
+        assert healthy.started is False
+
     async def test_components_created_only_for_configured_ports(self, tmp_path):
         pool = TaskPool(config=_pool_config(tmp_path))
         integration = FlowIntegration.attach(

@@ -235,6 +235,23 @@ class TestFlowConfigValidation:
             RegistryConfig(transport=InMemoryInstanceRegistry(), instance_id="")
         with pytest.raises(TypeError):
             FlowConfig(inbound="bad")
+        with pytest.raises(TypeError):
+            FlowConfig(outbound="bad")
+        with pytest.raises(TypeError):
+            FlowConfig(extra_outbounds=("bad",))
+        with pytest.raises(ValueError, match="unique"):
+            FlowConfig(
+                outbound=OutboundConfig(sink=InMemoryEventSink(), target_id="dup"),
+                extra_outbounds=(
+                    OutboundConfig(sink=InMemoryEventSink(), target_id="dup"),
+                ),
+            )
+        only_extra = FlowConfig(
+            extra_outbounds=(
+                OutboundConfig(sink=InMemoryEventSink(), target_id="webhook-a"),
+            )
+        )
+        assert [item.target_id for item in only_extra.outbound_configs] == ["webhook-a"]
 
 
 class TestFlowIntegrationAttach:

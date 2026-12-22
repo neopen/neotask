@@ -421,7 +421,7 @@ class TaskConsumer:
             await self._ack(message)
             return True
 
-        if command_type != "CANCEL":
+        if command_type not in ("CANCEL", "PAUSE", "RESUME"):
             rejection_code = "UNSUPPORTED_COMMAND"
             await self._control_ack(
                 control_id,
@@ -443,7 +443,7 @@ class TaskConsumer:
                 subject_id,
                 accepted=False,
                 rejection_code="INVALID_TARGET",
-                rejection_message="cancel requires target.task_id",
+                rejection_message=f"{command_type.lower()} requires target.task_id",
             )
             await self._ack(message)
             return True
@@ -479,8 +479,10 @@ class TaskConsumer:
         status = task.get("status") if isinstance(task, Mapping) else getattr(task, "status", None)
         if isinstance(status, TaskStatus):
             terminal = status.is_terminal()
+            status_text = status.value
         else:
-            terminal = str(status).lower() in ("success", "failed", "cancelled")
+            status_text = str(status).lower()
+            terminal = status_text in ("success", "failed", "cancelled")
         if terminal:
             await self._control_ack(control_id, subject_type, subject_id, accepted=True)
             await self._control_result(
@@ -493,9 +495,35 @@ class TaskConsumer:
             await self._ack(message)
             self._stats["controls"] += 1
             return True
+        if command_type == "PAUSE" and status_text == TaskStatus.PAUSED.value:
+            await self._control_ack(control_id, subject_type, subject_id, accepted=True)
+            await self._control_result(
+                control_id, subject_type, subject_id, "COMPLETED", "task already paused"
+            )
+            await self._ack(message)
+            self._stats["controls"] += 1
+            return True
+        if command_type == "RESUME" and status_text != TaskStatus.PAUSED.value:
+            await self._control_ack(control_id, subject_type, subject_id, accepted=True)
+            await self._control_result(
+                control_id,
+                subject_type,
+                subject_id,
+                "NOT_APPLICABLE",
+                f"task is {status_text}",
+            )
+            await self._ack(message)
+            self._stats["controls"] += 1
+            return True
 
+        if command_type == "CANCEL":
+            handler, verb, result_message = self._pool.cancel_async, "cancelled", "task cancelled"
+        elif command_type == "PAUSE":
+            handler, verb, result_message = self._pool.pause_task_async, "paused", "task paused"
+        else:
+            handler, verb, result_message = self._pool.resume_task_async, "resumed", "task resumed"
         try:
-            cancelled = bool(await self._pool.cancel_async(task_id))
+            applied = bool(await handler(task_id))
         except Exception as exc:
             if delivery_count >= self._config.control_retry_max_attempts:
                 await self._control_ack(
@@ -510,20 +538,20 @@ class TaskConsumer:
                 return False
             await self._retry_message(message, delivery_count)
             return False
-        if not cancelled:
+        if not applied:
             await self._control_ack(
                 control_id,
                 subject_type,
                 subject_id,
                 accepted=False,
                 rejection_code="INVALID_STATE",
-                rejection_message="task could not be cancelled in its current state",
+                rejection_message=f"task could not be {verb} in its current state",
             )
             await self._ack(message)
             return True
         await self._control_ack(control_id, subject_type, subject_id, accepted=True)
         await self._control_result(
-            control_id, subject_type, subject_id, "COMPLETED", "task cancelled"
+            control_id, subject_type, subject_id, "COMPLETED", result_message
         )
         self._stats["controls"] += 1
         await self._ack(message)
@@ -629,11 +657,19 @@ class TaskConsumer:
                 await self._ack(message)
                 return True
             if envelope.message_type == "control.pause":
-                await self._pool.pause_async()
+                control_task_id = control.get("task_id")
+                if isinstance(control_task_id, str) and control_task_id:
+                    await self._pool.pause_task_async(control_task_id)
+                else:
+                    await self._pool.pause_async()
                 await self._ack(message)
                 return True
             if envelope.message_type == "control.resume":
-                await self._pool.resume_async()
+                control_task_id = control.get("task_id")
+                if isinstance(control_task_id, str) and control_task_id:
+                    await self._pool.resume_task_async(control_task_id)
+                else:
+                    await self._pool.resume_async()
                 await self._ack(message)
                 return True
         except Exception as exc:

@@ -168,10 +168,12 @@ def validate_envelope(document: Any) -> ValidatedEnvelope:
                     "control.cancel requires a non-empty task_id",
                 )
         elif raw_control.get("task_id") not in (None, ""):
-            raise InboundValidationError(
-                InboundErrorCode.CONTROL_UNSUPPORTED,
-                f"{message_type} only supports instance scope in 2.0",
-            )
+            control_task_id = raw_control.get("task_id")
+            if not isinstance(control_task_id, str):
+                raise InboundValidationError(
+                    InboundErrorCode.SCHEMA_INVALID,
+                    f"{message_type} task_id must be a string",
+                )
         control = raw_control
 
     return ValidatedEnvelope(

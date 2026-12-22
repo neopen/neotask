@@ -29,6 +29,7 @@ class TaskStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
     WAITING = "waiting"
+    PAUSED = "paused"
     SUCCESS = "success"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -395,6 +396,26 @@ class Task:
         self.completed_at = datetime.now(timezone.utc)
         self.duration_ms = _elapsed_ms(self.started_at, self.completed_at)
 
+    def pause(self) -> None:
+        """Mark the task as paused while preserving data and checkpoint."""
+        self.status = TaskStatus.PAUSED
+        self.node_id = ""
+        self.started_at = None
+        self.queue_wait_ms = None
+
+    def resume_from_pause(self) -> None:
+        """Move a paused task back to PENDING for re-execution."""
+        self.status = TaskStatus.PENDING
+        self.started_at = None
+        self.completed_at = None
+        self.node_id = ""
+        self.queue_wait_ms = None
+        self.duration_ms = None
+        self.error = None
+        self.error_info = None
+        self.failure_reason = None
+        self.restore_pending = False
+
     def cancel(self) -> None:
         """Mark task as cancelled."""
         self.status = TaskStatus.CANCELLED
@@ -469,6 +490,7 @@ class TaskStats:
         pending: int = 0,
         running: int = 0,
         waiting: int = 0,
+        paused: int = 0,
         completed: int = 0,
         failed: int = 0,
         cancelled: int = 0,
@@ -477,6 +499,7 @@ class TaskStats:
         self.pending = pending
         self.running = running
         self.waiting = waiting
+        self.paused = paused
         self.completed = completed
         self.failed = failed
         self.cancelled = cancelled

@@ -2245,11 +2245,12 @@ class TaskLifecycleManager:
         if not task:
             return False
 
-        # 待处理、运行中与等待中的任务都可以取消
+        # 待处理、运行中、等待中与已暂停的任务都可以取消
         if task.status not in (
             TaskStatus.PENDING,
             TaskStatus.RUNNING,
             TaskStatus.WAITING,
+            TaskStatus.PAUSED,
         ):
             return False
 
@@ -2297,6 +2298,85 @@ class TaskLifecycleManager:
         )
 
         await self._notify_dependents(task_id, TaskStatus.CANCELLED)
+        return True
+
+    async def pause_task(self, task_id: str) -> bool:
+        """把执行中的任务持久化为 ``PAUSED`` 并保留可恢复检查点。"""
+        task = await self.get_task(task_id)
+        if not task:
+            return False
+        if task.status not in (
+            TaskStatus.PENDING,
+            TaskStatus.RUNNING,
+            TaskStatus.WAITING,
+        ):
+            return False
+
+        old_status = task.status
+        expected = await self._running_origin(task_id, old_status)
+        if self._checkpoint_repo is not None:
+            if await self._checkpoint_repo.load_latest(task_id) is None:
+                await self.save_checkpoint(task_id, {})
+            refreshed = await self.get_task(task_id, refresh=True)
+            if refreshed is not None:
+                task = refreshed
+
+        shadow = self._shadow_task(task, deepcopy_data=False)
+        shadow.pause()
+        event_data = {"old_status": old_status.value}
+        if not await self._task_repo.save_fields_if_status(
+                shadow,
+                ("status", "node_id", "started_at", "queue_wait_ms"),
+                expected,
+                events=self._event_drafts(
+                    EventType.PAUSED, task_id, event_data
+                ),
+        ):
+            self._cache_discard(task_id)
+            warning(
+                f"Cannot pause task {task_id}: "
+                "status changed by another executor"
+            )
+            return False
+        self._clear_progress_flush(task_id)
+        if self._cache_enabled:
+            self._cache_put(task_id, shadow)
+        await self._emit_event(EventType.PAUSED, task_id, event_data)
+        return True
+
+    async def resume_paused_task(self, task_id: str) -> bool:
+        """把 ``PAUSED`` 任务恢复为 ``PENDING`` 并注入最近检查点。"""
+        task = await self.get_task(task_id, refresh=True)
+        if not task or task.status != TaskStatus.PAUSED:
+            return False
+
+        shadow = self._shadow_task(task)
+        shadow.resume_from_pause()
+        await self.resume_from_checkpoint(shadow)
+        fields = [
+            "status", "started_at", "completed_at", "node_id",
+            "queue_wait_ms", "duration_ms", "error", "error_info",
+            "failure_reason", "restore_pending", "data", "checkpoint_version",
+        ]
+        event_data = {"old_status": TaskStatus.PAUSED.value}
+        if not await self._task_repo.save_fields_if_status(
+                shadow,
+                tuple(fields),
+                TaskStatus.PAUSED,
+                events=self._event_drafts(
+                    EventType.RESUMED, task_id, event_data
+                ),
+        ):
+            self._cache_discard(task_id)
+            warning(
+                f"Cannot resume task {task_id}: "
+                "status changed by another executor"
+            )
+            return False
+        self._clear_progress_flush(task_id)
+        if self._cache_enabled:
+            self._cache_put(task_id, shadow)
+        await self._emit_event(EventType.RESUMED, task_id, event_data)
         return True
 
     async def reset_for_retry(self, task_id: str) -> bool:
@@ -2541,6 +2621,8 @@ class TaskLifecycleManager:
                         stats.running += 1
                     elif task.status == TaskStatus.WAITING:
                         stats.waiting += 1
+                    elif task.status == TaskStatus.PAUSED:
+                        stats.paused += 1
                     elif task.status == TaskStatus.SUCCESS:
                         stats.completed += 1
                     elif task.status == TaskStatus.FAILED:
@@ -2568,6 +2650,7 @@ class TaskLifecycleManager:
         stats.pending = counts.get(TaskStatus.PENDING, 0)
         stats.running = counts.get(TaskStatus.RUNNING, 0)
         stats.waiting = counts.get(TaskStatus.WAITING, 0)
+        stats.paused = counts.get(TaskStatus.PAUSED, 0)
         stats.completed = counts.get(TaskStatus.SUCCESS, 0)
         stats.failed = counts.get(TaskStatus.FAILED, 0)
         stats.cancelled = counts.get(TaskStatus.CANCELLED, 0)

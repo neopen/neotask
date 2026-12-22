@@ -143,6 +143,7 @@ class WorkerPool:
 
         self._workers: Dict[int, asyncio.Task] = {}
         self._running_tasks: Dict[str, asyncio.Task] = {}
+        self._paused_execs: Dict[str, asyncio.Task] = {}
         self._worker_stats: Dict[int, WorkerStats] = {}
         # 信号量延迟到 start() 中创建：Python 3.8 的 asyncio.Semaphore 在构造时
         # 就会绑定当前线程的事件循环，在无循环的调用方线程里构造会抛 RuntimeError。
@@ -273,6 +274,7 @@ class WorkerPool:
 
         self._workers.clear()
         self._running_tasks.clear()
+        self._paused_execs.clear()
         debug("All workers stopped")
 
     async def cancel_task(self, task_id: str) -> bool:
@@ -306,6 +308,31 @@ class WorkerPool:
             return True
         return False
 
+    async def pause_task(self, task_id: str) -> bool:
+        """暂停正在执行的任务，保留检查点并中断当前执行。"""
+        with self._lock:
+            exec_task = self._running_tasks.get(task_id)
+        if exec_task is None:
+            return False
+        if exec_task.done():
+            self._on_exec_task_done(task_id, exec_task)
+            return False
+        task = await self._lifecycle.get_task(task_id, refresh=True)
+        if task is None or task.status not in (
+            TaskStatus.PENDING,
+            TaskStatus.RUNNING,
+        ):
+            return False
+        if not await self._lifecycle.pause_task(task_id):
+            return False
+        with self._lock:
+            self._paused_execs[task_id] = exec_task
+        exec_task.add_done_callback(
+            lambda done_task: self._on_exec_task_done(task_id, done_task)
+        )
+        exec_task.cancel()
+        return True
+
     def _on_exec_task_done(self, task_id: str, exec_task: asyncio.Task) -> None:
         """任务协程结束后立即从运行表移除
 
@@ -316,6 +343,8 @@ class WorkerPool:
         with self._lock:
             if self._running_tasks.get(task_id) is exec_task:
                 self._running_tasks.pop(task_id, None)
+            if self._paused_execs.get(task_id) is exec_task:
+                self._paused_execs.pop(task_id, None)
 
     def active_count(self) -> int:
         """获取活跃worker数量"""
@@ -761,6 +790,14 @@ class WorkerPool:
                             )
                         except Exception as cost_err:
                             debug(f"Failed to persist cost for cancelled task {task_id}: {cost_err}")
+                    with self._lock:
+                        paused_cancel = (
+                            self._paused_execs.get(task_id) is asyncio.current_task()
+                        )
+                        if paused_cancel:
+                            self._paused_execs.pop(task_id, None)
+                    if paused_cancel:
+                        return
                     # 停机宽限期后可能对同一任务二次 cancel，收尾必须跑完，
                     # 否则任务停留在 RUNNING，只能等 ttl 兜底
                     await run_uninterruptibly(self._lifecycle.cancel_task(task_id))

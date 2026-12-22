@@ -206,6 +206,24 @@ class FakePool:
     async def resume_async(self):
         self.resumed += 1
 
+    async def pause_task_async(self, task_id):
+        task = self.tasks.get(task_id)
+        if task is None or task.status not in (
+            TaskStatus.PENDING,
+            TaskStatus.RUNNING,
+            TaskStatus.WAITING,
+        ):
+            return False
+        task.status = TaskStatus.PAUSED
+        return True
+
+    async def resume_task_async(self, task_id):
+        task = self.tasks.get(task_id)
+        if task is None or task.status != TaskStatus.PAUSED:
+            return False
+        task.status = TaskStatus.PENDING
+        return True
+
 
 NOW = protocol.parse_utc_epoch("2026-11-26T10:00:10Z")
 
@@ -368,20 +386,73 @@ class TestTaskConsumerControls:
         assert source.control_acks[0]["rejection_code"] == "INVALID_TARGET"
         assert pool.tasks["task-1001"].status == TaskStatus.PENDING
 
-    async def test_pause_unsupported_rejected(self):
+    async def test_pause_and_resume_running_task(self):
+        pool = FakePool()
+        source = RecordingSource()
+        consumer = make_consumer(pool, source)
+        await self._seed_task(pool, source, consumer)
+        pause = source.push(
+            neoframe(
+                "execution.pause",
+                control_document(
+                    control_id="ctrl-4",
+                    command_type="PAUSE",
+                    message_type="execution.pause",
+                ),
+                message_id="ctrl-4",
+            )
+        )
+        assert await consumer.process_message(pause) is True
+        assert pool.tasks["task-1001"].status == TaskStatus.PAUSED
+        assert source.control_acks[0]["accepted"] is True
+        assert source.control_results[0]["result_status"] == "COMPLETED"
+
+        resume = source.push(
+            neoframe(
+                "execution.resume",
+                control_document(
+                    control_id="ctrl-5",
+                    command_type="RESUME",
+                    message_type="execution.resume",
+                ),
+                message_id="ctrl-5",
+            )
+        )
+        assert await consumer.process_message(resume) is True
+        assert pool.tasks["task-1001"].status == TaskStatus.PENDING
+        assert source.control_acks[1]["accepted"] is True
+        assert source.control_results[1]["result_status"] == "COMPLETED"
+
+    async def test_pause_already_paused_is_idempotent(self):
+        pool = FakePool()
+        source = RecordingSource()
+        consumer = make_consumer(pool, source)
+        await self._seed_task(pool, source, consumer)
+        pool.tasks["task-1001"].status = TaskStatus.PAUSED
+        document = control_document(
+            control_id="ctrl-6",
+            command_type="PAUSE",
+            message_type="execution.pause",
+        )
+        message = source.push(neoframe("execution.pause", document, message_id="ctrl-6"))
+        assert await consumer.process_message(message) is True
+        assert source.control_acks[0]["accepted"] is True
+        assert source.control_results[0]["result_status"] == "COMPLETED"
+
+    async def test_resume_active_task_is_not_applicable(self):
         pool = FakePool()
         source = RecordingSource()
         consumer = make_consumer(pool, source)
         await self._seed_task(pool, source, consumer)
         document = control_document(
-            control_id="ctrl-4",
-            command_type="PAUSE",
-            message_type="execution.pause",
+            control_id="ctrl-7",
+            command_type="RESUME",
+            message_type="execution.resume",
         )
-        message = source.push(neoframe("execution.pause", document, message_id="ctrl-4"))
+        message = source.push(neoframe("execution.resume", document, message_id="ctrl-7"))
         assert await consumer.process_message(message) is True
-        assert source.control_acks[0]["accepted"] is False
-        assert source.control_acks[0]["rejection_code"] == "UNSUPPORTED_COMMAND"
+        assert source.control_acks[0]["accepted"] is True
+        assert source.control_results[0]["result_status"] == "NOT_APPLICABLE"
 
     async def test_expired_control_rejected(self):
         pool = FakePool()
@@ -456,6 +527,27 @@ class TestTaskConsumerGenericEnvelopes:
         assert await consumer.process_message(source.push(json.dumps(resume))) is True
         assert pool.paused == 1
         assert pool.resumed == 1
+
+    async def test_generic_task_level_pause_and_resume(self):
+        pool = FakePool()
+        source = RecordingSource()
+        consumer = make_consumer(pool, source)
+        await consumer._pool.submit_async(task_id="generic-pause", data={})
+        pause = {
+            "message_id": "m-pause-task",
+            "message_type": "control.pause",
+            "schema_version": 1,
+            "sent_at": 1764237600.0,
+            "control": {"task_id": "generic-pause"},
+        }
+        resume = dict(pause, message_id="m-resume-task")
+        resume["message_type"] = "control.resume"
+        assert await consumer.process_message(source.push(json.dumps(pause))) is True
+        assert pool.tasks["generic-pause"].status == TaskStatus.PAUSED
+        assert await consumer.process_message(source.push(json.dumps(resume))) is True
+        assert pool.tasks["generic-pause"].status == TaskStatus.PENDING
+        assert pool.paused == 0
+        assert pool.resumed == 0
 
 
 class _HeartbeatPool:

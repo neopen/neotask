@@ -433,6 +433,7 @@ class TaskPool:
         self._pending_count = 0
         self._running_count = 0
         self._waiting_count = 0
+        self._paused_count = 0
         self._completed_count = 0
         self._failed_count = 0
         self._cancelled_count = 0
@@ -635,6 +636,8 @@ class TaskPool:
             EventType.WAITING,
             EventType.SIGNAL_RECEIVED,
             EventType.SIGNAL_REVERTED,
+            EventType.PAUSED,
+            EventType.RESUMED,
         )
 
         # 计数器与指标合并为一个订阅方：同一事件不再为两者各起一个协程。
@@ -689,6 +692,12 @@ class TaskPool:
                 # signal 已发布但入队失败：计数回到 waiting 一侧
                 self._pending_count = max(0, self._pending_count - 1)
                 self._waiting_count += 1
+            elif event.event_type == EventType.PAUSED:
+                self._decrement_counter_locked(old_status or "running")
+                self._paused_count += 1
+            elif event.event_type == EventType.RESUMED:
+                self._paused_count = max(0, self._paused_count - 1)
+                self._pending_count += 1
 
     async def _record_metrics(self, event: TaskEvent) -> None:
         """按生命周期事件更新指标收集器"""
@@ -733,6 +742,8 @@ class TaskPool:
             self._running_count = max(0, self._running_count - 1)
         elif status == TaskStatus.WAITING.value:
             self._waiting_count = max(0, self._waiting_count - 1)
+        elif status == TaskStatus.PAUSED.value:
+            self._paused_count = max(0, self._paused_count - 1)
         elif status == TaskStatus.FAILED.value:
             self._failed_count = max(0, self._failed_count - 1)
         elif status == TaskStatus.SUCCESS.value:
@@ -2457,6 +2468,50 @@ class TaskPool:
             return True
         return await self._lifecycle.cancel_task(task_id)
 
+    def pause_task(self, task_id: str) -> bool:
+        """暂停单个任务并保留检查点（同步）"""
+        self._ensure_running()
+        return bool(self._run_coroutine(self.pause_task_async(task_id)))
+
+    async def pause_task_async(self, task_id: str) -> bool:
+        """暂停单个任务并保留检查点（异步）"""
+        task = await self._lifecycle.get_task(task_id, refresh=True)
+        if not task or task.status not in (
+            TaskStatus.PENDING,
+            TaskStatus.RUNNING,
+            TaskStatus.WAITING,
+        ):
+            return False
+        self._forget_unenqueued(task_id)
+        self._worker_pool.forget_pending_retry(task_id)
+        if await self._queue_scheduler.remove(task_id):
+            return await self._lifecycle.pause_task(task_id)
+        if await self._worker_pool.pause_task(task_id):
+            return True
+        return await self._lifecycle.pause_task(task_id)
+
+    def resume_task(self, task_id: str) -> bool:
+        """恢复已暂停的任务（同步）"""
+        self._ensure_running()
+        return bool(self._run_coroutine(self.resume_task_async(task_id)))
+
+    async def resume_task_async(self, task_id: str) -> bool:
+        """恢复已暂停的任务并从最近检查点重新执行（异步）"""
+        task = await self._lifecycle.get_task(task_id, refresh=True)
+        if not task or task.status != TaskStatus.PAUSED:
+            return False
+        if not await self._lifecycle.resume_paused_task(task_id):
+            return False
+        queued = await self._queue_scheduler.push_internal(
+            task_id,
+            SystemPriority.RESUME,
+            source=RequeueSource.RESUME,
+        )
+        if not queued:
+            await self._lifecycle.pause_task(task_id)
+            return False
+        return True
+
     def delete(self, task_id: str) -> bool:
         """删除任务（同步）"""
         return bool(self._run_coroutine(self.delete_async(task_id)))
@@ -2895,6 +2950,7 @@ class TaskPool:
                 "pending_count": self._pending_count,
                 "running_count": self._running_count,
                 "waiting_count": self._waiting_count,
+                "paused_count": self._paused_count,
                 "completed_count": self._completed_count,
                 "failed_count": self._failed_count,
             }
@@ -2910,6 +2966,7 @@ class TaskPool:
             "pending": stats.pending,
             "running": stats.running,
             "waiting": stats.waiting,
+            "paused": stats.paused,
             "completed": stats.completed,
             "failed": stats.failed,
             "cancelled": stats.cancelled,
@@ -2945,6 +3002,7 @@ class TaskPool:
             "pending": stats.pending,
             "running": stats.running,
             "waiting": stats.waiting,
+            "paused": stats.paused,
             "completed": stats.completed,
             "failed": stats.failed,
             "cancelled": stats.cancelled,
@@ -3068,6 +3126,7 @@ class TaskPool:
             "pending": counters["pending_count"],
             "running": counters["running_count"],
             "waiting": counters["waiting_count"],
+            "paused": counters["paused_count"],
             "completed": counters["completed_count"],
             "failed": counters["failed_count"],
             "cancelled": cancelled_count,

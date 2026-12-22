@@ -148,14 +148,21 @@ class TestEnvelope:
             _envelope(message_type="control.pause", control={})
         )
         assert pause.message_type == "control.pause"
+        task_pause = validate_envelope(
+            _envelope(
+                message_type="control.pause",
+                control={"task_id": "t1"},
+            )
+        )
+        assert task_pause.control == {"task_id": "t1"}
         with pytest.raises(InboundValidationError) as excinfo:
             validate_envelope(
                 _envelope(
                     message_type="control.pause",
-                    control={"task_id": "t1"},
+                    control={"task_id": 42},
                 )
             )
-        assert excinfo.value.code == InboundErrorCode.CONTROL_UNSUPPORTED
+        assert excinfo.value.code == InboundErrorCode.SCHEMA_INVALID
 
 
 class TestBuildSubmitKwargs:

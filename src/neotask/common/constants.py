@@ -64,6 +64,8 @@ class EventType:
     SIGNAL_RECEIVED = "task.signal_received"
     #: signal 已生效但重新入队失败、任务回退到 waiting 时发布
     SIGNAL_REVERTED = "task.signal_reverted"
+    PAUSED = "task.paused"
+    RESUMED = "task.resumed"
 
 
 class SystemPriority:
@@ -79,6 +81,7 @@ class SystemPriority:
     SIGNAL = -3      # signal 唤醒续跑（最高）
     TIMEOUT = -2     # 执行/等待超时后的重派
     RECOVERY = -1    # 启动恢复、死节点/孤儿回收
+    RESUME = -4      # 暂停任务恢复执行
     ALL = frozenset(range(MIN, MAX + 1))
 
 
@@ -88,6 +91,7 @@ class RequeueSource:
     SIGNAL = "signal"
     TIMEOUT = "timeout"
     RECOVERY = "recovery"
+    RESUME = "resume"
 
 
 class FailureReason:

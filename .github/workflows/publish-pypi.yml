@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CONTRACTS_VERSION: "0.4.0"
+  CONTRACTS_BASE_URL: "https://contracts.helpenx.com"
+
 jobs:
   # 构建 Job：将源码编译为 sdist (.tar.gz) 和 wheel (.whl) 文件
   release-build:
@@ -38,10 +42,41 @@ jobs:
           python -m pip install --upgrade pip
           pip install build twine
 
+      # 从版本化契约站点拉取并校验契约包，随 wheel/sdist 一起发布
+      - name: Fetch Shared Contracts
+        run: |
+          python scripts/sync_contracts_bundle.py \
+            --version "${CONTRACTS_VERSION}" \
+            --base-url "${CONTRACTS_BASE_URL}"
+
       # 执行打包命令
       - name: Build source and wheel distributions
         run: |
           python -m build
+
+      - name: Verify bundled contracts in distributions
+        run: |
+          python - <<'PY'
+          import glob
+          import tarfile
+          import zipfile
+
+          wheel = glob.glob("dist/*.whl")[0]
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_names = set(archive.namelist())
+          assert "neotask/contracts/bundle/schemas/index.json" in wheel_names
+          assert "neotask/contracts/bundle/publication-community.json" in wheel_names
+          assert any(name.endswith(".schema.json") for name in wheel_names)
+
+          sdist = glob.glob("dist/*.tar.gz")[0]
+          with tarfile.open(sdist) as archive:
+              sdist_names = archive.getnames()
+          assert any(
+              name.endswith("/src/neotask/contracts/bundle/schemas/index.json")
+              for name in sdist_names
+          )
+          print("bundled contract files verified in wheel and sdist")
+          PY
 
       # 检查打包产物中的 README 及描述信息是否符合 PyPI 格式规范
       - name: Check package metadata with twine

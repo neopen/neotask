@@ -24,6 +24,9 @@ include src/neotask/config/*.yaml
 recursive-include src/neotask/web/static *
 recursive-include src/neotask/web/templates *
 
+# Generated Shared Contracts bundle (kept local/gitignored; embedded for PyPI)
+recursive-include src/neotask/contracts/bundle *
+
 # Type hints for mypy
 recursive-include src/neotask *.pyi
 

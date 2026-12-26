@@ -151,7 +151,19 @@ include = ["neotask*"]
 exclude = ["tests*", "examples*", "docs*"]
 
 [tool.setuptools.package-data]
-neotask = ["py.typed", "web/static/*", "web/templates/*"]
+neotask = [
+    "py.typed",
+    "web/static/*",
+    "web/templates/*",
+    "contracts/bundle/LICENSE",
+    "contracts/bundle/README.md",
+    "contracts/bundle/SHA256SUMS",
+    "contracts/bundle/publication-community.json",
+    "contracts/bundle/profiles/*.json",
+    "contracts/bundle/schemas/*.json",
+    "contracts/bundle/schemas/*/*.json",
+    "contracts/bundle/schemas/*/*/*.json",
+]
 
 # ========== 代码格式化工具配置 ==========
 

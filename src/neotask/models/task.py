@@ -42,12 +42,17 @@ class TaskStatus(str, Enum):
 
     @classmethod
     def from_value(cls, value: Any) -> "TaskStatus":
-        """按小写值或成员名还原状态，未知/缺失时回退到 ``PENDING``"""
+        """按小写值或成员名还原状态；未知/缺失回退到 ``PENDING``。
+
+        ``PAUSED`` 属于 NeoTask 2.0 状态，1.x 明确拒绝读取而不是回退为 ``PENDING``。
+        """
         if isinstance(value, cls):
             return value
         text = str(value or "").strip()
         if not text:
             return cls.PENDING
+        if text.upper() == "PAUSED":
+            raise ValueError("PAUSED requires NeoTask 2.0; NeoTask 1.x cannot read paused tasks")
         try:
             return cls(text.lower())
         except ValueError:

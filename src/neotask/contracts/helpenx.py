@@ -75,6 +75,7 @@ _CONTRACT_TO_NATIVE_STATUS: dict[str, str] = {
     "SCHEDULED": "scheduled",
     "RUNNING": "running",
     "WAITING": "waiting",
+    "PAUSED": "paused",
     "SUCCEEDED": "success",
     "FAILED": "failed",
     "CANCELLED": "cancelled",
@@ -112,12 +113,10 @@ def map_status_to_contract(status: Any) -> str:
 def map_status_from_contract(status: Any) -> str:
     """共享契约 TaskState 规范状态映射为 NeoTask 原生状态值。
 
-    ``PAUSED`` 属于 NeoTask 2.0 能力，1.x 适配层明确拒绝而不是伪造。
+    包含 NeoTask 2.0 的 ``PAUSED`` 状态；1.x 适配层不提供该映射。
     """
     raw = getattr(status, "value", status)
     text = str(raw or "").strip().upper()
-    if text == "PAUSED":
-        raise ValueError("PAUSED requires NeoTask 2.0; 1.x adapter cannot map it")
     mapped = _CONTRACT_TO_NATIVE_STATUS.get(text)
     if mapped is None:
         raise ValueError(f"unknown contract task status: {status!r}")

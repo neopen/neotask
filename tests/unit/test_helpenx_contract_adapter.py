@@ -75,10 +75,13 @@ def test_status_and_priority_mapping():
     """状态与优先级按共享契约规范词表双向映射。"""
     assert map_status_to_contract(TaskStatus.PENDING) == "PENDING"
     assert map_status_to_contract(TaskStatus.SUCCESS) == "SUCCEEDED"
+    assert map_status_to_contract(TaskStatus.PAUSED) == "PAUSED"
     assert map_status_to_contract("paused") == "PAUSED"
     assert map_status_from_contract("SUCCEEDED") == "success"
-    with pytest.raises(ValueError):
-        map_status_from_contract("PAUSED")
+    assert map_status_from_contract("PAUSED") == TaskStatus.PAUSED.value
+    assert map_status_from_contract("paused") == TaskStatus.PAUSED.value
+    with pytest.raises(ValueError, match="unknown contract task status"):
+        map_status_from_contract("UNKNOWN")
     with pytest.raises(ValueError):
         map_status_to_contract("broken")
 

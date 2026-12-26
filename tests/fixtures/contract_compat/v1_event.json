@@ -1,0 +1,17 @@
+{
+  "event_id": "evt_3",
+  "sequence": 3,
+  "event_type": "task.completed",
+  "task_id": "compat-v1-task-001",
+  "timestamp": 1797552000.0,
+  "node_id": "compat-node",
+  "schema_version": 1,
+  "data": {
+    "film_plan": {
+      "schema": "penshot.film_plan",
+      "script": "第一场 夜晚 街道"
+    },
+    "success": true
+  },
+  "event_class": "lifecycle"
+}

@@ -65,6 +65,9 @@ pip install -e ".[dev]"
 
 # 5. 验证安装
 pytest tests/ -v
+
+# 6. 可选：生成包内 Shared Contracts 契约包（用于验证 wheel/sdist 打包）
+python scripts/sync_contracts_bundle.py --version 0.4.0
 ```
 
 
@@ -600,7 +603,7 @@ Fixes #123
 1. 向 `main` 合并符合 [Conventional Commits](https://www.conventionalcommits.org/) 的提交（`fix:` → PATCH，`feat:` → MINOR，`feat!:` / `BREAKING CHANGE` → MAJOR；默认按 PATCH）
 2. `.github/workflows/release-please.yml` 创建或更新 Release PR，自动修改 `pyproject.toml`、`src/neotask/__init__.py`、`CHANGELOG.md` 与 `.github/.release-please-manifest.json`
 3. 合并 Release PR 后自动创建 `vX.Y.Z` 标签和 GitHub Release
-4. Release 发布后 `.github/workflows/publish-pypi.yml` 自动构建并发布到 PyPI（也可通过 `workflow_dispatch` 指定 tag 手动发布）
+4. Release 发布后 `.github/workflows/publish-pypi.yml` 自动构建并发布到 PyPI（也可通过 `workflow_dispatch` 指定 tag 手动发布）；构建前会从 `https://contracts.helpenx.com` 拉取并校验固定版本的 Shared Contracts 契约包，随 wheel/sdist 内嵌发布
 
 > 开发分支无需手动改版本号，保持与 `main` 已发布版本一致即可，由 Release PR 统一提升。
 
@@ -626,6 +629,7 @@ git push origin main
 git push origin v1.0.5
 
 # 6. 手工创建 GitHub Release（触发 publish-pypi 工作流），或本地构建后上传
+python scripts/sync_contracts_bundle.py --version 0.4.0
 python -m build
 twine upload dist/*
 ```

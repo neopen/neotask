@@ -201,7 +201,10 @@ from neotask.worker.supervisor import SupervisorConfig, WorkerSupervisor
 # HelpenX 共享契约适配层
 from neotask.contracts import (
     CONTRACT_VERSION as HELPENX_CONTRACT_VERSION,
+    ContractBundle,
+    ContractBundleError,
     HelpenXContractAdapter,
+    load_contract_bundle,
 )
 
 __all__ = [
@@ -209,7 +212,10 @@ __all__ = [
     "__version__",
     "__author__",
     "HELPENX_CONTRACT_VERSION",
+    "ContractBundle",
+    "ContractBundleError",
     "HelpenXContractAdapter",
+    "load_contract_bundle",
 
     # API
     "MetricsSubscription",

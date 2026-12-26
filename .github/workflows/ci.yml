@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CONTRACTS_VERSION: "0.4.0"
+  CONTRACTS_BASE_URL: "https://contracts.helpenx.com"
+
 jobs:
   ci-checks:
     name: CI Checks (Python ${{ matrix.python-version }})
@@ -45,6 +49,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+
+      - name: Fetch Shared Contracts
+        run: |
+          python scripts/sync_contracts_bundle.py \
+            --version "${CONTRACTS_VERSION}" \
+            --base-url "${CONTRACTS_BASE_URL}"
 
       - name: Install dependencies
         run: |

@@ -23,13 +23,12 @@ from typing import TYPE_CHECKING, Any
 
 from neotask.common.error_codes import TaskErrorCode
 from neotask.common.exceptions import TaskAlreadyExistsError
+from neotask.contracts.bundle import CONTRACT_VERSION
 from neotask.models.task import TaskPriority, TaskStatus
 
 if TYPE_CHECKING:
     from neotask.api.task_pool import TaskPool
 
-#: 当前适配的 HelpenX 共享契约版本
-CONTRACT_VERSION = "0.4.0"
 #: 规范事件版本
 CONTRACT_EVENT_VERSION = "1.0.0"
 #: 放在 ``data`` 中的 HelpenX 元数据保留键

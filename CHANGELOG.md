@@ -6,6 +6,42 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [2.0.0rc1](https://github.com/neopen/neotask/compare/v1.13.0...v2.0.0rc1) (2026-12-26)
+
+> 预发布版本（RC）：`pip install neotask` 默认仍解析到 1.x；验证请使用 `pip install --pre "neotask>=2,<3"` 或 `pip install neotask==2.0.0rc1`。
+
+### Features (新功能)
+
+* 新增可选 `neotask.flow` 执行面子包与 `neotask[flow]` extra：通过 `FlowIntegration.attach()` 接入 NeoFlow 任务入站、事件出站、实例注册与执行协调主动端口；未启用时 1.x 路径零额外开销
+* 入站 `TaskSource` / `TaskConsumer`：事务性收件与 ACK、按 `task_id` / `idempotency_key` 查重、控制消息幂等与早到重试、拒绝/死信分类；支持 NeoFlow `execution.assign` 与通用 `task.submit` 信封
+* 出站 `EventSink` / `EventReporter`：基于 EventStore 的独立 Delivery State、至少一次投递、指数退避、按目标隔离死信与重放、多目标 `FlowConfig.extra_outbounds`；新增标准库 HTTPS `WebhookEventSink` / `WebhookInstanceRegistry`
+* 实例注册与执行协调：`InstanceRegistry` 周期上报心跳、能力、资源与 `sandbox_support`；`ExecutionChannel` / `ExecutionReporter` 完成 Lease 续期、Checkpoint 上报与 Inventory 上报
+* 任务级暂停/恢复：`TaskStatus.PAUSED`、`pause()` / `resume_from_pause()`、`pause_async()` / `resume_async()`，恢复时注入最近检查点并重新入队；`PAUSED` 任务继续参与 Lease 续期与 Inventory 上报
+* 可观测性：`FlowIntegration.collect_metrics()` / `render_metrics()`、四端口 Prometheus 指标与携带上下文字段的结构化日志
+* Shared Contracts 0.4.0 契约包构建期内嵌与运行期缓存、`load_contract_bundle()`；2.x 适配层支持 PAUSED 反向映射，并补充 1.x/2.x 跨版本兼容测试
+* 新增混合传输与端口降级示例 `examples/40_flow_mixed_transport.py`、`examples/41_flow_port_resilience.py`
+
+### Bug Fixes (问题修复)
+
+* SQLite 事务取消时回滚，避免嵌套事务状态残留
+
+### Documentation (文档更新)
+
+* 新增 v2.0 升级指南、执行协调主动端口与任务级暂停/恢复说明、NeoFlow 联调说明与 1.x/2.x 兼容边界说明
+* 适配层页面与 README 文档链接迁移至官网；补充契约包分发与版本线安装约束
+
+### Tests (测试)
+
+* 覆盖端口协议、Redis Streams 与 HTTPS Webhook 适配器、入站/出站/注册/执行协调、任务级暂停恢复、可观测性、混沌恢复、性能与示例实跑
+* 真实 NeoFlow 0.3 联调覆盖成功闭环、取消控制、Lease 续期、Checkpoint/Inventory 上报与任务级 pause-resume
+
+### Compatibility (兼容性)
+
+* 1.x 用户无需升级；未调用 `FlowIntegration.attach()` 时不导入 `neotask.flow`，不创建额外循环或连接
+* 1.x 与 2.x 共用 Shared Contracts `0.4.0` 基线；1.x 产生的任务、结果与事件可被 2.x 读取，2.x 非 `PAUSED`、非 flow 数据可被 1.x 读取；1.x 明确拒绝读取 `PAUSED`
+* 安装约束：1.x 维护线固定 `neotask>=1.13,<2`，2.x 固定 `neotask>=2,<3`
+
+
 ## [1.13.0](https://github.com/neopen/neotask/compare/v1.12.0...v1.13.0) (2026-12-20)
 
 

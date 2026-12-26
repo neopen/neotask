@@ -219,3 +219,36 @@ with TaskPool(handler, TaskPoolConfig.memory()) as pool:
 适配层输出已使用 PenShot 快照中的 `helpenx-shared-contracts 0.4.0` Schema 校验通过：
 `task`、`task-state`、`execution-result`（成功/失败）、`agent-result`、`error`、
 `human-interaction`、`human-interaction-submission`、`event`。
+
+## 8. 契约包分发与加载
+
+Shared Contracts 文件不提交到 NeoTask 仓库，统一由版本化站点
+`https://contracts.helpenx.com` 分发：
+
+- PyPI 构建（`.github/workflows/publish-pypi.yml`）在 `python -m build` 前执行
+  `python scripts/sync_contracts_bundle.py --version 0.4.0`，下载并校验归档后写入
+  `src/neotask/contracts/bundle/`（已加入 `.gitignore`），随 wheel/sdist 一起发布。
+- 本地打包前可手动执行同一命令；离线可使用 `--archive path/to/archive.zip`，
+  已生成同版本契约时可用 `--if-missing` 跳过网络请求。
+- 安装后的 wheel/sdist 自带契约包，无需运行时网络；源码运行或未生成契约包的二进制
+  在首次加载时按固定版本从站点拉取到用户缓存目录并复用。
+- 加载优先级：`NEOTASK_CONTRACTS_DIR` 显式目录 > 包内构建产物 > 版本化站点缓存/拉取。
+
+```python
+from neotask import load_contract_bundle
+
+bundle = load_contract_bundle()
+profile = bundle.get_profile("neotask")
+schema = bundle.get_schema("task/task.schema.json")
+print(bundle.version, bundle.source, profile["contract_version"], schema["$id"])
+```
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NEOTASK_CONTRACTS_DIR` | 空 | 可选外部契约包根目录（含 `schemas/`、`profiles/`）或 `schemas` 目录；设置后优先加载 |
+| `NEOTASK_CONTRACTS_BASE_URL` | `https://contracts.helpenx.com` | 版本化契约站点地址；用于运行期拉取 |
+| `NEOTASK_CONTRACTS_VERSION` | `0.4.0` | 固定契约版本；不跟随 `latest` |
+| `NEOTASK_CONTRACTS_CACHE_DIR` | 系统用户缓存目录 | 运行期拉取缓存根目录，最终目录为 `<cache>/v<version>` |
+
+归档下载会校验 `versions.json` 中的 `archive_sha256`、归档内逐文件 `SHA256SUMS`、
+`publication-community.json` 的版本与 `community` 视图；路径穿越、重复文件与超限归档会被拒绝。

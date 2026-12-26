@@ -325,6 +325,8 @@ pip install "neotask[flow]"
 pip install neotask[full]
 ```
 
+PyPI 发布包已内嵌固定版本的 HelpenX Shared Contracts `v0.4.0` 契约包（发布构建时从 `https://contracts.helpenx.com` 拉取并校验），安装后 `load_contract_bundle()` 可离线使用。源码运行时若未生成契约包，会在首次加载时从站点拉取固定版本到本地缓存；设置 `NEOTASK_CONTRACTS_DIR` 可覆盖为外部目录。详见 [HelpenX 契约适配层](docs/helpenx-contract-adapter.md#8-契约包分发与加载)。
+
 
 
 ### 即时任务（TaskPool）

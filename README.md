@@ -341,6 +341,8 @@ pip install "neotask[flow]"
 pip install neotask[full]
 ```
 
+PyPI distributions bundle the pinned HelpenX Shared Contracts `v0.4.0` package (fetched and verified from `https://contracts.helpenx.com` during release builds), so `load_contract_bundle()` works offline after installation. Source checkouts without a generated bundle fetch the pinned version into the local cache on first use; set `NEOTASK_CONTRACTS_DIR` to override with an external directory. See [HelpenX contract adapter](docs/helpenx-contract-adapter.md#8-契约包分发与加载).
+
 
 
 ### Immediate Tasks (TaskPool)

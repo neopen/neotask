@@ -31,6 +31,12 @@ db.json
 mvnw
 mvnw.cmd
 
+.ruff_cache/
+
+# 构建期生成的 Shared Contracts 契约包（仅保留占位文件）
+/src/neotask/contracts/bundle/*
+!/src/neotask/contracts/bundle/PLACEHOLDER.md
+
 # Logs
 logs
 npm-debug.log*

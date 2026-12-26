@@ -6,6 +6,25 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.14.0](https://github.com/neopen/neotask/compare/v1.13.0...v1.14.0) (2026-12-26)
+
+
+### Features (新功能)
+
+* **contracts:** 构建期同步 Shared Contracts 包并内嵌到 PyPI 发行包 ([27b1c00](https://github.com/neopen/neotask/commit/27b1c00175115cfba1b4cf698f83e3d1950575c9))
+
+
+### Bug Fixes (问题修复)
+
+* **compat:** 1.x 明确拒绝 PAUSED 并补充跨版本兼容测试 ([05d739e](https://github.com/neopen/neotask/commit/05d739e8618eff961700a1c24aa295b38a2ef3bf))
+
+
+### Documentation (文档更新)
+
+* **contracts:** 补充契约包分发与 1.x/2.x 兼容说明 ([0359a5d](https://github.com/neopen/neotask/commit/0359a5da5169b8da5d7c0936c3502bfb594263ff))
+* **readme:** 将文档链接迁移至官网与绝对地址 ([3e54df7](https://github.com/neopen/neotask/commit/3e54df7ccbeb872d994b51f11f0cb0e6b87ddc54))
+* 文档完善 ([#107](https://github.com/neopen/neotask/issues/107)) ([918bd8c](https://github.com/neopen/neotask/commit/918bd8cb71c17ada09fc80347602da47997f77dc))
+
 ## [1.13.0](https://github.com/neopen/neotask/compare/v1.12.0...v1.13.0) (2026-12-20)
 
 

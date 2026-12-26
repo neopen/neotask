@@ -171,7 +171,7 @@ from neotask.contracts import (
 
 ## 5. NeoTask 版本能力矩阵
 
-| 共享契约能力 | NeoTask 1.x（当前 1.11） | NeoTask 2.0 |
+| 共享契约能力 | NeoTask 1.x（当前 1.13） | NeoTask 2.0 |
 | --- | --- | --- |
 | Task 状态 `PENDING`–`CANCELLED` | 支持（`paused` 仅可读映射） | 支持，含 `PAUSED` |
 | `task_origin` / 合成元数据 | 适配层支持 | 原生支持 |
@@ -184,7 +184,7 @@ from neotask.contracts import (
 | 幂等提交 | 支持（v1.7+） | 支持 |
 | `PAUSED` 线协议状态 | 不产生 | 支持 |
 
-1.x 阶段缺口：`PAUSED` 反向映射、Assignment/Lease/Fencing 由调用方按共享契约降级语义处理，
+1.x 阶段缺口：`PAUSED` 反向映射会被明确拒绝，Assignment/Lease/Fencing 由调用方按共享契约降级语义处理，
 适配层不伪造相关字段。
 
 ## 6. 使用示例
@@ -252,3 +252,11 @@ print(bundle.version, bundle.source, profile["contract_version"], schema["$id"])
 
 归档下载会校验 `versions.json` 中的 `archive_sha256`、归档内逐文件 `SHA256SUMS`、
 `publication-community.json` 的版本与 `community` 视图；路径穿越、重复文件与超限归档会被拒绝。
+
+## 9. 1.x 与 2.x 跨版本兼容
+
+- 两条版本线共用同一份固定基线 `HelpenX Shared Contracts 0.4.0`，并分别随发行包内嵌同一契约包。
+- 兼容方向：1.x 产生的任务、结果与持久化事件可被 2.x 读取；2.x 产生的非 `PAUSED`、非 `neotask.flow` 数据可被 1.x 读取。跨版本数据样本与回归测试位于 `tests/fixtures/contract_compat/` 与 `tests/unit/test_contract_cross_version.py`。
+- 能力边界：`PAUSED` 任务状态与 `neotask.flow` 执行面为 2.x 增量能力。1.x 适配层与任务状态还原入口会明确拒绝 `PAUSED`（抛出 `ValueError`），不会静默降级为 `PENDING`。
+- 混合部署或从 2.x 回退到 1.x 前，必须先排空或迁移处于 `PAUSED` 状态及 flow 执行中的任务；1.x 不会接管这些任务。
+- 安装约束：1.x 维护线固定 `neotask>=1.13,<2`，2.x 固定 `neotask>=2,<3`；两条版本线独立发布，版本号由各自发布流程决定。

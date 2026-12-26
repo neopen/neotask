@@ -318,9 +318,9 @@ pip install neotask[redis]
 pip install neotask[full]
 ```
 
-PyPI 发布包已内嵌固定版本的 HelpenX Shared Contracts `v0.4.0` 契约包（发布构建时从 `https://contracts.helpenx.com` 拉取并校验），安装后 `load_contract_bundle()` 可离线使用。源码运行时若未生成契约包，会在首次加载时从站点拉取固定版本到本地缓存；设置 `NEOTASK_CONTRACTS_DIR` 可覆盖为外部目录。详见 [HelpenX 契约适配层](docs/helpenx-contract-adapter.md#8-契约包分发与加载)。
+PyPI 发布包已内嵌固定版本的 HelpenX Shared Contracts `v0.4.0` 契约包（发布构建时从 `https://contracts.helpenx.com` 拉取并校验），安装后 `load_contract_bundle()` 可离线使用。源码运行时若未生成契约包，会在首次加载时从站点拉取固定版本到本地缓存；设置 `NEOTASK_CONTRACTS_DIR` 可覆盖为外部目录。详见 [HelpenX 契约适配层](https://task.helpenx.com/docs/latest/helpenx-contract-adapter/#contract-bundle)。
 
-版本线约束：长期维护的 1.x 建议固定 `pip install "neotask>=1.13,<2"`，2.x 固定 `pip install "neotask>=2,<3"`。两条版本线共用同一固定版本的 Shared Contracts 基线（`0.4.0`）；`PAUSED` 与 `neotask.flow` 属于 2.x 独立能力，详见 [1.x / 2.x 跨版本兼容](docs/helpenx-contract-adapter.md#9-1x-与-2x-跨版本兼容)。
+版本线约束：长期维护的 1.x 建议固定 `pip install "neotask>=1.13,<2"`，2.x 固定 `pip install "neotask>=2,<3"`。两条版本线共用同一固定版本的 Shared Contracts 基线（`0.4.0`）；`PAUSED` 与 `neotask.flow` 属于 2.x 独立能力，详见 [1.x / 2.x 跨版本兼容](https://task.helpenx.com/docs/latest/helpenx-contract-adapter/#version-compatibility)。
 
 
 
@@ -487,7 +487,7 @@ with TaskPool(step, TaskPoolConfig.memory()) as pool:
 - `update_priority(task_id, priority)` 仅对 `PENDING` 任务生效（用户优先级 `0–3`），先 CAS 更新字段再尽力重排队列；不抢占 `RUNNING`。
 - **边界**：单父、线性、同存储；单机多进程（Redis）可用，不保证跨主机；Memory 仅进程内，SQLite 单写入者。不是 DAG，多父扇入与动态路由归 2.0 / NeoFlow。子任务阻塞期间仍是 `PENDING`（通过 `explain_task()` 的 `blocked` 判断）；延迟/周期入口不接受依赖与 `retry_policy`；`RetryPolicy` 不含 jitter；周期任务实例不作为依赖父。
 
-可运行示例见 `examples/33_dependency_chain.py`、`34_retry_policy.py`。完整设计与契约见 [v1.11 计划](docs/neotask-v1.11-plan.md) 与 [执行契约](docs/neotask-execution-contract.md)。
+可运行示例见 `examples/33_dependency_chain.py`、`34_retry_policy.py`。完整设计与契约见 [v1.11 计划](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.11-plan.md) 与 [执行契约](https://github.com/neopen/neotask/blob/main/docs/neotask-execution-contract.md)。
 
 ### 生产预设、事件驱动等待与扩展配方（v1.12）
 
@@ -511,13 +511,13 @@ with TaskPool(handler, config) as pool:
 - `wait_all` 本地由完成通知唤醒（memory / sqlite 不再整批轮询，Redis 保留 0.05s 跨进程回查兜底）；返回顺序、缺失 `null`、共享截止与超时语义不变。它本身就是批量聚合 API（结果视图列表）；需要“每完成一条即处理”时使用下文的流式 `iter_results_async` / `as_completed`。Redis 下 0.05s 兜底会回查全部未结束任务，数千任务批量等待时建议分组或结合事件订阅。
 - `wait_any[_async]` 返回首个终态任务的结果视图（失败/取消同样视为终态并正常返回视图），缺失 ID 忽略，空输入或全部缺失返回 `None`，超时抛 `WaitAnyTimeoutError`（`WAIT_ANY_TIMEOUT`）且不取消任务；`TaskScheduler` 转发 `wait_all` / `wait_any`。
 - **配方而非核心**：执行器路由通过 `neotask.executors` 注册表与逐任务 `executor_options`（`examples/35_executor_routing.py`），核心不解释 `executor_options`，路由键与稳定性由宿主注册的工厂决定；CPU 密集型任务可直接设 `executor_type="process"` 使用内置 `ProcessExecutor`（不传 ContextVar，处理器与参数需可序列化），无需路由配方；进程内轻量 fan-in 用 `wait_all` 后普通提交（`examples/36_local_fan_in.py`）。核心依赖仍为单父：不做通用事件聚合引擎，1.x 不做多父 fan-in。
-- SQLite 写路径剖析（[v1.12 报告](docs/neotask-v1.12-sqlite-write-profile.md)）：写路径约占墙钟 50%，B=16 合并事务模型预计提升 39%–41%；**v1.12 不实现** group commit，另立 C4b 实施计划评审。生产预设不会降低并发，高并发写需自行调低 `worker_concurrency` 或切换 Redis；`submit_many` 可减少事务数（900→601），但报告中 p95 延迟由 49ms 升至 2570ms，延迟敏感场景慎用。
+- SQLite 写路径剖析（[v1.12 报告](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.12-sqlite-write-profile.md)）：写路径约占墙钟 50%，B=16 合并事务模型预计提升 39%–41%；**v1.12 不实现** group commit，另立 C4b 实施计划评审。生产预设不会降低并发，高并发写需自行调低 `worker_concurrency` 或切换 Redis；`submit_many` 可减少事务数（900→601），但报告中 p95 延迟由 49ms 升至 2570ms，延迟敏感场景慎用。
 
-可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](docs/neotask-v1.12-plan.md)。
+可运行示例见 `examples/35_executor_routing.py`、`36_local_fan_in.py`。完整设计与决策见 [v1.12 计划](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.12-plan.md)。
 
 ### 流式结果回收、预算护栏、重试分类与智能体实践（v1.13.0）
 
-> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）、重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）与智能体实践（`docs/agent-embedding.md` 第 15 节 + 示例 37–39）已随 v1.13.0 发布（2026-12-20，C1–C4）；详见 [v1.13 计划](docs/neotask-v1.13-plan.md) 与 [测试报告](docs/neotask-v1.13-test-report-2026-12-20.md)。
+> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）、重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）与智能体实践（[智能体嵌入指南](https://task.helpenx.com/docs/latest/agent-embedding/) + 示例 37–39）已随 v1.13.0 发布（2026-12-20，C1–C4）；详见 [v1.13 计划](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-plan.md) 与 [测试报告](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-test-report-2026-12-20.md)。
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # 同步迭代（外部线程调用）
@@ -530,7 +530,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
 - **预算护栏（可选开启，C2 已实现）**：任务级 `max_cost` / `max_tokens`，提交时校验并持久化（拒绝 bool、负数、NaN/Inf 与错误类型，非法抛 `InvalidTaskFieldError`；SQLite 老库自动补列）；在 `TaskLifecycleManager.apply_cost` 单点判定（严格大于，等于上限不触发），越界以 `FAILED` + `BUDGET_EXCEEDED`（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本、不自动重试、不进死信；终态任务追加成本不改写状态/错误；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
 - **预算辅助（C2 已实现）**：执行体内 `neotask.remaining_budget()` 返回只读快照（async / thread 可见，无预算或上下文外为 `None`；process 执行器改用 `pool.report_cost` 上报，同样触发预算判定）；`explain_task` 仅在配置预算时附加可选 `budget` 段，`schema_version` 保持 1；结果视图不新增预算字段。
 - **重试分类（C3 已实现）**：执行体抛 `NonRetryableError` 时直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=null`），不重试、不进死信、`retry_count` 不变；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变，`retryable=True` 时走既有自动重试/退避链路并保留 `error_info.code="BUSINESS_FAILURE"` / `retryable=true` 与 `failure_reason`，重试耗尽后进入既有死信，重试成功清除 `failure_reason`。`pool.report_failure[_async]` 仅支持直接失败（不提供 `retryable` 参数，父进程无法保证执行器状态与锁语义）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
-- **智能体实践（C4 已实现）**：`docs/agent-embedding.md` 第 15 节覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
+- **智能体实践（C4 已实现）**：[智能体嵌入指南](https://task.helpenx.com/docs/latest/agent-embedding/) 覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
 
 ### 可靠持久化事件（v1.6，默认关闭）

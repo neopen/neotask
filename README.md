@@ -334,6 +334,10 @@ pip install neotask[redis]
 pip install neotask[full]
 ```
 
+PyPI distributions bundle the pinned HelpenX Shared Contracts `v0.4.0` package (fetched and verified from `https://contracts.helpenx.com` during release builds), so `load_contract_bundle()` works offline after installation. Source checkouts without a generated bundle fetch the pinned version into the local cache on first use; set `NEOTASK_CONTRACTS_DIR` to override with an external directory. See [HelpenX contract adapter](docs/helpenx-contract-adapter.md#8-契约包分发与加载).
+
+Version lines: pin the maintained 1.x line with `pip install "neotask>=1.13,<2"`; the 2.x line uses `pip install "neotask>=2,<3"`. Both lines share the same pinned Shared Contracts baseline (`0.4.0`), while `PAUSED` and `neotask.flow` are 2.x-only capabilities; see [1.x / 2.x compatibility](docs/helpenx-contract-adapter.md#9-1x-与-2x-跨版本兼容).
+
 
 
 ### Immediate Tasks (TaskPool)

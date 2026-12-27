@@ -12,7 +12,6 @@ See LICENSE File For Details.
 
 import asyncio
 import inspect
-import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -127,11 +126,20 @@ class MetricsSubscription:
             pass
 
 
-class _SyncResultStream:
-    """同步迭代桥接：在 TaskPool 事件循环消费异步生成器，经线程安全队列回传。
+async def _stream_anext(agen: AsyncGenerator[Dict[str, Any], None]) -> Dict[str, Any]:
+    return await agen.__anext__()
 
-    ``close()`` 会取消后台生产者任务并等待异步生成器清理完成，避免提前退出时
-    遗留完成监听器或后台协程。
+
+async def _stream_aclose(agen: AsyncGenerator[Dict[str, Any], None]) -> None:
+    await agen.aclose()
+
+
+class _SyncResultStream:
+    """同步迭代桥接：在 TaskPool 事件循环逐项拉取异步生成器结果。
+
+    每次 ``__next__`` 通过 ``run_coroutine_threadsafe`` 驱动一次 ``__anext__``，
+    ``close()`` 在事件循环上直接 ``aclose()`` 生成器并等待清理完成，避免取消
+    后台任务时在部分 Python 版本上遗留完成监听器或后台协程。
     """
 
     def __init__(
@@ -148,12 +156,9 @@ class _SyncResultStream:
         self._timeout = timeout
         self._loop = loop
         self._loop_thread = loop_thread
-        self._queue: queue.Queue[tuple] = queue.Queue()
         self._lock = threading.Lock()
-        self._task: Optional[asyncio.Task] = None
-        self._started = False
+        self._agen: Optional[AsyncGenerator[Dict[str, Any], None]] = None
         self._closed = False
-        self._done = threading.Event()
 
     def __iter__(self) -> "_SyncResultStream":
         return self
@@ -170,80 +175,59 @@ class _SyncResultStream:
         except BaseException:
             pass
 
-    def _start(self) -> None:
-        self._started = True
+    def _ensure_agen(self) -> AsyncGenerator[Dict[str, Any], None]:
+        if self._agen is None:
+            self._agen = self._async_iter_factory(self._task_ids, self._timeout)
+        return self._agen
+
+    def __next__(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise StopIteration
+            agen = self._ensure_agen()
         loop = self._loop
         if loop is None or loop.is_closed():
             self._closed = True
-            self._done.set()
-            raise RuntimeError("TaskPool not started. Call start() first.")
-
-        def _schedule() -> None:
-            task = loop.create_task(self._consume())
-            with self._lock:
-                if self._closed:
-                    task.cancel()
-                else:
-                    self._task = task
-
+            raise RuntimeError("TaskPool stopped while consuming result stream")
         try:
-            loop.call_soon_threadsafe(_schedule)
+            future = asyncio.run_coroutine_threadsafe(_stream_anext(agen), loop)
         except RuntimeError as exc:
             self._closed = True
-            self._done.set()
-            raise RuntimeError("TaskPool stopped while starting result stream") from exc
-
-    async def _consume(self) -> None:
-        agen = self._async_iter_factory(self._task_ids, self._timeout)
+            raise RuntimeError(
+                "TaskPool stopped while consuming result stream"
+            ) from exc
         try:
-            async for view in agen:
-                if self._closed:
-                    break
-                self._queue.put(("item", view))
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            if not self._closed:
-                self._queue.put(("error", exc))
-        finally:
-            try:
-                await agen.aclose()
-            except BaseException:
-                pass
-            if not self._closed:
-                self._queue.put(("done", None))
-            self._done.set()
-
-    def __next__(self) -> Dict[str, Any]:
-        if self._closed:
-            raise StopIteration
-        if not self._started:
-            self._start()
-        kind, payload = self._queue.get()
-        if kind == "item":
-            return cast(Dict[str, Any], payload)
-        if kind == "error":
+            return cast(Dict[str, Any], future.result())
+        except StopAsyncIteration:
             self._closed = True
-            raise payload
-        self._closed = True
-        raise StopIteration
+            raise StopIteration from None
+        except BaseException:
+            self._closed = True
+            raise
 
     def close(self, wait: bool = True) -> None:
         with self._lock:
             self._closed = True
-            task = self._task
-        if task is None:
-            self._done.set()
+            agen = self._agen
+        if agen is None:
             return
         loop = self._loop
-        if loop is not None and not loop.is_closed():
-            try:
-                loop.call_soon_threadsafe(task.cancel)
-            except RuntimeError:
-                pass
+        if loop is None or loop.is_closed():
+            return
+        if (
+            self._loop_thread is not None
+            and threading.current_thread() is self._loop_thread
+        ):
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(_stream_aclose(agen), loop)
+        except RuntimeError:
+            return
         if wait:
-            timeout = 1.0 if loop is not None and loop.is_running() else 0.1
-            self._done.wait(timeout=timeout)
+            try:
+                future.result(timeout=1.0)
+            except Exception:
+                pass
 
 
 class TaskPool:

@@ -45,8 +45,11 @@ from neotask.storage.base import (
     EventRepository,
     QueueRepository,
     TaskRepository,
+    finalize_evaluation_summary,
     merge_cost_detail,
+    merge_evaluation_detail,
     new_cost_summary,
+    new_evaluation_summary,
     normalize_blackboard_scope,
     validate_blackboard_key,
     validate_blackboard_max_entries,
@@ -65,7 +68,7 @@ _TASK_COLUMNS = {
     "progress", "progress_message", "progress_step", "progress_total_steps",
     "failure_reason",
     "checkpoint_version", "parent_task_id", "parent_trigger",
-    "estimated_cost", "cost_tracking", "max_cost", "max_tokens",
+    "estimated_cost", "cost_tracking", "evaluation", "max_cost", "max_tokens",
     "queue_wait_ms", "duration_ms",
     "restore_pending", "task_group", "task_type", "batch_id", "session_id",
     "tags", "metadata", "max_retries", "retry_delay", "retry_backoff",
@@ -81,9 +84,10 @@ _TASK_INSERT_COLUMNS_SQL = (
     "signal_timeout_at, restore_pending, task_group, task_type, batch_id, "
     "session_id, tags, metadata, max_retries, retry_delay, error_info, "
     "lock_fence, executor_options, progress_step, progress_total_steps, "
-    "parent_trigger, retry_backoff, retry_max_delay, max_cost, max_tokens"
+    "parent_trigger, retry_backoff, retry_max_delay, max_cost, max_tokens, "
+    "evaluation"
 )
-_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(41))
+_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(42))
 _TASK_INSERT_SQL = (
     "INSERT OR IGNORE INTO tasks (" + _TASK_INSERT_COLUMNS_SQL + ") "
     "VALUES (" + _TASK_INSERT_VALUES_SQL + ")"
@@ -133,6 +137,8 @@ _NEW_TASK_COLUMNS = (
     # v1.13.0：任务级成本/Token 预算护栏；旧行按不限处理
     ("max_cost", "REAL"),
     ("max_tokens", "INTEGER"),
+    # v1.14.0：评估结果 JSON 对象；未评估或旧行按 NULL 读取
+    ("evaluation", "TEXT"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -371,6 +377,8 @@ def _serialize_field(name: str, value: Any) -> Any:
         return json.dumps(value) if value is not None else None
     if name == "cost_tracking":
         return json.dumps(value) if value else None
+    if name == "evaluation":
+        return json.dumps(dict(value), ensure_ascii=False, default=str) if value else None
     if name == "tags":
         return json.dumps(list(value or []), ensure_ascii=False)
     if name == "metadata":
@@ -412,6 +420,7 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "parent_trigger": row.get("parent_trigger"),
         "estimated_cost": row.get("estimated_cost", 0.0),
         "cost_tracking": row.get("cost_tracking"),
+        "evaluation": row.get("evaluation"),
         "max_cost": row.get("max_cost"),
         "max_tokens": row.get("max_tokens"),
         "queue_wait_ms": row.get("queue_wait_ms"),
@@ -803,6 +812,10 @@ class SQLiteTaskRepository(TaskRepository):
             getattr(task, 'retry_max_delay', None),
             getattr(task, 'max_cost', None),
             getattr(task, 'max_tokens', None),
+            (
+                json.dumps(dict(task.evaluation), ensure_ascii=False, default=str)
+                if task.evaluation else None
+            ),
         )
 
     @staticmethod
@@ -1807,6 +1820,42 @@ class SQLiteTaskRepository(TaskRepository):
             if isinstance(detail, dict):
                 merge_cost_detail(summary, detail)
         return summary
+
+    async def evaluation_summary(
+            self,
+            task_ids=None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """评估聚合：只读取 evaluation 列，避免反序列化整行任务"""
+        if task_ids is not None:
+            return await super().evaluation_summary(
+                task_ids, session_id=session_id
+            )
+        await self._ensure_init()
+        conn: Any = self._conn
+        where = "WHERE session_id = ?" if session_id is not None else ""
+        params: Tuple[Any, ...] = (session_id,) if session_id is not None else ()
+        cursor = await conn.execute(
+            f"SELECT evaluation FROM tasks {where}", params
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+
+        summary = new_evaluation_summary()
+        summary["task_count"] = len(rows)
+        for (raw,) in rows:
+            if not raw:
+                continue
+            try:
+                evaluation = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(evaluation, dict):
+                merge_evaluation_detail(summary, evaluation)
+        return finalize_evaluation_summary(summary)
 
     async def update_status(self, task_id: str, status: TaskStatus, **kwargs) -> bool:
         await self._ensure_init()

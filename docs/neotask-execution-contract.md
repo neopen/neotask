@@ -35,6 +35,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 幂等提交记录与参数摘要语义（第 4.1 节，v1.7）
 - 任务查询、批量清理与并行等待（第 7.1 / 7.2 节，v1.7）
 - Session 维度：可选 `session_id`、按 session 列出任务与成本聚合（第 6 / 7 / 7.2 / 11 节，v1.14）
+- Evals 写读链路：可选 `evaluation` 字段、评估上报/汇总、`task.evaluation_reported` 事件与 `explain_task` 展示（第 6 / 7 / 8 / 11 节，v1.14）
 - 首个完成等待 `wait_any`（第 7.5 节，v1.12）
 - 流式结果回收 `iter_results_async` / `as_completed`（第 7.6 节，v1.13 C1）
 - 任务级成本 / Token 预算护栏与执行体内 `remaining_budget()`（第 7.7 / 11 节，v1.13 C2）
@@ -63,6 +64,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
   - `get_result()` 视图与 `task.completed` / `task.failed` 负载中的 `result` / `cost_tracking`（`cost`）是 **已解析对象**。
 - v1.7 新增字段（`task_type` / `batch_id` / `tags` / `metadata` / `error_info` 与逐任务执行策略覆盖）全部可选，缺省时旧任务行为不变；消费方忽略未知字段即可，`schema_version` 保持 `1`。其中 `tags` 为字符串数组、`metadata` 与 `error_info` 为**已解析对象**，与上一组字符串字段的差异同时存在。
 - v1.14 新增可选字段 `session_id`（≤ 128 字符，缺省或旧任务为 `""`）；不传时查询/提交/成本聚合行为与旧版本一致，`schema_version` 保持 `1`。
+- v1.14 新增可选字段 `evaluation`（评估结果对象，缺省或旧任务为 `null`）；未上报评估时结果视图、事件与调度行为与旧版本一致，`schema_version` 保持 `1`。
 
 ---
 
@@ -181,6 +183,7 @@ failed  → pending   （手动重试）
 | `task_type` | string | 业务类型（v1.7），未设置或旧任务为 `""`；可索引 |
 | `batch_id` | string | 批次 ID（v1.7），未设置为 `""`；可索引 |
 | `session_id` | string | 会话 ID（v1.14），未设置或旧任务为 `""`；可索引。建议与 Blackboard 的 `scope=f"session:{session_id}"` 约定对齐 |
+| `evaluation` | object \| null | 评估结果（v1.14），未评估或旧任务为 `null`；已解析对象 `{score, labels, evaluator}`，不参与调度 |
 | `tags` | array[string] | 业务标签（v1.7），未设置为 `[]`；语义为集合，顺序不作为语义 |
 | `metadata` | object | 任意 JSON 元数据（v1.7），默认 `{}`；已解析对象，非 JSON 字符串 |
 | `max_retries` | int \| null | 单任务重试次数覆盖（v1.7）；`null` 表示继承全局配置 |
@@ -279,6 +282,7 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 | `task_type` | string | 业务类型（v1.7），未设置为 `""` |
 | `batch_id` | string | 批次 ID（v1.7），未设置为 `""` |
 | `session_id` | string | 会话 ID（v1.14），未设置为 `""` |
+| `evaluation` | object \| null | 评估结果（v1.14），仅在已上报时非 `null`；`{score, labels, evaluator}` |
 | `tags` | array[string] | 业务标签（v1.7），无标签为 `[]` |
 | `metadata` | object | 任意 JSON 元数据（v1.7），无元数据为 `{}` |
 | `parent_task_id` | string \| null | 父任务 ID |
@@ -355,6 +359,7 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 | `dependency` | object | `{parent_task_id, parent_trigger, parent_status, blocked}`；`parent_task_id` / `parent_status` 无则为 `null`；`blocked=true` 表示 `PENDING` 且等待父成功释放（`parent_trigger="success"` 且未入队） |
 | `retry` | object | `{retry_count, max_retries, retry_delay, backoff, max_delay, next_delay}`；`max_retries` / `retry_delay` 为生效值（任务覆盖或池配置），`backoff` 空值输出 `linear`，`next_delay` 为下一次重试延迟（已无重试预算为 `null`，不引入 jitter） |
 | `last_error` | object | `{code, retryable}`，取自 `error_info`；无结构化错误时 `code=null, retryable=false` |
+| `evaluation` | object \| 可选 | v1.14：仅当任务已有评估结果时出现，内容为 `{score, labels, evaluator}`；不解释分数，不影响建议 |
 | `budget` | object \| 可选 | v1.13 C2：仅当任务配置 `max_cost` 或 `max_tokens` 时出现；`{max_cost, max_tokens, estimated_cost, tokens_in, tokens_out, tokens_used, remaining_cost, remaining_tokens, cost_exceeded, tokens_exceeded, exceeded}`；`remaining_*` 下限截断为 0，未设上限的对应项为 `null`；未配置预算时不含该键 |
 | `suggestions` | array[string] | 确定性规则文案（依赖阻塞/父状态、延迟与排队、等待信号、运行中、错误码、重试耗尽/不可重试等），不做概率诊断 |
 
@@ -476,6 +481,7 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 | `task.reclaimed` | 失败回收：`{reason, action: "failed"}`；重新入队：`{reason, retry_count, action: "requeued"}` |
 | `task.checkpointed` | `{version}` |
 | `task.cost_reported` | 本次上报的成本增量 `{tokens_in, tokens_out, api_calls, estimated_cost, currency?}` |
+| `task.evaluation_reported` | 最新评估结果对象 `{score, labels, evaluator}`（v1.14，重复上报时负载为最新一次） |
 
 事件名常量统一由 `neotask.EventType` 提供，禁止裸字符串拼接。
 
@@ -529,7 +535,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 信封其余字段与 8.1 一致；`task_id` 必填，沙箱级事件不进入该存储。
 - 持久化的生命周期事件为 `created` / `started` / `completed` / `failed` / `cancelled` /
   `retry` / `status_changed` / `waiting` / `signal_received` / `signal_reverted` /
-  `deleted`。`reclaimed` 与 `checkpointed` / `cost_reported` 在 v1.6 仍仅走 EventBus；
+  `deleted`。`reclaimed`、`checkpointed`、`cost_reported` 与 `evaluation_reported`（v1.14）仅走 EventBus；
   `progress` 由 `persist_progress` 显式开启。
 - 生命周期事件与对应的任务状态写入在**同一存储事务**内提交；事件写入失败（含容量拒绝）
   时状态迁移一起失败。启用后要求 `running_persist_delay == 0`。
@@ -639,6 +645,38 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 ```
 
 `task_count` 为参与统计的任务数，`tasks_with_cost` 为其中上报过成本的任务数；币种混用时 `currency` 为 `"MIXED"`。
+
+### 11.1 评估（Evals，v1.14）
+
+- `pool.report_evaluation[_async](task_id, score, labels=None, evaluator="") -> bool`
+  （`TaskScheduler` 同名转发）：`score` 为有限数字（拒绝 `bool` / `NaN` / `Inf`）；
+  `labels` 为字符串序列（≤16 个、单个 ≤64 字符，去首尾空白、按首次出现顺序去重）；
+  `evaluator` 为评估器标识（≤128 字符，去首尾空白，可缺省为空串）。非法值抛
+  `InvalidTaskFieldError`（`field="evaluation"`，错误码 `INVALID_TASK_FIELD`）；任务不存在
+  返回 `false`。
+- 多次上报以**最新一次覆盖**；终态任务同样接受上报。每次成功上报把评估结果写入任务字段
+  `evaluation` 并发布 `task.evaluation_reported`，负载为最新评估对象。评估结果不参与调度、
+  重试、预算判定或失败分类，分数范围由调用方自行解释。
+- `TaskPool` / `TaskScheduler` 的 `get_evaluation_summary(task_ids=None, *, session_id=None)`
+  （含 `_async`）返回：
+
+```json
+{
+  "task_count": 10,
+  "evaluated_count": 4,
+  "average_score": 0.75,
+  "min_score": 0.5,
+  "max_score": 1.0,
+  "label_counts": {"pass": 3, "review": 1},
+  "evaluator_counts": {"llm-judge": 4}
+}
+```
+
+`task_count` 为参与统计的任务数，`evaluated_count` 为其中已上报评估的任务数；无评估任务时
+`average_score` / `min_score` / `max_score` 为 `null`。`label_counts` 统计每个标签出现的
+任务数，`evaluator_counts` 仅统计非空 `evaluator`；计数对象按统计值聚合，不包含未评估任务。
+`session_id` 过滤与 `task_ids` 交集语义同 `get_cost_summary`。结果视图（第 7 节）与任务 JSON
+（第 6 节）的 `evaluation` 为已解析对象；旧任务按 `null` 读取。
 
 任务级预算（v1.13 C2，行为见第 7.7 节）：
 
@@ -903,7 +941,7 @@ terminal commit → outbox → publish → target ack → mark acked
 | `PARENT_NOT_SUCCESS` | 提交时父任务已失败/取消（v1.11） | `ParentTaskNotSuccessError` |
 | `IDEMPOTENCY_CONFLICT` | 同幂等键、不同提交参数 | `IdempotencyConflictError` |
 | `IDEMPOTENCY_KEY_INVALID` | 幂等键为空或超过 255 字符 | `InvalidTaskFieldError` |
-| `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `session_id` / `tags` / `metadata` / `max_cost` / `max_tokens` 非法或超限 | `InvalidTaskFieldError` |
+| `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `session_id` / `evaluation` / `tags` / `metadata` / `max_cost` / `max_tokens` 非法或超限 | `InvalidTaskFieldError` |
 | `INVALID_PRIORITY` | 公开入口收到 `0..3` 以外的优先级（含系统保留带） | `InvalidPriorityError`（v1.9） |
 | `QUERY_FIELD_UNSUPPORTED` | 查询未登记索引的 metadata 键 | `UnsupportedQueryError` |
 | `WAIT_ALL_TIMEOUT` | `wait_all` 超过共享截止时间 | `WaitAllTimeoutError` |
@@ -932,6 +970,7 @@ terminal commit → outbox → publish → target ack → mark acked
 - [ ] 阻塞的依赖子任务仍是 `PENDING` 且不在队列中；以 `explain_task()["dependency"]["blocked"]` 或父状态判断，不要假设新增状态。
 - [ ] 重试策略读取任务字段 `retry_backoff / retry_max_delay`（空退避等价 linear，无 jitter）；`update_priority` 仅针对 `PENDING` 且为 best-effort 重排。
 - [ ] 不依赖 Blackboard 传递跨服务契约数据（v1.14 起可为 Memory / SQLite / Redis 后端，但它是本地 SDK 共享上下文，不是契约数据面）。
+- [ ] `evaluation` 仅为可选评估结果（旧任务为 `null`）：不解释分数、不参与调度/重试/预算；消费方忽略未知键。
 - [ ] 恢复任务时尊重 `task.data["__checkpoint__"]`、`task.data["__signal__"]` 与 `task.data["__parent_result__"]` 等保留键。
 - [ ] 时间解析同时兼容带时区的 ISO 8601 与 epoch 秒两种形态。
 - [ ] 幂等提交：同键同参数返回原 `task_id`，同键不同参数按冲突处理；`request_digest` 按版本前缀兼容。

@@ -1016,7 +1016,7 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 
 **P1**
 
-- **Evals 写读链路**：`report_evaluation()` / `get_evaluation_summary()`、可选 evaluation 字段与事件透传、`explain_task` 展示；不解释分数、不参与调度。
+- **Evals 写读链路**：`report_evaluation()` / `get_evaluation_summary()`、可选 evaluation 字段与事件透传、`explain_task` 展示；不解释分数、不参与调度。（已实现：Task/结果视图/explain 可选 `evaluation`、`task.evaluation_reported` 事件、Pool/Scheduler 上报与汇总 API、Memory/SQLite/Redis 持久化与旧 SQLite 补列；单测 17 项通过，随 v1.14.0 发布）
 - **只读 Analytics**：extras `neotask[analytics]` 消费 Durable Events / Outbox，按 task_type / session / group 聚合成功率、重试率、token 成本。
 - **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。
 - **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。

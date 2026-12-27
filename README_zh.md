@@ -48,6 +48,7 @@
 - **断点续跑** *(v1.1)* - 保存中间状态，重试或恢复时从最近检查点继续
 - **共享上下文（Blackboard）** *(v1.1；v1.14 起三后端)* - 支持 Memory / SQLite / Redis 后端、scope 命名空间（task / group / session）、可选 TTL 与 `max_entries` LRU 淘汰
 - **Session 维度** *(v1.14)* - 任务可选 `session_id`（≤128 字符），支持按会话查询（`TaskQuery` / `list_tasks(session_id=...)`）与成本聚合（`get_cost_summary(session_id=...)`），可与 Blackboard `scope="session:<id>"` 联动
+- **Evals 写读链路** *(v1.14)* - `report_evaluation` 在任务上写入最新 `{score, labels, evaluator}`（终态可写），发布 `task.evaluation_reported`，并透传任务 JSON / 结果视图 / `explain_task`；`get_evaluation_summary` 聚合评估结果，不解释分数、不参与调度
 - **SQLite 组提交** *(v1.14，可选，默认关闭)* - 并发 SQLite 事务合并为更少的 BEGIN/COMMIT 提交（`sqlite_group_commit`）；批内失败时整批回滚并按序逐条重放
 - **人工介入** *(v1.3)* - 任务可等待外部信号唤醒，并释放 worker 槽位
 - **分组限流** *(v1.5)* - 按业务分组限制进程内并发与启动速率
@@ -654,6 +655,8 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.get_children(task_id)` / `pool.get_parent(task_id)`    | 查询父子关系                                                 |
 | `pool.report_cost(task_id, tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | 累加任务成本并发布 `task.cost_reported` |
 | `pool.get_cost_summary(task_ids=None, *, session_id=None)`   | 按指定任务或全部任务聚合成本；`session_id` 仅统计该会话（与 `task_ids` 取交集，v1.14） |
+| `pool.report_evaluation(task_id, score, labels=None, evaluator="")` | v1.14 写入最新评估 `{score, labels, evaluator}`（有限数字分数；标签 ≤16 个且单个 ≤64 字符；evaluator ≤128 字符；终态任务同样接受）并发布 `task.evaluation_reported`；提供 `_async` 版本 |
+| `pool.get_evaluation_summary(task_ids=None, *, session_id=None)` | v1.14 聚合评估结果：`{task_count, evaluated_count, average_score, min_score, max_score, label_counts, evaluator_counts}`；无评估时分数为 `null`；支持 `session_id` 过滤并与 `task_ids` 取交集 |
 | `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | 显式写入 checkpoint / 读取最近状态（进程执行器可用） |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | 用外部 task_id 重提交并注入最近 checkpoint |
 | `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | 共享上下文 Blackboard（Memory / SQLite / Redis；异步版本加 `_async`；`blackboard_max_entries` 控制全局 LRU 上限） |
@@ -666,7 +669,7 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 单父依赖与顺序链：父成功后释放子任务，可注入 `data["__parent_result__"]` |
 | `pool.submit(..., max_cost=0.25, max_tokens=10_000)`          | 任务级成本 / Token 预算上限（v1.13 C2；`submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 同样支持；越界以 `BUDGET_EXCEEDED` 非重试终结） |
 | `neotask.remaining_budget()`                                 | 执行体内预算只读快照（v1.13 C2；async / thread 可见，无预算或上下文外返回 `None`） |
-| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`；配置预算时含可选 `budget` 段，v1.13 C2） |
+| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`；配置预算时含可选 `budget` 段，v1.13；已评估时含可选 `evaluation` 段，v1.14） |
 | `pool.update_priority(task_id, priority)`                    | v1.11 修改 PENDING 任务优先级（用户 0–3；best-effort 重排） |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 会话（v1.14） / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | 仅删除终态匹配任务，返回 `{matched, deleted, skipped_non_terminal}` |
@@ -699,10 +702,11 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
 
 以下几处行为容易被误解，特此说明：
 
-- **`get_result` 与 `wait_for_result` 的区别**：`wait_for_result(task_id)` 直接返回 executor 的原始结果；`get_result(task_id)` 返回元数据包装字典`{task_id, status, result, error, error_info, failure_reason, task_type, batch_id, session_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
+- **`get_result` 与 `wait_for_result` 的区别**：`wait_for_result(task_id)` 直接返回 executor 的原始结果；`get_result(task_id)` 返回元数据包装字典`{task_id, status, result, error, error_info, failure_reason, task_type, batch_id, session_id, evaluation, tags, metadata, parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
   duration_ms, created_at, completed_at}`，真实结果在 `result` 字段。
   `error_info` 为 v1.7 结构化错误（`{code, exception_type, retryable, traceback}`）。
 - **`wait_all` 返回类型（v1.7）**：返回与输入顺序一致的结果视图列表（缺失为 `None`，重复 ID 重复输出），替换旧的 `task_id → 结果` 字典；共享截止时间超时抛 `WaitAllTimeoutError`，携带部分 `results` 与 `timed_out`。
+- **评估上报（v1.14 Evals）**：调用 `pool.report_evaluation(task_id, score, labels=["pass"], evaluator="rubric")`（执行器内用 `_async` 版本）写入最新评估；重复上报以最新一次覆盖，终态任务同样接受。`score` 必须为有限数字（不解释范围、不裁剪）；`labels` 去首尾空白并按首次出现顺序去重（≤16 个、单个 ≤64 字符）；`evaluator` 去首尾空白（≤128 字符，可为空串）。非法值抛 `InvalidTaskFieldError` 且不写入。成功后发布 `task.evaluation_reported`，并体现在任务 JSON、结果视图与 `explain_task`；`get_evaluation_summary` 聚合 `evaluated_count`、平均/最小/最大分数、标签计数与非空 evaluator 计数，不影响调度、重试或预算。
 - **成本上报**：在执行器内调用 `neotask.report_cost(tokens_in=..., tokens_out=..., api_calls=..., estimated_cost=..., currency="USD")`；进程执行器或任务结束后才拿到的用量改用 `pool.report_cost(task_id, ...)`。多次上报按字段累加。任务上报过成本时，`task.completed` 事件的 `data` 变为 `{"result": ..., "cost": {...}}`；未上报时保持原始结果不变。
 - **预算护栏（v1.13 C2）**：任务设置 `max_cost` / `max_tokens` 后，成本或 Token 严格超过上限会以 `FAILED` + `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"` 终结，保留已累计成本、不重试、不进死信；终态任务追加成本不改变终态。预算是协作式，不强制中断在途调用；执行体内可用 `neotask.remaining_budget()` 查询只读快照（async / thread；process 通过 `pool.report_cost` 上报）。
 - **业务失败与异常失败**：审核不通过、风控拒绝这类"业务判失败"应在执行器内调用`neotask.report_failure("qa_failed", "score=10")` 后正常返回——NeoTask 会把任务定稿为`FAILED`、记录 `failure_reason="qa_failed"`、`retry_count` 保持 0，并在 `task.failed`事件里带上 `reason`；抛异常仍走原有的自动重试与死信投递。执行器之外用`pool.report_failure(task_id, reason)`，它只接受 RUNNING 状态的任务。

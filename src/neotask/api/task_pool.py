@@ -67,6 +67,7 @@ from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.lock.factory import LockFactory
 from neotask.models.config import LockConfig, StorageConfig, StorageType, TaskPoolConfig
+from neotask.models.evaluation import normalize_evaluation
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
@@ -2682,6 +2683,83 @@ class TaskPool:
     ) -> Dict[str, Any]:
         """聚合任务成本（异步）"""
         summary: Dict[str, Any] = await self._task_repo.cost_summary(
+            task_ids, session_id=session_id
+        )
+        return summary
+
+    # ========== 评估上报与聚合 API（v1.14 Evals） ==========
+
+    def report_evaluation(
+            self,
+            task_id: str,
+            score: float,
+            labels: Optional[Iterable[str]] = None,
+            evaluator: Optional[str] = "",
+    ) -> bool:
+        """写入任务评估结果并发布 ``task.evaluation_reported``（同步）
+
+        与 :meth:`report_cost` 对称：适用于进程执行器父进程或外部评估器，
+        执行体内可直接 ``await pool.report_evaluation_async(...)``。多次上报
+        以最新一次覆盖；终态任务同样接受上报；不参与调度/重试/预算判定。
+
+        Args:
+            task_id: 任务ID
+            score: 有限数字分数（不解释范围）
+            labels: 标签序列（≤16 个、单个 ≤64 字符，去重保留首次顺序）
+            evaluator: 评估器标识（≤128 字符，可为空串）
+
+        Returns:
+            任务存在且写入成功返回 True
+        """
+        self._ensure_running()
+        return bool(self._run_coroutine(
+            self.report_evaluation_async(
+                task_id, score, labels=labels, evaluator=evaluator
+            )
+        ))
+
+    async def report_evaluation_async(
+            self,
+            task_id: str,
+            score: float,
+            labels: Optional[Iterable[str]] = None,
+            evaluator: Optional[str] = "",
+    ) -> bool:
+        """写入任务评估结果并发布 ``task.evaluation_reported``（异步）"""
+        evaluation = normalize_evaluation(
+            score, labels=labels, evaluator=evaluator
+        )
+        return await self._lifecycle.apply_evaluation(task_id, evaluation)
+
+    def get_evaluation_summary(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果（同步）
+
+        Args:
+            task_ids: 需要聚合的任务列表；为 None 时聚合全部任务
+            session_id: v1.14 可选会话过滤；与 ``task_ids`` 同时给出取交集
+
+        Returns:
+            ``{task_count, evaluated_count, average_score, min_score, max_score,
+            label_counts, evaluator_counts}``；无评估任务时分数为 None。
+        """
+        summary = self._run_coroutine(
+            self.get_evaluation_summary_async(task_ids, session_id=session_id)
+        )
+        return dict(summary)
+
+    async def get_evaluation_summary_async(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果（异步）"""
+        summary: Dict[str, Any] = await self._task_repo.evaluation_summary(
             task_ids, session_id=session_id
         )
         return summary

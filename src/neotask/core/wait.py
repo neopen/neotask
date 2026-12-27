@@ -58,6 +58,7 @@ def build_result_view(task: Task) -> Dict[str, Any]:
         "parent_task_id": task.parent_task_id,
         "estimated_cost": task.estimated_cost,
         "cost_tracking": task.cost_tracking,
+        "evaluation": dict(task.evaluation) if task.evaluation else None,
         "queue_wait_ms": task.queue_wait_ms,
         "duration_ms": task.duration_ms,
         "created_at": task.created_at.isoformat() if task.created_at else None,

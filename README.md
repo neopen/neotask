@@ -61,6 +61,7 @@
 - **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
 - **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
 - **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
+- **Evals Write/Read Path** *(v1.14)* - `report_evaluation` stores a latest-wins `{score, labels, evaluator}` object on a task (terminal tasks allowed), emits `task.evaluation_reported`, exposes it in task JSON / result views / `explain_task`, and aggregates with `get_evaluation_summary`; scores are not interpreted and never affect scheduling
 - **SQLite Group Commit** *(v1.14, opt-in)* - Batches concurrent SQLite transactions into fewer `BEGIN/COMMIT` cycles (`sqlite_group_commit`, default off); failures roll back the batch and replay item-by-item in order
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
 - **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
@@ -679,6 +680,8 @@ How the numbers are measured:
 | `pool.get_children(task_id)` / `pool.get_parent(task_id)`    | Query the parent-child relation                              |
 | `pool.report_cost(task_id, tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | Add cost usage to a task and emit `task.cost_reported` |
 | `pool.get_cost_summary(task_ids=None, *, session_id=None)`   | Aggregate cost across selected tasks or all tasks; `session_id` narrows to that session (intersection with `task_ids`, v1.14) |
+| `pool.report_evaluation(task_id, score, labels=None, evaluator="")` | v1.14 write the latest evaluation `{score, labels, evaluator}` (finite score; labels ≤16 / ≤64 chars; evaluator ≤128 chars; terminal tasks accepted) and emit `task.evaluation_reported`; `_async` variant available |
+| `pool.get_evaluation_summary(task_ids=None, *, session_id=None)` | v1.14 aggregate evaluation results: `{task_count, evaluated_count, average_score, min_score, max_score, label_counts, evaluator_counts}`; no scores -> `null`; supports `session_id` / `task_ids` intersection |
 | `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | Explicit checkpoint write / latest-state read (works for process executors) |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | Resubmit with an external id and inject its latest checkpoint |
 | `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | Shared blackboard (Memory / SQLite / Redis; `_async` variants available; `blackboard_max_entries` caps global size with LRU eviction) |
@@ -691,7 +694,7 @@ How the numbers are measured:
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
 | `pool.submit(..., max_cost=0.25, max_tokens=10_000)`         | Per-task cost / token budget caps (v1.13 C2; also accepted by `submit_many`, `submit_batch` entries, `submit_chain` and `create_pending_task`; exceeding fails with `BUDGET_EXCEEDED` without retries) |
 | `neotask.remaining_budget()`                                 | Read-only budget snapshot inside a handler (v1.13 C2; async / thread; returns `None` without a budget cap or outside execution context) |
-| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; includes optional `budget` when a cap is configured, v1.13 C2) |
+| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; optional `budget` when a cap is configured and optional `evaluation` when evaluated, v1.14) |
 | `pool.update_priority(task_id, priority)`                    | v1.11 change a `PENDING` task's user priority (0–3; best-effort queue reorder) |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / session (v1.14) / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
@@ -729,7 +732,7 @@ A few behaviors are easy to trip over, so they are documented explicitly:
 - **`get_result` vs `wait_for_result`**: `wait_for_result(task_id)` returns the
   executor's raw value, while `get_result(task_id)` returns a metadata wrapper
   dict `{task_id, status, result, error, error_info, failure_reason, task_type,
-  batch_id, session_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
+  batch_id, session_id, evaluation, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
   queue_wait_ms, duration_ms, created_at, completed_at}` — the real payload is
   under `result`. `error_info` carries the v1.7 structured error
   (`{code, exception_type, retryable, traceback}`) for failed tasks.
@@ -737,6 +740,16 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   order (`None` for missing ids, duplicates repeat), replacing the old
   `task_id → result` dict. A shared-deadline timeout raises
   `WaitAllTimeoutError` carrying partial `results` and `timed_out`.
+- **Evaluation reporting (v1.14)**: call `pool.report_evaluation(task_id, score,
+  labels=["pass"], evaluator="rubric")` (or `_async` inside handlers) to store the
+  latest evaluation on a task; reports overwrite previous values and are accepted on
+  terminal tasks. `score` must be a finite number (not interpreted or range-clamped),
+  `labels` are trimmed/deduped (≤16, ≤64 chars each), and `evaluator` is trimmed
+  (≤128 chars, may be `""`). Invalid input raises `InvalidTaskFieldError` and writes
+  nothing. Each successful report emits `task.evaluation_reported` and updates task
+  JSON / result views / `explain_task`; `get_evaluation_summary` aggregates
+  `evaluated_count`, average/min/max score, label counts and non-empty evaluator
+  counts without touching scheduling, retries or budgets.
 - **Cost reporting**: call `neotask.report_cost(tokens_in=..., tokens_out=...,
   api_calls=..., estimated_cost=..., currency="USD")` inside the executor; use
   `pool.report_cost(task_id, ...)` for process executors or usage that arrives

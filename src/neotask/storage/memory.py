@@ -59,10 +59,13 @@ from neotask.storage.base import (
     EventRepository,
     QueueRepository,
     TaskRepository,
+    finalize_evaluation_summary,
     new_cost_summary,
+    new_evaluation_summary,
     normalize_blackboard_scope,
     recent_task_sort_key,
     record_task_cost,
+    record_task_evaluation,
     validate_blackboard_key,
     validate_blackboard_max_entries,
     waiting_timeout_at,
@@ -73,7 +76,7 @@ from neotask.storage.base import (
 #: 对每个容器走一遍 ``copy.deepcopy``，而无缓存持有旧容器引用时属于纯浪费；
 #: 只在写入字段命中这些容器时才做一次深拷贝。
 _MUTABLE_CONTAINER_FIELDS = frozenset({
-    "data", "result", "cost_tracking", "metadata", "tags",
+    "data", "result", "cost_tracking", "evaluation", "metadata", "tags",
     "error_info", "executor_options",
 })
 
@@ -540,6 +543,25 @@ class MemoryTaskRepository(TaskRepository):
                     continue
                 record_task_cost(summary, task)
         return summary
+
+    async def evaluation_summary(
+            self, task_ids=None, *, session_id: Optional[str] = None
+    ) -> Dict:
+        """内存后端直接遍历字典聚合评估结果"""
+        summary = new_evaluation_summary()
+        with self._lock:
+            if task_ids is None:
+                tasks = list(self._tasks.values())
+            else:
+                tasks = [
+                    self._tasks[task_id] for task_id in task_ids
+                    if task_id in self._tasks
+                ]
+            for task in tasks:
+                if session_id is not None and task.session_id != session_id:
+                    continue
+                record_task_evaluation(summary, task)
+        return finalize_evaluation_summary(summary)
 
     async def update_status(
             self,

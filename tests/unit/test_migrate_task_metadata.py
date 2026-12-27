@@ -37,7 +37,7 @@ _NEW_COLUMNS = {
     # v1.13
     "max_cost", "max_tokens",
     # v1.14
-    "session_id",
+    "session_id", "evaluation",
 }
 
 

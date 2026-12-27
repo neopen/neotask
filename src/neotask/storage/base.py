@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import math
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -123,6 +124,83 @@ def record_task_cost(summary: Dict[str, Any], task: Task) -> None:
     """累加单个任务的成本（``task_count`` 计入所有任务）"""
     summary["task_count"] += 1
     record_cost_values(summary, task.cost_tracking, task.estimated_cost)
+
+
+def new_evaluation_summary() -> Dict[str, Any]:
+    """评估汇总的空模板（``average_score`` / ``min_score`` / ``max_score`` 无评估时为 None）"""
+    return {
+        "task_count": 0,
+        "evaluated_count": 0,
+        "average_score": None,
+        "min_score": None,
+        "max_score": None,
+        "label_counts": {},
+        "evaluator_counts": {},
+    }
+
+
+def merge_evaluation_detail(
+        summary: Dict[str, Any],
+        evaluation: Optional[Dict[str, Any]],
+) -> None:
+    """把单个已评估任务的评估结果累加进汇总（不修改 ``task_count``）"""
+    if not isinstance(evaluation, dict) or not evaluation:
+        return
+    raw_score = evaluation.get("score")
+    if (
+            isinstance(raw_score, bool)
+            or not isinstance(raw_score, (int, float))
+    ):
+        return
+    try:
+        score = float(raw_score)
+    except (OverflowError, ValueError):
+        return
+    if not math.isfinite(score):
+        return
+
+    evaluated = int(summary.get("evaluated_count") or 0) + 1
+    previous_avg = summary.get("average_score")
+    if previous_avg is None:
+        summary["average_score"] = score
+    else:
+        summary["average_score"] = float(previous_avg) + (
+            score - float(previous_avg)
+        ) / evaluated
+    summary["evaluated_count"] = evaluated
+    min_score = summary.get("min_score")
+    max_score = summary.get("max_score")
+    summary["min_score"] = score if min_score is None else min(float(min_score), score)
+    summary["max_score"] = score if max_score is None else max(float(max_score), score)
+
+    labels = evaluation.get("labels")
+    if isinstance(labels, (list, tuple)):
+        label_counts = summary.setdefault("label_counts", {})
+        seen_labels = set()
+        for label in labels:
+            if not isinstance(label, str) or not label or label in seen_labels:
+                continue
+            seen_labels.add(label)
+            label_counts[label] = int(label_counts.get(label) or 0) + 1
+    evaluator = evaluation.get("evaluator")
+    if isinstance(evaluator, str) and evaluator:
+        evaluator_counts = summary.setdefault("evaluator_counts", {})
+        evaluator_counts[evaluator] = int(evaluator_counts.get(evaluator) or 0) + 1
+
+
+def record_task_evaluation(summary: Dict[str, Any], task: Task) -> None:
+    """累加单个任务的评估结果（``task_count`` 计入所有任务）"""
+    summary["task_count"] += 1
+    merge_evaluation_detail(summary, task.evaluation)
+
+
+def finalize_evaluation_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """稳定输出评估汇总：计数键排序，保证跨后端与重复查询结果一致"""
+    summary["label_counts"] = dict(sorted((summary.get("label_counts") or {}).items()))
+    summary["evaluator_counts"] = dict(
+        sorted((summary.get("evaluator_counts") or {}).items())
+    )
+    return summary
 
 
 _TERMINAL_STATUSES = (
@@ -600,6 +678,40 @@ class TaskRepository(ABC):
                     break
                 offset += len(tasks)
         return summary
+
+    async def evaluation_summary(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果。
+
+        ``task_ids=None`` 时聚合全部任务；传入 ``session_id`` 时仅统计该会话任务
+        （与 ``task_ids`` 同时给出取交集）。多个后端返回同一稳定结构。
+        """
+        summary = new_evaluation_summary()
+        if task_ids is not None:
+            for task_id in task_ids:
+                task = await self.get(task_id)
+                if task and (
+                    session_id is None or task.session_id == session_id
+                ):
+                    record_task_evaluation(summary, task)
+            return finalize_evaluation_summary(summary)
+
+        for status in TaskStatus:
+            offset = 0
+            while True:
+                tasks = await self.list_by_status(status, limit=1000, offset=offset)
+                for task in tasks:
+                    if session_id is not None and task.session_id != session_id:
+                        continue
+                    record_task_evaluation(summary, task)
+                if len(tasks) < 1000:
+                    break
+                offset += len(tasks)
+        return finalize_evaluation_summary(summary)
 
     async def update_progress(
             self,

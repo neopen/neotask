@@ -1654,6 +1654,33 @@ class TaskLifecycleManager:
                 )
         return True
 
+    async def apply_evaluation(
+            self,
+            task_id: str,
+            evaluation: Dict[str, Any],
+    ) -> bool:
+        """写入任务评估结果（最新覆盖）并发布 ``task.evaluation_reported``。
+
+        终态任务同样接受上报；评估不参与调度、重试、预算判定或失败分类。
+        """
+        if not evaluation:
+            return False
+
+        task = await self.get_task(task_id)
+        if not task:
+            return False
+
+        payload = dict(evaluation)
+        task.evaluation = payload
+        await self._task_repo.save_fields(task, ("evaluation",))
+        if self._cache_enabled:
+            self._cache_put(task_id, task)
+
+        await self._emit_event(
+            EventType.EVALUATION_REPORTED, task_id, dict(payload)
+        )
+        return True
+
     # ========== checkpoint ==========
 
     @property

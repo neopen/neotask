@@ -1850,6 +1850,52 @@ class TaskScheduler:
             task_ids, session_id=session_id
         )
 
+    def report_evaluation(
+            self,
+            task_id: str,
+            score: float,
+            labels: Optional[Iterable[str]] = None,
+            evaluator: Optional[str] = "",
+    ) -> bool:
+        """写入任务评估结果并发布 ``task.evaluation_reported``（同步，v1.14）"""
+        return self._pool.report_evaluation(
+            task_id, score, labels=labels, evaluator=evaluator
+        )
+
+    async def report_evaluation_async(
+            self,
+            task_id: str,
+            score: float,
+            labels: Optional[Iterable[str]] = None,
+            evaluator: Optional[str] = "",
+    ) -> bool:
+        """写入任务评估结果并发布 ``task.evaluation_reported``（异步，v1.14）"""
+        return await self._pool.report_evaluation_async(
+            task_id, score, labels=labels, evaluator=evaluator
+        )
+
+    def get_evaluation_summary(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果（同步，v1.14）"""
+        return self._pool.get_evaluation_summary(
+            task_ids, session_id=session_id
+        )
+
+    async def get_evaluation_summary_async(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果（异步，v1.14）"""
+        return await self._pool.get_evaluation_summary_async(
+            task_ids, session_id=session_id
+        )
+
     # ========== Checkpoint API ==========
 
     def save_checkpoint(self, task_id: str, state: Dict[str, Any]) -> int:

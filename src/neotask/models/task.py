@@ -175,6 +175,8 @@ class Task:
     estimated_cost: float = 0.0
     #: 成本明细 ``{tokens_in, tokens_out, api_calls, currency}``，落库为 JSON 文本
     cost_tracking: Dict[str, Any] = field(default_factory=dict)
+    #: v1.14 评估结果 ``{score, labels, evaluator}``；None 表示未评估
+    evaluation: Optional[Dict[str, Any]] = None
     #: v1.13 预算护栏：成本上限（严格大于触发）；None 表示不限
     max_cost: Optional[float] = None
     #: v1.13 预算护栏：累计 token 上限（tokens_in + tokens_out 严格大于触发）
@@ -226,6 +228,7 @@ class Task:
             "parent_trigger": self.parent_trigger or "none",
             "estimated_cost": self.estimated_cost,
             "cost_tracking": json.dumps(self.cost_tracking) if self.cost_tracking else "",
+            "evaluation": dict(self.evaluation) if self.evaluation else None,
             "max_cost": self.max_cost,
             "max_tokens": self.max_tokens,
             "queue_wait_ms": self.queue_wait_ms,
@@ -265,6 +268,9 @@ class Task:
         if self.result is not None:
             clone.result = copy.deepcopy(self.result)
         clone.cost_tracking = copy.deepcopy(self.cost_tracking)
+        clone.evaluation = (
+            copy.deepcopy(self.evaluation) if self.evaluation else None
+        )
         clone.tags = list(self.tags or [])
         clone.metadata = copy.deepcopy(self.metadata or {})
         clone.error_info = (
@@ -359,6 +365,7 @@ class Task:
             parent_trigger=data.get("parent_trigger") or "none",
             estimated_cost=float(data.get("estimated_cost") or 0.0),
             cost_tracking=parse_json(data.get("cost_tracking")) or {},
+            evaluation=_parse_json_field(data.get("evaluation"), dict),
             max_cost=parse_optional_float(data.get("max_cost")),
             max_tokens=parse_optional_int(data.get("max_tokens")),
             queue_wait_ms=(

@@ -294,6 +294,34 @@ timeline
                                            : Observability, Diagnostics & Dead-Letter Ops
                                            : Single-Host Multi-Process Deployment
 
+    section v1.10
+        Agent Embedding & Local Ops : current_task(), snapshot(), progress substeps
+                                    : Dead-letter UI & read-only cluster status
+                                    : Purge, TTL semantics & SQLite compact
+
+    section v1.11
+        Task Dependencies & Policies : Single-parent depends_on / submit_chain
+                                     : RetryPolicy & explain_task()
+                                     : PENDING-only update_priority()
+
+    section v1.12
+        Production Presets & Waits : Production presets (sqlite / redis)
+                                   : wait_any & completion-notification fast path
+                                   : Executor routing & fan-in recipes
+
+    section v1.13
+        Streaming, Budget & Retry : iter_results_async / as_completed
+                                  : max_cost / max_tokens budget guard
+                                  : NonRetryableError & retryable failures
+                                  : Agent embedding practices
+
+    section v1.14 (Planned)
+        Local Digital-Employee Base : Blackboard port & Redis / SQLite backends
+                                    : Session dimension & aggregation
+                                    : Evaluation report & summary
+                                    : Read-only analytics, checkpoint version read
+                                    : SQLite write batching (C4b)
+
     section v2.0
         NeoFlow Execution Plane: Task Source / Consumer (pull)
                                           : Event & State Reporting (EventSink)
@@ -313,6 +341,8 @@ timeline
 ```
 
 > The optional companion `neotask-sandbox` has an independent version line, starts on demand, and does not consume a core minor.
+>
+> The 1.x / 2.x capability split and the v1.14 candidate scope are detailed in the [NeoTask evolution roadmap](docs/evolution-roadmap.md).
 >
 
 ------

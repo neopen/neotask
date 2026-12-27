@@ -49,6 +49,7 @@ from neotask.common.exceptions import (
 from neotask.core.budget import remaining_budget
 from neotask.core.checkpoint import (
     CHECKPOINT_DATA_KEY,
+    CHECKPOINT_ROLLBACK_KEY,
     CheckpointContext,
     load_checkpoint,
     load_checkpoint_sync,
@@ -250,6 +251,7 @@ __all__ = [
     "report_cost",
     "remaining_budget",
     "CHECKPOINT_DATA_KEY",
+    "CHECKPOINT_ROLLBACK_KEY",
     "CheckpointContext",
     "save_checkpoint",
     "save_checkpoint_sync",

@@ -772,6 +772,27 @@ class MemoryCheckpointRepository(CheckpointRepository):
                     return copy.deepcopy(record)
         return None
 
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        with self._lock:
+            records = self._records.get(task_id) or []
+            return copy.deepcopy(records)
+
+    async def truncate(self, task_id: str, version: int) -> int:
+        version = int(version)
+        with self._lock:
+            records = self._records.get(task_id)
+            if not records:
+                return 0
+            kept = [record for record in records if record.version <= version]
+            removed = len(records) - len(kept)
+            if not removed:
+                return 0
+            if kept:
+                self._records[task_id] = kept
+            else:
+                self._records.pop(task_id, None)
+            return removed
+
     async def prune(self, task_id: str, keep: int) -> int:
         keep = max(0, int(keep))
         with self._lock:

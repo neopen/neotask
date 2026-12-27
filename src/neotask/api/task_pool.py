@@ -2785,19 +2785,74 @@ class TaskPool:
         """显式保存任务的中间状态（异步）"""
         return await self._lifecycle.save_checkpoint(task_id, state)
 
-    def load_checkpoint(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint（同步）"""
+    def load_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """读取任务 checkpoint（同步）；``version`` 为 None 时读取最新版"""
         self._ensure_running()
         checkpoint: Optional[Dict[str, Any]] = self._run_coroutine(
-            self.load_checkpoint_async(task_id)
+            self.load_checkpoint_async(task_id, version)
         )
         return checkpoint
 
     async def load_checkpoint_async(
-            self, task_id: str
+            self,
+            task_id: str,
+            version: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint（异步）"""
-        return await self._lifecycle.load_checkpoint(task_id)
+        """读取任务 checkpoint（异步）；``version`` 为 None 时读取最新版"""
+        return await self._lifecycle.load_checkpoint(task_id, version)
+
+    def list_checkpoints(self, task_id: str) -> List[Dict[str, Any]]:
+        """列出任务 checkpoint 历史摘要（同步，按版本号升序）"""
+        self._ensure_running()
+        checkpoints: List[Dict[str, Any]] = self._run_coroutine(
+            self.list_checkpoints_async(task_id)
+        )
+        return checkpoints
+
+    async def list_checkpoints_async(
+            self, task_id: str
+    ) -> List[Dict[str, Any]]:
+        """列出任务 checkpoint 历史摘要（异步，按版本号升序）"""
+        return await self._lifecycle.list_checkpoints(task_id)
+
+    def rollback_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+            reason: Optional[str] = None,
+            delay: float = 0,
+    ) -> bool:
+        """回退终态任务到指定 checkpoint 版本并重新入队（同步）
+
+        目标版本（None 为最新）成为新的最新 checkpoint；高版本被截断，
+        状态注入 ``task.data["__checkpoint__"]``，回退原因记录在
+        ``task.data["__checkpoint_rollback__"]``。
+        """
+        self._ensure_running()
+        return bool(
+            self._run_coroutine(
+                self.rollback_checkpoint_async(task_id, version, reason, delay)
+            )
+        )
+
+    async def rollback_checkpoint_async(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+            reason: Optional[str] = None,
+            delay: float = 0,
+    ) -> bool:
+        """回退终态任务到指定 checkpoint 版本并重新入队（异步）"""
+        return await self._dispatcher.redispatch(
+            task_id,
+            delay,
+            checkpoint_version=version,
+            rollback_reason="" if reason is None else reason,
+        )
 
     # ========== Blackboard（本地上下文）API ==========
 

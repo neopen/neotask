@@ -2865,6 +2865,35 @@ class RedisCheckpointRepository(CheckpointRepository):
             return None
         return _parse_checkpoint(task_id, version, raw)
 
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        client = await self._get_client()
+        raw_map = await client.hgetall(self._ckpt_key(task_id))
+        records: List[CheckpointRecord] = []
+        for field, raw in raw_map.items():
+            record = _parse_checkpoint(task_id, field, raw)
+            if record is not None:
+                records.append(record)
+        records.sort(key=lambda item: item.version)
+        return records
+
+    async def truncate(self, task_id: str, version: int) -> int:
+        client = await self._get_client()
+        key = self._ckpt_key(task_id)
+        keep_version = int(version)
+        fields = await client.hkeys(key)
+        stale = []
+        for field in fields:
+            try:
+                field_version = int(field)
+            except (ValueError, TypeError):
+                continue
+            if field_version > keep_version:
+                stale.append(field)
+        if not stale:
+            return 0
+        await client.hdel(key, *stale)
+        return len(stale)
+
     async def prune(self, task_id: str, keep: int) -> int:
         client = await self._get_client()
         key = self._ckpt_key(task_id)

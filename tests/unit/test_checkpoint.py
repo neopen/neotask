@@ -12,6 +12,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import json
 import os
 import threading
 from uuid import uuid4
@@ -20,8 +21,10 @@ import pytest
 
 from neotask import (
     CHECKPOINT_DATA_KEY,
+    CHECKPOINT_ROLLBACK_KEY,
     CheckpointContext,
     EventType,
+    NonRetryableError,
     TaskPool,
     TaskPoolConfig,
     UnsupportedFeatureError,
@@ -30,7 +33,7 @@ from neotask import (
     save_checkpoint,
     save_checkpoint_sync,
 )
-from neotask.common.exceptions import NeoTaskError
+from neotask.common.exceptions import InvalidTaskFieldError, NeoTaskError
 from neotask.core.checkpoint import (
     get_checkpoint_context,
     reset_checkpoint_context,
@@ -134,6 +137,19 @@ class TestMemoryCheckpointRepository:
         loaded = await repo.load_latest("t1")
         assert loaded.state == {"nested": {"value": 1}}
 
+    async def test_list_records_and_truncate(self, repo):
+        for version in (1, 3, 2):
+            await repo.save("t1", version, {"step": version})
+
+        records = await repo.list_records("t1")
+        assert [record.version for record in records] == [1, 2, 3]
+        assert records[1].state == {"step": 2}
+
+        assert await repo.truncate("t1", 2) == 1
+        assert [r.version for r in await repo.list_records("t1")] == [1, 2]
+        assert await repo.load("t1", 3) is None
+        assert await repo.truncate("missing", 2) == 0
+
 
 class TestSQLiteCheckpointRepository:
     @pytest.fixture
@@ -175,6 +191,21 @@ class TestSQLiteCheckpointRepository:
         await checkpoint_repo.save("t1", 1, {"step": 1})
         await checkpoint_repo.delete("t1")
         assert await checkpoint_repo.load_latest("t1") is None
+
+    async def test_list_records_and_truncate(self, repos):
+        _, checkpoint_repo = repos
+        for version in (1, 2, 3, 4):
+            await checkpoint_repo.save("t1", version, {"step": version})
+
+        records = await checkpoint_repo.list_records("t1")
+        assert [record.version for record in records] == [1, 2, 3, 4]
+        assert records[0].state == {"step": 1}
+        assert isinstance(records[0].created_at.isoformat(), str)
+
+        assert await checkpoint_repo.truncate("t1", 2) == 2
+        assert [r.version for r in await checkpoint_repo.list_records("t1")] == [1, 2]
+        assert await checkpoint_repo.load("t1", 3) is None
+        assert await checkpoint_repo.truncate("missing", 2) == 0
 
     async def test_shared_connection_survives_task_repo_close(self, db_path):
         """默认路径各自持有共享连接引用：任务仓储先关闭不影响 checkpoint 读写"""
@@ -241,6 +272,21 @@ class TestRedisCheckpointRepository:
             await task_repo.delete(task_id)
         finally:
             await task_repo.close()
+
+    async def test_list_records_and_truncate(self, repo):
+        checkpoint_repo, prefix = repo
+        task_id = f"{prefix}-t3"
+        for version in (1, 2, 3):
+            await checkpoint_repo.save(task_id, version, {"step": version})
+
+        records = await checkpoint_repo.list_records(task_id)
+        assert [record.version for record in records] == [1, 2, 3]
+        assert records[2].state == {"step": 3}
+
+        assert await checkpoint_repo.truncate(task_id, 2) == 1
+        assert [r.version for r in await checkpoint_repo.list_records(task_id)] == [1, 2]
+        assert await checkpoint_repo.load(task_id, 3) is None
+        assert await checkpoint_repo.truncate(f"{prefix}-missing", 2) == 0
 
 
 class TestCheckpointFactory:
@@ -416,6 +462,313 @@ class TestCheckpointContextvar:
             assert calls == [2, 2]
         finally:
             pool.shutdown()
+
+
+# ========== Checkpoint 历史版本读取 / 回退 ==========
+
+
+class TestCheckpointHistoryAndRollback:
+    async def test_load_specific_version_and_list(self):
+        async def work(data):
+            return "done"
+
+        pool = TaskPool(executor=work, config=TaskPoolConfig.memory())
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            pool.wait_for_result(task_id, timeout=10)
+
+            assert pool.list_checkpoints(task_id) == []
+            assert pool.save_checkpoint(task_id, {"step": 1}) == 1
+            assert pool.save_checkpoint(task_id, {"step": 2}) == 2
+            assert pool.save_checkpoint(task_id, {"step": 3}) == 3
+
+            assert pool.load_checkpoint(task_id) == {"step": 3}
+            assert pool.load_checkpoint(task_id, 1) == {"step": 1}
+            assert await pool.load_checkpoint_async(task_id, 2) == {"step": 2}
+            assert pool.load_checkpoint(task_id, 0) is None
+            assert pool.load_checkpoint(task_id, True) is None
+            assert pool.load_checkpoint(task_id, 99) is None
+
+            history = pool.list_checkpoints(task_id)
+            assert [item["version"] for item in history] == [1, 2, 3]
+            assert all(item["created_at"] for item in history)
+            assert await pool.list_checkpoints_async(task_id) == history
+            assert pool.list_checkpoints("missing-task") == []
+        finally:
+            pool.shutdown()
+
+    async def test_executor_reads_specific_checkpoint_version(self):
+        seen = {}
+
+        async def work(data):
+            await save_checkpoint({"step": 1})
+            await save_checkpoint({"step": 2})
+            seen["latest"] = await load_checkpoint()
+            seen["v1"] = await load_checkpoint(1)
+            seen["missing"] = await load_checkpoint(9)
+            return "ok"
+
+        pool = TaskPool(executor=work, config=TaskPoolConfig.memory())
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert pool.wait_for_result(task_id, timeout=10) == "ok"
+            assert seen == {
+                "latest": {"step": 2},
+                "v1": {"step": 1},
+                "missing": None,
+            }
+        finally:
+            pool.shutdown()
+
+    async def test_thread_executor_reads_specific_version_sync(self):
+        seen = {}
+
+        def work(data):
+            save_checkpoint_sync({"step": 1})
+            save_checkpoint_sync({"step": 2})
+            seen["latest"] = load_checkpoint_sync()
+            seen["v1"] = load_checkpoint_sync(version=1)
+            return "ok"
+
+        config = TaskPoolConfig.memory()
+        config.executor_type = ExecutorType.THREAD
+        pool = TaskPool(executor=work, config=config)
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert pool.wait_for_result(task_id, timeout=10) == "ok"
+            assert seen == {"latest": {"step": 2}, "v1": {"step": 1}}
+        finally:
+            pool.shutdown()
+
+    async def test_rollback_to_earlier_version_with_reason(self):
+        seen = []
+        retries = []
+
+        async def work(data):
+            seen.append(
+                (
+                    data.get(CHECKPOINT_DATA_KEY),
+                    data.get(CHECKPOINT_ROLLBACK_KEY),
+                )
+            )
+            state = data.get(CHECKPOINT_DATA_KEY) or {}
+            step = state.get("step", 0)
+            if step == 0:
+                await save_checkpoint({"step": 1})
+                await save_checkpoint({"step": 2})
+                await save_checkpoint({"step": 3})
+                raise RuntimeError("verify rejected")
+            await save_checkpoint({"step": step + 10})
+            return {"resumed_from": step}
+
+        config = TaskPoolConfig.memory()
+        config.max_retries = 0
+        pool = TaskPool(executor=work, config=config)
+        pool.event_bus.subscribe(EventType.RETRY, lambda event: retries.append(event.data))
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            with pytest.raises(Exception, match="verify rejected"):
+                pool.wait_for_result(task_id, timeout=10)
+            assert [c["version"] for c in pool.list_checkpoints(task_id)] == [1, 2, 3]
+
+            assert pool.rollback_checkpoint(
+                task_id, 2, reason="verify rejected"
+            ) is True
+            assert pool.wait_for_result(task_id, timeout=10) == {"resumed_from": 2}
+
+            assert seen == [
+                (None, None),
+                ({"step": 2}, {"version": 2, "reason": "verify rejected"}),
+            ]
+            history = pool.list_checkpoints(task_id)
+            assert [c["version"] for c in history] == [1, 2, 3]
+            assert pool.load_checkpoint(task_id, 1) == {"step": 1}
+            assert pool.load_checkpoint(task_id, 2) == {"step": 2}
+            assert pool.load_checkpoint(task_id, 3) == {"step": 12}
+            assert pool.get_task(task_id)["checkpoint_version"] == 3
+            assert any(
+                event.get("checkpoint_version") == 2
+                and event.get("rollback_reason") == "verify rejected"
+                for event in retries
+            )
+        finally:
+            pool.shutdown()
+
+    async def test_rollback_success_task_defaults_to_latest(self):
+        seen = []
+
+        async def work(data):
+            seen.append(
+                (
+                    data.get(CHECKPOINT_DATA_KEY),
+                    data.get(CHECKPOINT_ROLLBACK_KEY),
+                )
+            )
+            state = data.get(CHECKPOINT_DATA_KEY)
+            if state is None:
+                return "first"
+            return f"resumed:{state['step']}"
+
+        pool = TaskPool(executor=work, config=TaskPoolConfig.memory())
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert pool.wait_for_result(task_id, timeout=10) == "first"
+            assert pool.save_checkpoint(task_id, {"step": 1}) == 1
+            assert pool.save_checkpoint(task_id, {"step": 2}) == 2
+
+            assert pool.rollback_checkpoint(task_id) is True
+            assert pool.wait_for_result(task_id, timeout=10) == "resumed:2"
+            assert seen == [
+                (None, None),
+                ({"step": 2}, {"version": 2, "reason": ""}),
+            ]
+            assert [c["version"] for c in pool.list_checkpoints(task_id)] == [1, 2]
+            assert pool.get_task(task_id)["checkpoint_version"] == 2
+        finally:
+            pool.shutdown()
+
+    async def test_rollback_rejects_invalid_targets_and_states(self):
+        async def work(data):
+            return "ok"
+
+        pool = TaskPool(executor=work, config=TaskPoolConfig.memory())
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            pool.wait_for_result(task_id, timeout=10)
+            assert pool.save_checkpoint(task_id, {"step": 1}) == 1
+            assert pool.save_checkpoint(task_id, {"step": 2}) == 2
+
+            assert pool.rollback_checkpoint(task_id, 99) is False
+            assert pool.rollback_checkpoint(task_id, 0) is False
+            assert pool.rollback_checkpoint(task_id, True) is False
+            assert pool.rollback_checkpoint("missing-task", 1) is False
+            with pytest.raises(InvalidTaskFieldError):
+                pool.rollback_checkpoint(task_id, 1, reason=123)
+            with pytest.raises(InvalidTaskFieldError):
+                pool.rollback_checkpoint(task_id, 1, reason="x" * 1025)
+            assert pool.get_status(task_id) == "success"
+            assert [c["version"] for c in pool.list_checkpoints(task_id)] == [1, 2]
+
+            pending = pool.create_pending_task({}, task_id="pending-rollback")
+            assert pool.save_checkpoint(pending, {"step": 1}) == 1
+            assert pool.rollback_checkpoint(pending, 1) is False
+        finally:
+            pool.shutdown()
+
+        config = TaskPoolConfig.memory()
+        config.enable_checkpoint = False
+        disabled_pool = TaskPool(executor=work, config=config)
+        try:
+            disabled_pool.start()
+            task_id = disabled_pool.submit({})
+            disabled_pool.wait_for_result(task_id, timeout=10)
+            assert disabled_pool.rollback_checkpoint(task_id, 1) is False
+            assert disabled_pool.list_checkpoints(task_id) == []
+            assert disabled_pool.load_checkpoint(task_id, 1) is None
+        finally:
+            disabled_pool.shutdown()
+
+    async def test_auto_retry_after_rollback_resumes_target_head(self):
+        calls = []
+        resumed = {"count": 0}
+
+        async def work(data):
+            state = data.get(CHECKPOINT_DATA_KEY) or {}
+            step = state.get("step", 0)
+            calls.append(step)
+            if step == 0:
+                await save_checkpoint({"step": 1})
+                await save_checkpoint({"step": 2})
+                await save_checkpoint({"step": 3})
+                raise NonRetryableError("initial verify rejected")
+            resumed["count"] += 1
+            if resumed["count"] == 1:
+                raise RuntimeError("post-rollback failure")
+            return {
+                "step": step,
+                "rollback": data.get(CHECKPOINT_ROLLBACK_KEY),
+            }
+
+        config = TaskPoolConfig.memory()
+        config.max_retries = 1
+        config.retry_delay = 0.01
+        pool = TaskPool(executor=work, config=config)
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            with pytest.raises(Exception, match="initial verify rejected"):
+                pool.wait_for_result(task_id, timeout=10)
+
+            assert pool.rollback_checkpoint(task_id, 2, reason="verify") is True
+            assert pool.wait_for_result(task_id, timeout=10) == {
+                "step": 2,
+                "rollback": {"version": 2, "reason": "verify"},
+            }
+            assert calls == [0, 2, 2]
+            assert [c["version"] for c in pool.list_checkpoints(task_id)] == [1, 2]
+            assert pool.load_checkpoint(task_id) == {"step": 2}
+            assert pool.get_task(task_id)["checkpoint_version"] == 2
+        finally:
+            pool.shutdown()
+
+    async def test_rollback_persists_across_restart_sqlite(self, tmp_path):
+        db_path = str(tmp_path / "rollback.db")
+        calls = []
+
+        async def work(data):
+            state = data.get(CHECKPOINT_DATA_KEY) or {}
+            step = state.get("step", 0)
+            calls.append(step)
+            if step == 0:
+                await save_checkpoint({"step": 1})
+                await save_checkpoint({"step": 2})
+                raise NonRetryableError("verify rejected")
+            return {
+                "step": step,
+                "rollback": data.get(CHECKPOINT_ROLLBACK_KEY),
+            }
+
+        config = TaskPoolConfig.sqlite(db_path)
+        config.max_retries = 0
+        first_pool = TaskPool(executor=work, config=config)
+        try:
+            first_pool.start()
+            task_id = first_pool.submit({}, task_id="rollback-job")
+            with pytest.raises(Exception, match="verify rejected"):
+                first_pool.wait_for_result(task_id, timeout=10)
+            assert [c["version"] for c in first_pool.list_checkpoints(task_id)] == [1, 2]
+
+            assert first_pool.rollback_checkpoint(
+                task_id, 1, reason="sqlite verify"
+            ) is True
+            assert first_pool.wait_for_result(task_id, timeout=10) == {
+                "step": 1,
+                "rollback": {"version": 1, "reason": "sqlite verify"},
+            }
+        finally:
+            first_pool.shutdown()
+
+        second_pool = TaskPool(executor=work, config=config)
+        try:
+            second_pool.start()
+            assert second_pool.load_checkpoint("rollback-job", 1) == {"step": 1}
+            assert second_pool.load_checkpoint("rollback-job", 2) is None
+            assert [c["version"] for c in second_pool.list_checkpoints("rollback-job")] == [1]
+            task = second_pool.get_task("rollback-job")
+            assert task["checkpoint_version"] == 1
+            assert json.loads(task["data"])[CHECKPOINT_ROLLBACK_KEY] == {
+                "version": 1,
+                "reason": "sqlite verify",
+            }
+            assert calls == [0, 1]
+        finally:
+            second_pool.shutdown()
 
 
 # ========== CheckpointContext 同步形态分支 ==========
@@ -668,5 +1021,18 @@ class TestSchedulerDelegation:
             assert scheduler.wait_for_result(task_id, timeout=10) == "done"
             assert scheduler.load_checkpoint(task_id) == {"step": 1}
             assert scheduler.save_checkpoint(task_id, {"step": 2}) == 2
+
+            assert scheduler.load_checkpoint(task_id, 1) == {"step": 1}
+            assert await scheduler.load_checkpoint_async(task_id, 2) == {"step": 2}
+            history = scheduler.list_checkpoints(task_id)
+            assert [item["version"] for item in history] == [1, 2]
+            assert await scheduler.list_checkpoints_async(task_id) == history
+
+            assert scheduler.rollback_checkpoint(
+                task_id, 1, reason="scheduler verify"
+            ) is True
+            assert scheduler.wait_for_result(task_id, timeout=10) == "done"
+            assert [c["version"] for c in scheduler.list_checkpoints(task_id)] == [1, 2]
+            assert scheduler.load_checkpoint(task_id, 2) == {"step": 1}
         finally:
             scheduler.shutdown()

@@ -474,7 +474,7 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 | `task.waiting` | `{old_status, signal, timeout_at}`；`timeout_at` 为等待到期时刻（epoch 秒）或 `null`（v1.3） |
 | `task.signal_received` | `{signal, payload}`；`payload` 为 `signal` 调用传入的任意 JSON 值（v1.3） |
 | `task.signal_reverted` | `{old_status: "pending"}`；唤醒后重新入队失败、任务回退到 `waiting` 时发布（v1.3） |
-| `task.retry` | 自动重试：`{error, retry_count, max_retries, old_status}`；手动重试：`{retry_count, manual: true, old_status}` |
+| `task.retry` | 自动重试：`{error, retry_count, max_retries, old_status}`；手动重试：`{retry_count, manual: true, old_status}`；v1.14 checkpoint 回退恢复额外携带 `checkpoint_version` 与 `rollback_reason` |
 | `task.progress` | `{progress, message, step, total_steps, timestamp}`；`step` / `total_steps` 为 v1.10 可选字段，未上报为 `null` |
 | `task.status_changed` | `{old_status, new_status}` |
 | `task.deleted` | `null` |
@@ -574,8 +574,9 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 | `signal` 唤醒 | `waiting` → `pending` → 重新执行 Handler；先到先得，重复 signal 无效；重新入队使用系统保留优先级带 |
 | 等待超时（`timeout` / `waiting_timeout`） | `waiting` → `failed`，`failure_reason="waiting_timeout"`，不自动重试 |
 | 手动重试 | `failed` → `pending`，保留 checkpoint |
+| checkpoint 回退（v1.14） | 终态任务（`failed` / `cancelled` / `success`）→ `pending`，注入指定版本并截断更高版本，回退原因写入 `task.data["__checkpoint_rollback__"]` |
 
-- 自动重试、手动重试与信号唤醒都会把最近 checkpoint 注入 `task.data["__checkpoint__"]`。
+- 自动重试、手动重试与信号唤醒都会把最近 checkpoint 注入 `task.data["__checkpoint__"]`；checkpoint 回退注入所选版本状态并截断更高版本。
 - 等待唤醒是**可重入重放**：Handler 从最近 checkpoint 恢复后从头执行，`wait_for_signal` 命中已到达的信号时直接返回 payload 而不再次挂起。与自动重试同一约定——Handler 必须在挂起前保存 checkpoint，并保证重复执行不产生重复副作用。
 - `resume_from_checkpoint=True` 只作用于新的提交（`submit` / `create_pending_task`），与 `max_retries` 相互独立：前者决定首次执行前是否注入历史状态，后者只决定异常后的重试次数。
 - 单任务执行策略覆盖（v1.7）：`ttl` 原本就是逐任务字段，承担单任务结果保留期；v1.7 增加
@@ -614,6 +615,9 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 恢复时，最新状态被注入 `task.data["__checkpoint__"]`。**`__checkpoint__` 是保留键**，业务 `data` 不得占用同名键。
 - `task.checkpointed` 事件在每次写入后发布，`data.version` 为新版本号。
 - 执行器内 async 用 `neotask.save_checkpoint(state)`；线程执行器用 `*_sync` 变体；进程执行器与执行器外场景用 `pool.save_checkpoint(task_id, state)`。
+- 读取与列出（v1.14）：`pool.load_checkpoint(task_id, version=None)` / `_async`、`neotask.load_checkpoint(version=None)`（执行器内）、`neotask.load_checkpoint_sync(timeout=..., version=...)`；`version=None` 读取最新版，版本不存在、无效或 checkpoint 未启用时返回 `None`。`pool.list_checkpoints(task_id)` / `_async` 按版本号升序返回 `[{version, created_at}]`（`created_at` 为 ISO 8601 字符串），无历史或未启用时返回 `[]`。
+- 回退恢复（v1.14）：`pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` / `_async`（`TaskScheduler` 同名委托）仅接受终态任务，目标版本 `None` 表示最新版；目标无效、版本不存在、非终态或 checkpoint 未启用时返回 `False` 且不修改任务。成功时把目标状态注入 `task.data["__checkpoint__"]`，删除所有版本号大于目标的历史 checkpoint 使目标成为最新版，`task.checkpoint_version` 置为目标版本；`reason`（字符串，≤1024 字符，`None` 视为空串，非法值抛 `InvalidTaskFieldError`）与目标版本写入保留键 `task.data["__checkpoint_rollback__"] = {version, reason}`。任务按手动重试语义重置为 `pending` 并重新入队（支持 `delay`），`task.retry` 事件额外携带 `checkpoint_version` 与 `rollback_reason`；后续保存从目标版本 +1 继续分配。
+- **`__checkpoint_rollback__` 是保留键**，业务 `data` 不得占用同名键；回退恢复后的自动/手动重试继续从截断后的最新版（即回退头）恢复。
 
 ### 10.1 信号数据面（v1.3）
 

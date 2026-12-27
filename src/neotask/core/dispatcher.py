@@ -39,6 +39,7 @@ from neotask.models.idempotency import (
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
+    normalize_checkpoint_rollback_reason,
     normalize_submission_fields,
     resolve_parent_trigger,
     split_batch_entry,
@@ -836,18 +837,35 @@ class TaskDispatcher:
         assert isinstance(result, BatchSubmitResult)
         return result.succeeded
 
-    async def redispatch(self, task_id: str, delay: float = 0) -> bool:
-        """重新分发任务（用于手动重试）
+    async def redispatch(
+            self,
+            task_id: str,
+            delay: float = 0,
+            *,
+            checkpoint_version: Optional[int] = None,
+            rollback_reason: Optional[str] = None,
+    ) -> bool:
+        """重新分发任务（用于手动重试或 checkpoint 回退）
 
-        终态（failed / cancelled）任务需要先重置为 PENDING 才能再次入队，否则
-        Worker 出队时会因状态不是 PENDING 而直接跳过。已在队列中的 PENDING 任务
-        不会重复入队；RUNNING / SUCCESS 任务不允许重试，避免重复执行或覆盖结果。
+        终态（failed / cancelled / success）任务需要先重置为 PENDING 才能再次
+        入队，否则 Worker 出队时会因状态不是 PENDING 而直接跳过。已在队列中的
+        PENDING 任务不会重复入队；回退模式只接受终态任务。
         """
+        rollback = checkpoint_version is not None or rollback_reason is not None
+        if rollback:
+            rollback_reason = normalize_checkpoint_rollback_reason(rollback_reason)
         task = await self._lifecycle.get_task(task_id, refresh=True)
         if not task or self._queue.is_disabled:
             return False
+        if rollback and not task.status.is_terminal():
+            warning(
+                f"Cannot rollback task {task_id}: status={task.status.value}, "
+                f"expected terminal state"
+            )
+            return False
         if (
-                task.status == TaskStatus.PENDING
+                not rollback
+                and task.status == TaskStatus.PENDING
                 and task.parent_trigger == "success"
                 and not task.restore_pending
         ):
@@ -866,7 +884,15 @@ class TaskDispatcher:
                 return False
 
         if task.status.is_terminal():
-            if not await self._lifecycle.reset_for_retry(task_id):
+            if rollback:
+                reset_ok = await self._lifecycle.reset_for_retry(
+                    task_id,
+                    checkpoint_version=checkpoint_version,
+                    rollback_reason=rollback_reason,
+                )
+            else:
+                reset_ok = await self._lifecycle.reset_for_retry(task_id)
+            if not reset_ok:
                 return False
         elif task.status != TaskStatus.PENDING:
             warning(

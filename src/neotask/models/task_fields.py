@@ -27,6 +27,7 @@ TAGS_MAX_COUNT = 16
 METADATA_MAX_BYTES = 16 * 1024
 METADATA_KEY_MAX_LENGTH = 64
 EXECUTOR_OPTIONS_MAX_BYTES = 64 * 1024
+CHECKPOINT_ROLLBACK_REASON_MAX_LENGTH = 1024
 
 
 def _normalize_text(field: str, value: Optional[str], max_length: int) -> str:
@@ -334,6 +335,20 @@ def split_batch_entry(
             )
         return True, dict(entry["data"]), dict(entry)
     return False, entry, None
+
+
+def normalize_checkpoint_rollback_reason(reason: Optional[str]) -> str:
+    """校验并归一化 checkpoint 回退原因；None 归一化为空串。"""
+    if reason is None:
+        return ""
+    if not isinstance(reason, str):
+        raise InvalidTaskFieldError("rollback_reason", "must be a string")
+    if len(reason) > CHECKPOINT_ROLLBACK_REASON_MAX_LENGTH:
+        raise InvalidTaskFieldError(
+            "rollback_reason",
+            f"must be at most {CHECKPOINT_ROLLBACK_REASON_MAX_LENGTH} characters",
+        )
+    return reason
 
 
 def validate_idempotency_key(key: Optional[str]) -> Optional[str]:

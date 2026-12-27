@@ -46,6 +46,7 @@
 - **成本采集** *(v1.1)* - 按任务或批次汇总 token、调用次数与预估费用
 - **父子关联** *(v1.1)* - 任务可关联父任务并查询父子关系
 - **断点续跑** *(v1.1)* - 保存中间状态，重试或恢复时从最近检查点继续
+- **Checkpoint 历史版本与回退** *(v1.14)* - 支持按版本读取 / 列出历史 checkpoint（`load_checkpoint(version=...)` / `list_checkpoints`），并可带原因将终态任务回退到指定版本（`rollback_checkpoint`）：截断更高版本，使后续重试从回退头继续
 - **共享上下文（Blackboard）** *(v1.1；v1.14 起三后端)* - 支持 Memory / SQLite / Redis 后端、scope 命名空间（task / group / session）、可选 TTL 与 `max_entries` LRU 淘汰
 - **Session 维度** *(v1.14)* - 任务可选 `session_id`（≤128 字符），支持按会话查询（`TaskQuery` / `list_tasks(session_id=...)`）与成本聚合（`get_cost_summary(session_id=...)`），可与 Blackboard `scope="session:<id>"` 联动
 - **Evals 写读链路** *(v1.14)* - `report_evaluation` 在任务上写入最新 `{score, labels, evaluator}`（终态可写），发布 `task.evaluation_reported`，并透传任务 JSON / 结果视图 / `explain_task`；`get_evaluation_summary` 聚合评估结果，不解释分数、不参与调度
@@ -304,7 +305,7 @@ timeline
         1.x 本地数字员工底座 : Blackboard 端口与 Redis / SQLite 后端
                              : Session 维度与聚合
                              : Evals 上报与汇总
-                             : 只读 Analytics、Checkpoint 版本读取
+                             : 只读 Analytics、Checkpoint 历史与回退
                              : SQLite 写批处理（C4b）
 
     section v2.0
@@ -657,7 +658,8 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.get_cost_summary(task_ids=None, *, session_id=None)`   | 按指定任务或全部任务聚合成本；`session_id` 仅统计该会话（与 `task_ids` 取交集，v1.14） |
 | `pool.report_evaluation(task_id, score, labels=None, evaluator="")` | v1.14 写入最新评估 `{score, labels, evaluator}`（有限数字分数；标签 ≤16 个且单个 ≤64 字符；evaluator ≤128 字符；终态任务同样接受）并发布 `task.evaluation_reported`；提供 `_async` 版本 |
 | `pool.get_evaluation_summary(task_ids=None, *, session_id=None)` | v1.14 聚合评估结果：`{task_count, evaluated_count, average_score, min_score, max_score, label_counts, evaluator_counts}`；无评估时分数为 `null`；支持 `session_id` 过滤并与 `task_ids` 取交集 |
-| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | 显式写入 checkpoint / 读取最近状态（进程执行器可用） |
+| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id, version=None)` / `pool.list_checkpoints(task_id)` | 显式写入 checkpoint / 读取最新或指定版本 / 按版本升序列出 `{version, created_at}` 历史（v1.14 新增按版本与列表；均有 `_async` 版本；进程执行器可用） |
+| `pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` | v1.14 将终态任务回退到指定 checkpoint 版本（默认最新），截断更高版本、注入状态、把 `{version, reason}` 写入 `data["__checkpoint_rollback__"]` 并重新入队；提供 `_async` 版本 |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | 用外部 task_id 重提交并注入最近 checkpoint |
 | `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | 共享上下文 Blackboard（Memory / SQLite / Redis；异步版本加 `_async`；`blackboard_max_entries` 控制全局 LRU 上限） |
 | `await neotask.wait_for_signal(signal, timeout=None)`        | 在 Handler 内挂起为 `waiting`，信号到达后返回 payload |
@@ -715,6 +717,7 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
 - **断点续跑**：异步执行器内用 `await neotask.save_checkpoint(state)` / `await neotask.load_checkpoint()`；线程执行器用 `_sync` 版本；进程执行器必须用`pool.save_checkpoint(task_id, state)` / `pool.load_checkpoint(task_id)`。自动重试与
   手动重试会把最近 checkpoint 注入 `task.data["__checkpoint__"]`；
   `submit` / `create_pending_task` 传入 `resume_from_checkpoint=True`（需显式`task_id`）也会恢复。历史版本按 `checkpoint_keep_versions`（默认 5）淘汰，`get_task()["checkpoint_version"]` 体现存在性，每次写入发布 `task.checkpointed`。
+  v1.14 新增历史读取与回退：`pool.load_checkpoint(task_id, version=...)`、执行器内 `neotask.load_checkpoint(version=...)` / `load_checkpoint_sync(version=...)` 可读取指定版本（`version=None` 为最新）；`pool.list_checkpoints(task_id)` 按版本升序返回 `[{version, created_at}]`。`pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` 仅接受终态任务（`failed` / `cancelled` / `success`）：截断版本号大于目标的 checkpoint 使目标成为最新版，注入目标状态，把 `{version, reason}` 写入保留键 `task.data["__checkpoint_rollback__"]`，按手动重试语义重置为 `pending` 并重新入队（`task.retry` 事件额外带 `checkpoint_version` 与 `rollback_reason`），后续保存从目标版本 +1 继续。目标不存在/无效、非终态或未启用 checkpoint 时返回 `False` 且不修改任务；`reason` 为字符串且不超过 1024 字符（非法值抛 `InvalidTaskFieldError`）。
 - **人工介入**：Handler 内用 `await neotask.wait_for_signal("approval")`（线程执行器用 `wait_for_signal_sync`，进程执行器不支持）。任务落库为 `waiting`、释放 worker槽位，不占 `ttl`、不自动重试；外部用 `pool.signal(task_id, payload)` 唤醒，只有第一次 signal 生效，Handler 从最近 checkpoint 重放并直接拿到 payload。等待任务在 Memory / SQLite / Redis 上均可跨重启保留；设置 `waiting_timeout`（或传 `timeout=`）后超时转 `failed`，`failure_reason="waiting_timeout"`。`task.data["__signal__"]`为保留键，业务不得占用。
 - **共享上下文（Blackboard）**：`context_set` / `context_get` / `context_delete`（及 `_async`）在 Memory / SQLite / Redis 后端均可用，通过 `scope`（如 `task:<id>` / `group:<g>` / `session:<s>`，`None` 为全局命名空间）隔离；支持 `ttl` 与全局上限 `blackboard_max_entries`（按最近访问 LRU 淘汰）。Memory 保留任意可深拷贝值与任务内同步调用；SQLite / Redis 要求 JSON 可序列化值；外部后端的同步 API 会自动启动任务池，但在任务执行线程内请使用 `_async` 版本。并发写同一键以最后一次写入为准。SQLite 后端随基础包提供，Redis 后端需 `neotask[memory-redis]`（另有 `neotask[memory-sqlite]` 别名）；也可能通过 `TaskPool(..., blackboard_store=...)` / `TaskScheduler(..., blackboard_store=...)` 注入自定义 `BlackboardStore`。容量建议：单实例先设 `blackboard_max_entries=1000~10000`（按平均值大小评估，单值建议控制在 10KB 内），短期数据优先用 `ttl`；Redis 后端的该上限为跨进程共享。
 - **Session 维度（v1.14）**：`submit[_async]` / `submit_many` / `submit_batch` / `submit_chain` 及调度器入口均可传可选 `session_id`（≤128 字符）；任务 JSON 与结果视图包含 `session_id`，旧任务或未设置时为 `""`。`list_tasks(session_id=...)` 与 `TaskQuery(session_id=...)` 按会话过滤（排序与分页不变），`get_cost_summary(session_id=...)` 仅统计该会话（与 `task_ids` 同时给出取交集）。SQLite 老库启动时自动补列；不传 `session_id` 时幂等摘要与旧 API 行为保持不变。与 Blackboard 联动时建议使用 `scope=f"session:{session_id}"`。

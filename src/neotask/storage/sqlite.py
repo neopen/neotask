@@ -3259,6 +3259,32 @@ class SQLiteCheckpointRepository(CheckpointRepository):
             await cursor.close()
         return _row_to_checkpoint(row) if row else None
 
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        await self._ensure_init()
+        conn: Any = self._conn
+        cursor = await conn.execute(
+            "SELECT task_id, version, state, created_at FROM task_checkpoints "
+            "WHERE task_id = ? ORDER BY version ASC",
+            (task_id,)
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        return [_row_to_checkpoint(row) for row in rows]
+
+    async def truncate(self, task_id: str, version: int) -> int:
+        await self._ensure_init()
+        conn: Any = self._conn
+        cursor = await conn.execute(
+            "DELETE FROM task_checkpoints WHERE task_id = ? AND version > ?",
+            (task_id, int(version))
+        )
+        removed = cursor.rowcount
+        await cursor.close()
+        await conn.commit()
+        return max(0, int(removed or 0))
+
     async def prune(self, task_id: str, keep: int) -> int:
         """只保留版本号最大的 keep 个 checkpoint，返回淘汰数量"""
         await self._ensure_init()

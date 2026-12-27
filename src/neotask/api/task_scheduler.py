@@ -1908,15 +1908,55 @@ class TaskScheduler:
         """显式保存任务中间状态（异步）"""
         return await self._pool.save_checkpoint_async(task_id, state)
 
-    def load_checkpoint(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint（同步）"""
-        return self._pool.load_checkpoint(task_id)
+    def load_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """读取任务 checkpoint（同步）；``version`` 为 None 时读取最新版"""
+        return self._pool.load_checkpoint(task_id, version)
 
     async def load_checkpoint_async(
-            self, task_id: str
+            self,
+            task_id: str,
+            version: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint（异步）"""
-        return await self._pool.load_checkpoint_async(task_id)
+        """读取任务 checkpoint（异步）；``version`` 为 None 时读取最新版"""
+        return await self._pool.load_checkpoint_async(task_id, version)
+
+    def list_checkpoints(self, task_id: str) -> List[Dict[str, Any]]:
+        """列出任务 checkpoint 历史摘要（同步，按版本号升序）"""
+        return self._pool.list_checkpoints(task_id)
+
+    async def list_checkpoints_async(
+            self, task_id: str
+    ) -> List[Dict[str, Any]]:
+        """列出任务 checkpoint 历史摘要（异步，按版本号升序）"""
+        return await self._pool.list_checkpoints_async(task_id)
+
+    def rollback_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+            reason: Optional[str] = None,
+            delay: float = 0,
+    ) -> bool:
+        """回退终态任务到指定 checkpoint 版本并重新入队（同步）"""
+        return self._pool.rollback_checkpoint(
+            task_id, version, reason, delay
+        )
+
+    async def rollback_checkpoint_async(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+            reason: Optional[str] = None,
+            delay: float = 0,
+    ) -> bool:
+        """回退终态任务到指定 checkpoint 版本并重新入队（异步）"""
+        return await self._pool.rollback_checkpoint_async(
+            task_id, version, reason, delay
+        )
 
     # ========== Blackboard（本地上下文）API ==========
 

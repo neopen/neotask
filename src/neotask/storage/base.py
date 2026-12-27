@@ -981,6 +981,16 @@ class CheckpointRepository(ABC):
         pass
 
     @abstractmethod
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        """按版本号升序返回任务的全部 checkpoint 记录"""
+        pass
+
+    @abstractmethod
+    async def truncate(self, task_id: str, version: int) -> int:
+        """删除版本号大于 ``version`` 的 checkpoint，返回删除数量"""
+        pass
+
+    @abstractmethod
     async def prune(self, task_id: str, keep: int) -> int:
         """只保留版本号最大的 ``keep`` 个 checkpoint，返回淘汰数量"""
         pass

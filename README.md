@@ -59,6 +59,7 @@
 - **Cost Tracking** *(v1.1)* - Aggregate tokens, calls, and estimated cost per task or batch
 - **Parent-Child Association** *(v1.1)* - Link tasks to a parent and query the relationship
 - **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
+- **Checkpoint History & Rollback** *(v1.14)* - Read/list historical checkpoint versions (`load_checkpoint(version=...)` / `list_checkpoints`) and roll a terminal task back to an earlier version with a reason (`rollback_checkpoint`), truncating newer versions so retries resume from the restored head
 - **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
 - **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
 - **Evals Write/Read Path** *(v1.14)* - `report_evaluation` stores a latest-wins `{score, labels, evaluator}` object on a task (terminal tasks allowed), emits `task.evaluation_reported`, exposes it in task JSON / result views / `explain_task`, and aggregates with `get_evaluation_summary`; scores are not interpreted and never affect scheduling
@@ -322,7 +323,7 @@ timeline
         Local Digital-Employee Base : Blackboard port & Redis / SQLite backends
                                     : Session dimension & aggregation
                                     : Evaluation report & summary
-                                    : Read-only analytics, checkpoint version read
+                                    : Read-only analytics, checkpoint history & rollback
                                     : SQLite write batching (C4b)
 
     section v2.0
@@ -682,7 +683,8 @@ How the numbers are measured:
 | `pool.get_cost_summary(task_ids=None, *, session_id=None)`   | Aggregate cost across selected tasks or all tasks; `session_id` narrows to that session (intersection with `task_ids`, v1.14) |
 | `pool.report_evaluation(task_id, score, labels=None, evaluator="")` | v1.14 write the latest evaluation `{score, labels, evaluator}` (finite score; labels ≤16 / ≤64 chars; evaluator ≤128 chars; terminal tasks accepted) and emit `task.evaluation_reported`; `_async` variant available |
 | `pool.get_evaluation_summary(task_ids=None, *, session_id=None)` | v1.14 aggregate evaluation results: `{task_count, evaluated_count, average_score, min_score, max_score, label_counts, evaluator_counts}`; no scores -> `null`; supports `session_id` / `task_ids` intersection |
-| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | Explicit checkpoint write / latest-state read (works for process executors) |
+| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id, version=None)` / `pool.list_checkpoints(task_id)` | Explicit checkpoint write / read latest or a specific version / list `{version, created_at}` history ascending (v1.14 adds version & list; `_async` variants available) |
+| `pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` | v1.14 roll a terminal task back to a checkpoint version (default latest), truncate newer versions, inject state, record `{version, reason}` in `data["__checkpoint_rollback__"]`, and re-enqueue; `_async` variant available |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | Resubmit with an external id and inject its latest checkpoint |
 | `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | Shared blackboard (Memory / SQLite / Redis; `_async` variants available; `blackboard_max_entries` caps global size with LRU eviction) |
 | `await neotask.wait_for_signal(signal, timeout=None)`        | Suspend the handler in `waiting` until a signal arrives; returns the signal payload |
@@ -796,6 +798,17 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   `submit` / `create_pending_task` (requires an explicit `task_id`). Versions are
   pruned to `checkpoint_keep_versions` (default 5), reflected in
   `get_task()["checkpoint_version"]`, and every write emits `task.checkpointed`.
+  v1.14 adds historical reads (`pool.load_checkpoint(task_id, version=...)`,
+  `neotask.load_checkpoint(version=...)`, `load_checkpoint_sync(version=...)`)
+  and `pool.list_checkpoints(task_id)` (ascending `{version, created_at}`).
+  `pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` rolls a
+  terminal task (`failed` / `cancelled` / `success`) back to the chosen version:
+  it truncates versions newer than the target, injects the target state, writes
+  `{version, reason}` to the reserved `task.data["__checkpoint_rollback__"]`,
+  resets and re-enqueues like a manual retry, and adds `checkpoint_version` /
+  `rollback_reason` to the `task.retry` event. Missing/invalid targets,
+  non-terminal tasks and disabled checkpoints return `False`; `reason` is limited
+  to 1024 characters.
 - **Human-in-the-loop**: inside a handler call
   `await neotask.wait_for_signal("approval")` (thread executors use
   `wait_for_signal_sync`; process executors are not supported). The task is

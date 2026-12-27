@@ -19,9 +19,11 @@ from typing import Any, Callable, Coroutine, Dict, Optional
 
 #: 恢复执行时注入到 ``task.data`` 的保留键。业务数据若使用同名键会被覆盖。
 CHECKPOINT_DATA_KEY = "__checkpoint__"
+#: 回退恢复时注入到 ``task.data`` 的保留键：``{version, reason}``。
+CHECKPOINT_ROLLBACK_KEY = "__checkpoint_rollback__"
 
 SaveCallback = Callable[[Dict[str, Any]], Coroutine[Any, Any, bool]]
-LoadCallback = Callable[[], Coroutine[Any, Any, Optional[Dict[str, Any]]]]
+LoadCallback = Callable[..., Coroutine[Any, Any, Optional[Dict[str, Any]]]]
 
 _current_checkpoint_context: "contextvars.ContextVar[Optional[CheckpointContext]]" = (
     contextvars.ContextVar("neotask_checkpoint_context", default=None)
@@ -50,9 +52,11 @@ class CheckpointContext:
         """异步写入 checkpoint"""
         return await self._save(state)
 
-    async def load(self) -> Optional[Dict[str, Any]]:
-        """异步读取最新 checkpoint"""
-        return await self._load()
+    async def load(self, version: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """异步读取 checkpoint；``version`` 为 None 时读取最新版"""
+        if version is None:
+            return await self._load()
+        return await self._load(version)
 
     def _running_loop(self) -> Optional[asyncio.AbstractEventLoop]:
         try:
@@ -88,8 +92,13 @@ class CheckpointContext:
         except Exception:
             return False
 
-    def load_sync(self, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
-        """同步读取最新 checkpoint
+    def load_sync(
+        self,
+        timeout: float = 5.0,
+        *,
+        version: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """同步读取 checkpoint；``version`` 为 None 时读取最新版
 
         仅在无运行中循环的线程里可用；在事件循环线程内请 ``await load()``。
         """
@@ -102,7 +111,8 @@ class CheckpointContext:
             return None
 
         try:
-            future: Future = asyncio.run_coroutine_threadsafe(self._load(), loop)
+            coro = self._load() if version is None else self._load(version)
+            future: Future = asyncio.run_coroutine_threadsafe(coro, loop)
             checkpoint: Optional[Dict[str, Any]] = future.result(timeout=timeout)
             return checkpoint
         except Exception:
@@ -146,16 +156,19 @@ async def save_checkpoint(state: Dict[str, Any]) -> bool:
     return await checkpoint_context.save(state)
 
 
-async def load_checkpoint() -> Optional[Dict[str, Any]]:
-    """在异步执行器中读取当前任务最近的 checkpoint
+async def load_checkpoint(version: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """在异步执行器中读取当前任务的 checkpoint
+
+    Args:
+        version: 指定历史版本号；None 读取最新版
 
     Returns:
-        状态字典；没有上下文或没有 checkpoint 时返回 ``None``
+        状态字典；没有上下文、版本不存在或没有 checkpoint 时返回 ``None``
     """
     checkpoint_context = _current_checkpoint_context.get()
     if checkpoint_context is None:
         return None
-    return await checkpoint_context.load()
+    return await checkpoint_context.load(version)
 
 
 def save_checkpoint_sync(
@@ -173,9 +186,13 @@ def save_checkpoint_sync(
     return checkpoint_context.save_sync(state, timeout=timeout)
 
 
-def load_checkpoint_sync(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
-    """在线程执行器的同步任务中读取 checkpoint"""
+def load_checkpoint_sync(
+    timeout: float = 5.0,
+    *,
+    version: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """在线程执行器的同步任务中读取 checkpoint；``version`` 可指定历史版本"""
     checkpoint_context = _current_checkpoint_context.get()
     if checkpoint_context is None:
         return None
-    return checkpoint_context.load_sync(timeout=timeout)
+    return checkpoint_context.load_sync(timeout=timeout, version=version)

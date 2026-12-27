@@ -347,7 +347,7 @@ timeline
 
 > The optional companion `neotask-sandbox` has an independent version line, starts on demand, and does not consume a core minor.
 >
-> The 1.x / 2.x capability split and the v1.14 candidate scope are detailed in the [NeoTask evolution roadmap](docs/evolution-roadmap.md).
+> The 1.x / 2.x capability split and current release status are detailed in the [Roadmap](https://task.helpenx.com/en/docs/v1.0/roadmap/); the v1.14 additions are documented in [Shared context (Blackboard)](https://task.helpenx.com/en/docs/v1.0/blackboard/), [Session dimension](https://task.helpenx.com/en/docs/v1.0/session/), [Evaluation reporting (Evals)](https://task.helpenx.com/en/docs/v1.0/evaluations/), [Read-only quality report](https://task.helpenx.com/en/docs/v1.0/analytics/), [Checkpoint history and rollback](https://task.helpenx.com/en/docs/v1.0/checkpoint/#checkpoint-history-rollback) and [SQLite group commit](https://task.helpenx.com/en/docs/v1.0/sqlite-group-commit/).
 >
 
 ------
@@ -371,7 +371,7 @@ pip install neotask[full]
 
 PyPI distributions bundle the pinned HelpenX Shared Contracts `v0.4.0` package (fetched and verified from `https://contracts.helpenx.com` during release builds), so `load_contract_bundle()` works offline after installation. Source checkouts without a generated bundle fetch the pinned version into the local cache on first use; set `NEOTASK_CONTRACTS_DIR` to override with an external directory. See [HelpenX contract adapter](https://task.helpenx.com/en/docs/v1.0/helpenx-contract-adapter/#contract-bundle).
 
-Version lines: pin the maintained 1.x line with `pip install "neotask>=1.13,<2"`; the 2.x line uses `pip install "neotask>=2,<3"`. Both lines share the same pinned Shared Contracts baseline (`0.4.0`), while `PAUSED` and `neotask.flow` are 2.x-only capabilities; see [1.x / 2.x compatibility](https://task.helpenx.com/en/docs/v1.0/helpenx-contract-adapter/#version-compatibility).
+Version lines: pin the maintained 1.x line with `pip install "neotask>=1.14,<2"`; the 2.x line uses `pip install "neotask>=2,<3"`. Both lines share the same pinned Shared Contracts baseline (`0.4.0`), while `PAUSED` and `neotask.flow` are 2.x-only capabilities; 2.0.0rc1 is still based on 1.13.1 core and has not merged the 1.14 capabilities yet — see [1.x / 2.x compatibility](https://task.helpenx.com/en/docs/v1.0/helpenx-contract-adapter/#version-compatibility).
 
 
 
@@ -581,8 +581,8 @@ async for view in pool.iter_results_async(ids, timeout=30):  # async generator
 - **Budget guard (opt-in, C2 implemented)**: per-task `max_cost` / `max_tokens`, validated on submit and persisted (rejects bool, negative values, NaN/Inf and wrong types with `InvalidTaskFieldError`; old SQLite databases add the columns automatically). Evaluated at the single `TaskLifecycleManager.apply_cost` point with a strict `>` comparison (equal to the cap does not trigger); exceeding it fails the task with `FAILED` + `BUDGET_EXCEEDED` (`retryable=false`, `failure_reason="budget_exceeded"`), keeps accumulated cost, and skips auto-retries and dead letters. Cost reports to terminal tasks append cost without changing state/errors. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
 - **Budget helpers (C2 implemented)**: inside a handler, `neotask.remaining_budget()` returns a read-only snapshot (async / thread; `None` without a budget or outside execution context; process executors report via `pool.report_cost`, which triggers the same check). `explain_task` adds an optional `budget` section only when a budget cap is configured, keeping `schema_version: 1`; result views add no budget fields.
 - **Retry classification (C3 implemented)**: raising `NonRetryableError` from a handler finalizes the task as `FAILED` (`error_info.code="NON_RETRYABLE_ERROR"`, `retryable=false`, `failure_reason=null`) with no retry, no dead letter and unchanged `retry_count`. `neotask.report_failure(reason, detail="", *, retryable=False)` keeps its default behavior; `retryable=True` enters the existing auto-retry/backoff chain with `error_info.code="BUSINESS_FAILURE"` / `retryable=true` and preserved `failure_reason`, moves to the existing dead letter on exhaustion, and clears `failure_reason` on a successful retry. `pool.report_failure[_async]` remains direct-failure only (no `retryable` parameter, since the parent process cannot guarantee executor state or lock semantics). `explain_task` adds a deterministic `NON_RETRYABLE_ERROR` suggestion and the HelpenX contract maps it to `PERMANENT / retryable=false`.
-- **Agent practices (C4 implemented)**: the [Agent embedding guide](https://task.helpenx.com/en/docs/v1.0/agent-embedding/) covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added.
-- **Verification / reflection recipe (v1.14, docs + example)**: the guide's §16 shows a host-side `@with_verifier` decorator composing `submit_chain`, checkpoints and `rollback_checkpoint(reason=...)` with `NonRetryableError` (quality rejection) and `report_failure(..., retryable=True)` (transient verifier failure); runnable in `examples/40_verify_reflect_recipe.py`, still with no new core API.
+- **Agent practices (C4 implemented)**: the [Agent embedding guide](https://task.helpenx.com/en/docs/v1.0/agent-embedding/) covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added. The v1.14 evaluation, Session, Blackboard, checkpoint rollback and quality report pages are [Evals](https://task.helpenx.com/en/docs/v1.0/evaluations/), [Session](https://task.helpenx.com/en/docs/v1.0/session/), [Blackboard](https://task.helpenx.com/en/docs/v1.0/blackboard/), [Checkpoints](https://task.helpenx.com/en/docs/v1.0/checkpoint/#checkpoint-history-rollback) and [Analytics](https://task.helpenx.com/en/docs/v1.0/analytics/).
+- **Verification / reflection recipe (v1.14, docs + example)**: the [Verification / reflection recipe](https://task.helpenx.com/en/docs/v1.0/verify-reflect-recipe/) shows a host-side `@with_verifier` decorator composing `submit_chain`, checkpoints and `rollback_checkpoint(reason=...)` with `NonRetryableError` (quality rejection) and `report_failure(..., retryable=True)` (transient verifier failure); runnable in `examples/40_verify_reflect_recipe.py`, still with no new core API.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
 
 ### Reliable Durable Events (v1.6, opt-in)
@@ -768,7 +768,9 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   `pool.report_cost(task_id, ...)` for process executors or usage that arrives
   after the task finished. Repeated reports accumulate. When a task reports a
   cost, the `task.completed` event `data` becomes `{"result": ..., "cost": {...}}`;
-  without a cost it stays the raw result.
+  without a cost it stays the raw result. With durable events enabled,
+  `task.cost_reported` is persisted in the same transaction as cost writes since
+  v1.14 so the read-only quality report can accumulate cost accurately.
 - **Budget guard (v1.13 C2)**: with `max_cost` / `max_tokens` set on a task,
   cost or tokens strictly above the cap finalize the task as `FAILED` with
   `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"`,
@@ -843,7 +845,8 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   `TaskPool(..., blackboard_store=...)` / `TaskScheduler(..., blackboard_store=...)`.
   Capacity guidance: start with `blackboard_max_entries=1000~10000` (size by average
   value and memory budget; keep individual values under ~10KB), prefer `ttl` for
-  short-lived data, and note the Redis cap is shared across processes.
+  short-lived data, and note the Redis cap is shared across processes. See
+  [Shared context (Blackboard)](https://task.helpenx.com/en/docs/v1.0/blackboard/).
 - **Session dimension (v1.14)**: pass optional `session_id` (≤ 128 chars) to
   `submit[_async]`, `submit_many`, `submit_batch`, `submit_chain` and the scheduler
   entry points; tasks keep `session_id` in task JSON and result views, with `""`
@@ -868,6 +871,7 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   concurrent submitters, 1ms window): 215.7 -> 304.2 tasks/s (+41.0%), p95
   completion latency 232.5 -> 151.7 ms, average 13.4 transactions per commit
   (`scripts/benchmark_sqlite_group_commit.py`, `benchmarks/sqlite_group_commit_ab.json`).
+  See [SQLite group commit](https://task.helpenx.com/en/docs/v1.0/sqlite-group-commit/).
 - **Graceful shutdown scope**: `shutdown(graceful=True)` drains tasks that are
   already enqueued (pending + running) before returning. Unexpired delayed
   tasks and periodic/cron schedules are **not** fired during shutdown — cancel

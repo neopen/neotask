@@ -259,4 +259,4 @@ print(bundle.version, bundle.source, profile["contract_version"], schema["$id"])
 - 兼容方向：1.x 产生的任务、结果与持久化事件可被 2.x 读取；2.x 产生的非 `PAUSED`、非 `neotask.flow` 数据可被 1.x 读取。跨版本数据样本与回归测试位于 `tests/fixtures/contract_compat/` 与 `tests/unit/test_contract_cross_version.py`。
 - 能力边界：`PAUSED` 任务状态与 `neotask.flow` 执行面为 2.x 增量能力。1.x 适配层与任务状态还原入口会明确拒绝 `PAUSED`（抛出 `ValueError`），不会静默降级为 `PENDING`。
 - 混合部署或从 2.x 回退到 1.x 前，必须先排空或迁移处于 `PAUSED` 状态及 flow 执行中的任务；1.x 不会接管这些任务。
-- 安装约束：1.x 维护线固定 `neotask>=1.13,<2`，2.x 固定 `neotask>=2,<3`；两条版本线独立发布，版本号由各自发布流程决定。
+- 安装约束：1.x 维护线固定 `neotask>=1.14,<2`，2.x 固定 `neotask>=2,<3`（2.0.0rc1 core 基线为 1.13.1，尚未合并 1.14 能力）；两条版本线独立发布，版本号由各自发布流程决定。

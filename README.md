@@ -61,6 +61,7 @@
 - **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
 - **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
 - **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
+- **SQLite Group Commit** *(v1.14, opt-in)* - Batches concurrent SQLite transactions into fewer `BEGIN/COMMIT` cycles (`sqlite_group_commit`, default off); failures roll back the batch and replay item-by-item in order
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
 - **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
 - **Periodic Slot Dedupe** *(v1.5)* - Multi-instance periodic runs are deduplicated by deterministic slot IDs
@@ -816,6 +817,20 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   column automatically; omitting `session_id` keeps v1.13 digest and API behavior.
   Align Blackboard scopes with `scope=f"session:{session_id}"` when tasks in one
   session share context.
+- **SQLite group commit (v1.14, opt-in, default off)**: set
+  `sqlite_group_commit=True` on `StorageConfig.sqlite(...)`, `TaskPoolConfig`,
+  `SchedulerConfig`, or `EngineConfig` to merge concurrent `run_transaction` calls on the same SQLite
+  database into one commit. `sqlite_group_commit_max_batch` (default 16) and
+  `sqlite_group_commit_window_ms` (default 1.0) bound each batch. If any transaction
+  in a batch fails, the whole batch rolls back and replays each member in original
+  order in its own transaction, preserving per-transaction commit and failure
+  isolation; transaction bodies must therefore be replayable database operations.
+  Best for concurrent producers or high worker concurrency. A single sequential
+  submitter with a non-zero window can lose throughput because every batch waits
+  for the window. In the interleaved A/B benchmark (300 tasks, 16 workers, 8
+  concurrent submitters, 1ms window): 215.7 -> 304.2 tasks/s (+41.0%), p95
+  completion latency 232.5 -> 151.7 ms, average 13.4 transactions per commit
+  (`scripts/benchmark_sqlite_group_commit.py`, `benchmarks/sqlite_group_commit_ab.json`).
 - **Graceful shutdown scope**: `shutdown(graceful=True)` drains tasks that are
   already enqueued (pending + running) before returning. Unexpired delayed
   tasks and periodic/cron schedules are **not** fired during shutdown — cancel

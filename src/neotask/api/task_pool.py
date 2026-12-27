@@ -593,6 +593,9 @@ class TaskPool:
             storage_config = StorageConfig.sqlite(
                 self._config.sqlite_path,
                 persist_queue=self._config.persist_queue,
+                group_commit=self._config.sqlite_group_commit,
+                group_commit_max_batch=self._config.sqlite_group_commit_max_batch,
+                group_commit_window_ms=self._config.sqlite_group_commit_window_ms,
             )
         elif self._config.storage_type == StorageType.REDIS:
             storage_config = StorageConfig.redis(

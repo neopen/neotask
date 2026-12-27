@@ -58,6 +58,7 @@ from neotask.models.config import (
     EventStoreConfig,
     GroupLimit,
     StorageType,
+    _validate_group_commit,
     coerce_event_store,
     coerce_group_limit,
     coerce_group_limits,
@@ -86,6 +87,10 @@ class EngineConfig:
     redis_url: Optional[str] = None
     redis_max_connections: int = 50
     persist_queue: bool = True
+    # SQLite 组提交（v1.14 C4b）：默认关闭；开启后并发事务合并提交
+    sqlite_group_commit: bool = False
+    sqlite_group_commit_max_batch: int = 16
+    sqlite_group_commit_window_ms: float = 1.0
 
     # 进度落库节流（时间间隔 或 增量阈值任一满足即写入）
     progress_flush_interval: float = DEFAULT_PROGRESS_FLUSH_INTERVAL
@@ -173,6 +178,10 @@ class EngineConfig:
             raise ValueError("idempotency_ttl must be >= 0")
         if self.error_traceback_max_bytes < 0:
             raise ValueError("error_traceback_max_bytes must be >= 0")
+        _validate_group_commit(
+            self.sqlite_group_commit_max_batch,
+            self.sqlite_group_commit_window_ms,
+        )
         self.metadata_index_keys = [
             str(key) for key in self.metadata_index_keys if str(key).strip()
         ]
@@ -367,6 +376,9 @@ class TaskEngine:
             storage_config = StorageConfig.sqlite(
                 self.config.sqlite_path,
                 persist_queue=self.config.persist_queue,
+                group_commit=self.config.sqlite_group_commit,
+                group_commit_max_batch=self.config.sqlite_group_commit_max_batch,
+                group_commit_window_ms=self.config.sqlite_group_commit_window_ms,
             )
         elif self.config.storage_type == StorageType.REDIS:
             storage_config = StorageConfig.redis(

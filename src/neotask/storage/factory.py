@@ -144,7 +144,13 @@ class StorageFactory:
 
         elif storage_type == StorageType.SQLITE:
             pragmas = _sqlite_pragmas(config)
-            task_repo = SQLiteTaskRepository(config.sqlite_path, pragmas=pragmas)
+            task_repo = SQLiteTaskRepository(
+                config.sqlite_path,
+                pragmas=pragmas,
+                group_commit=config.sqlite_group_commit,
+                group_commit_max_batch=config.sqlite_group_commit_max_batch,
+                group_commit_window_ms=config.sqlite_group_commit_window_ms,
+            )
             queue_repo: QueueRepository
             if config.persist_queue:
                 queue_repo = SQLiteQueueRepository(config.sqlite_path, pragmas=pragmas)

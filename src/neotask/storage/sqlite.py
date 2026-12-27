@@ -469,9 +469,15 @@ class SQLiteTaskRepository(TaskRepository):
             db_path: Optional[str] = None,
             *,
             pragmas: Optional[Iterable[str]] = None,
+            group_commit: bool = False,
+            group_commit_max_batch: int = 16,
+            group_commit_window_ms: float = 1.0,
     ):
         self.db_path = Path(db_path or "/data/tasks.db")
         self._pragmas = pragmas
+        self._group_commit = group_commit
+        self._group_commit_max_batch = group_commit_max_batch
+        self._group_commit_window_ms = group_commit_window_ms
 
         # 自动创建所有缺失的父目录（如 data 文件夹）
         # parents=True 表示如果父目录不存在一并创建
@@ -491,10 +497,16 @@ class SQLiteTaskRepository(TaskRepository):
         if self._conn is None:
             # loop 安全连接：所有 SQL 操作统一在专用事件循环执行；
             # 同路径的任务/队列仓储共用一条连接，避免互抢写锁
-            self._conn = sqlite_compat.acquire_shared_connection(
+            shared_conn = sqlite_compat.acquire_shared_connection(
                 self.db_path,
                 pragmas=self._pragmas,
             )
+            shared_conn.configure_group_commit(
+                enabled=self._group_commit,
+                max_batch=self._group_commit_max_batch,
+                window_ms=self._group_commit_window_ms,
+            )
+            self._conn = shared_conn
         conn = self._conn
         await self._init_db(conn)
         if self._conn is conn:

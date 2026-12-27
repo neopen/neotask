@@ -1012,7 +1012,7 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 
 - **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。（端口与三后端已实现，随 v1.14.0 发布）
 - **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。（已实现三后端与迁移，随 v1.14.0 发布）
-- **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。
+- **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。（已实现：`StorageConfig` / `TaskPoolConfig` / `SchedulerConfig` / `EngineConfig` 可选 `sqlite_group_commit`，默认关闭；批次失败整批回滚并按序逐条重放；交错 A/B 基准 300 任务/16 workers/8 并发提交/1ms 窗口吞吐 +41.0%、p95 -80.8ms，单测 22 项通过，详见 [sqlite-group-commit 报告](./neotask-v1.14-sqlite-group-commit.md)，随 v1.14.0 发布）
 
 **P1**
 

@@ -6,6 +6,13 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.13.2](https://github.com/neopen/neotask/compare/v1.13.1...v1.13.2) (2026-12-27)
+
+
+### Documentation (文档更新)
+
+* **contributing:** 补充 1.x 维护线发布约束与提交类型约定 ([18fa54d](https://github.com/neopen/neotask/commit/18fa54d09207f439d5c91655517a5f4f4074216a))
+
 ## [1.13.1](https://github.com/neopen/neotask/compare/v1.13.0...v1.13.1) (2026-12-27)
 
 

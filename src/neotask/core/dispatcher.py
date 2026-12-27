@@ -39,6 +39,7 @@ from neotask.models.idempotency import (
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
+    normalize_checkpoint_rollback_reason,
     normalize_submission_fields,
     resolve_parent_trigger,
     split_batch_entry,
@@ -112,6 +113,7 @@ class TaskDispatcher:
         group: Optional[str] = None,
         task_type: Optional[str] = None,
         batch_id: Optional[str] = None,
+        session_id: Optional[str] = None,
         tags: Optional[Iterable[str]] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         max_retries: Optional[int] = None,
@@ -140,6 +142,7 @@ class TaskDispatcher:
             group: 业务分组（可选），用于进程内分组并发/速率限制
             task_type: 业务类型（v1.7，≤64 字符）
             batch_id: 业务批次 ID（v1.7，≤128 字符）
+            session_id: 会话 ID（v1.14，≤128 字符）
             tags: 业务标签（v1.7，≤16 个，每个 ≤64 字符，自动去重）
             metadata: 业务元数据（v1.7，JSON 对象，序列化 ≤16 KiB）
             max_retries: 单任务重试次数覆盖（v1.7）
@@ -162,6 +165,7 @@ class TaskDispatcher:
         fields = normalize_submission_fields(
             task_type=task_type,
             batch_id=batch_id,
+            session_id=session_id,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -359,6 +363,7 @@ class TaskDispatcher:
             parent_trigger=parent_trigger,
             task_type=fields["task_type"],
             batch_id=fields["batch_id"],
+            session_id=fields["session_id"],
             tags=fields["tags"],
             metadata=fields["metadata"],
             max_retries=fields["max_retries"],
@@ -473,6 +478,7 @@ class TaskDispatcher:
                 group=task.group,
                 task_type=task.task_type,
                 batch_id=task.batch_id,
+                session_id=task.session_id,
                 tags=list(task.tags or []),
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
@@ -500,6 +506,7 @@ class TaskDispatcher:
                 group=task.group,
                 task_type=task.task_type,
                 batch_id=task.batch_id,
+                session_id=task.session_id,
                 tags=list(task.tags or []),
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
@@ -552,6 +559,7 @@ class TaskDispatcher:
         group: Optional[str] = None,
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发任务（默认全有或全无）
 
@@ -569,6 +577,7 @@ class TaskDispatcher:
         return await self.dispatch_batch_atomic(
             tasks, priority=priority, partial_on_error=partial_on_error,
             group=group, max_cost=max_cost, max_tokens=max_tokens,
+            session_id=session_id,
         )
 
     def _normalize_batch_specs(
@@ -579,10 +588,12 @@ class TaskDispatcher:
             ttl: int,
             max_cost: Optional[float],
             max_tokens: Optional[int],
+            session_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """把批量条目归一化为构造参数；兼容原始 task.data 与结构化条目。"""
         batch_fields = normalize_submission_fields(
-            max_cost=max_cost, max_tokens=max_tokens
+            session_id=session_id,
+            max_cost=max_cost, max_tokens=max_tokens,
         )
         specs: List[Dict[str, Any]] = []
         for item in items:
@@ -600,6 +611,7 @@ class TaskDispatcher:
             fields = normalize_submission_fields(
                 task_type=entry.get("task_type"),
                 batch_id=entry.get("batch_id"),
+                session_id=entry.get("session_id", session_id),
                 tags=entry.get("tags"),
                 metadata=entry.get("metadata"),
                 max_retries=entry.get("max_retries"),
@@ -628,6 +640,7 @@ class TaskDispatcher:
         group: Optional[str] = None,
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发即时任务，默认整批原子提交。
 
@@ -644,6 +657,7 @@ class TaskDispatcher:
         specs = self._normalize_batch_specs(
             items, priority=priority_enum, ttl=ttl,
             max_cost=max_cost, max_tokens=max_tokens,
+            session_id=session_id,
         )
         reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
 
@@ -790,6 +804,7 @@ class TaskDispatcher:
         group: Optional[str] = None,
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> List[str]:
         """批量分发即时任务。
 
@@ -817,22 +832,40 @@ class TaskDispatcher:
         result = await self.dispatch_batch_atomic(
             items, priority=priority, ttl=ttl, partial_on_error=True,
             group=group, max_cost=max_cost, max_tokens=max_tokens,
+            session_id=session_id,
         )
         assert isinstance(result, BatchSubmitResult)
         return result.succeeded
 
-    async def redispatch(self, task_id: str, delay: float = 0) -> bool:
-        """重新分发任务（用于手动重试）
+    async def redispatch(
+            self,
+            task_id: str,
+            delay: float = 0,
+            *,
+            checkpoint_version: Optional[int] = None,
+            rollback_reason: Optional[str] = None,
+    ) -> bool:
+        """重新分发任务（用于手动重试或 checkpoint 回退）
 
-        终态（failed / cancelled）任务需要先重置为 PENDING 才能再次入队，否则
-        Worker 出队时会因状态不是 PENDING 而直接跳过。已在队列中的 PENDING 任务
-        不会重复入队；RUNNING / SUCCESS 任务不允许重试，避免重复执行或覆盖结果。
+        终态（failed / cancelled / success）任务需要先重置为 PENDING 才能再次
+        入队，否则 Worker 出队时会因状态不是 PENDING 而直接跳过。已在队列中的
+        PENDING 任务不会重复入队；回退模式只接受终态任务。
         """
+        rollback = checkpoint_version is not None or rollback_reason is not None
+        if rollback:
+            rollback_reason = normalize_checkpoint_rollback_reason(rollback_reason)
         task = await self._lifecycle.get_task(task_id, refresh=True)
         if not task or self._queue.is_disabled:
             return False
+        if rollback and not task.status.is_terminal():
+            warning(
+                f"Cannot rollback task {task_id}: status={task.status.value}, "
+                f"expected terminal state"
+            )
+            return False
         if (
-                task.status == TaskStatus.PENDING
+                not rollback
+                and task.status == TaskStatus.PENDING
                 and task.parent_trigger == "success"
                 and not task.restore_pending
         ):
@@ -851,7 +884,15 @@ class TaskDispatcher:
                 return False
 
         if task.status.is_terminal():
-            if not await self._lifecycle.reset_for_retry(task_id):
+            if rollback:
+                reset_ok = await self._lifecycle.reset_for_retry(
+                    task_id,
+                    checkpoint_version=checkpoint_version,
+                    rollback_reason=rollback_reason,
+                )
+            else:
+                reset_ok = await self._lifecycle.reset_for_retry(task_id)
+            if not reset_ok:
                 return False
         elif task.status != TaskStatus.PENDING:
             warning(

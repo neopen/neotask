@@ -49,7 +49,7 @@ async def main():
         wait_time = time.perf_counter() - start_time
 
         completed = sum(
-            1 for r in results.values() if not (isinstance(r, dict) and "error" in r)
+            1 for view in results if view and view["status"] == "success"
         )
         failed = batch_size - completed
 
@@ -66,8 +66,8 @@ async def main():
             f"失败={stats['failed']}, 队列={stats['queue_size']}"
         )
 
-        # 4. 抽样查看结果
-        sample = results[task_ids[0]]
+        # 4. 抽样查看结果（结果视图与输入顺序一致）
+        sample = results[0]
         print(f"示例结果: {sample}")
 
 

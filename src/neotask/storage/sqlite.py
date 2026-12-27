@@ -15,7 +15,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
 
 from neotask.common.exceptions import (
     EventCursorExpiredError,
@@ -39,13 +39,20 @@ from neotask.models.idempotency import (
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRecord,
     CheckpointRepository,
     EventRepository,
     QueueRepository,
     TaskRepository,
+    finalize_evaluation_summary,
     merge_cost_detail,
+    merge_evaluation_detail,
     new_cost_summary,
+    new_evaluation_summary,
+    normalize_blackboard_scope,
+    validate_blackboard_key,
+    validate_blackboard_max_entries,
     waiting_timeout_at,
 )
 from neotask.utils import sqlite_compat
@@ -61,10 +68,10 @@ _TASK_COLUMNS = {
     "progress", "progress_message", "progress_step", "progress_total_steps",
     "failure_reason",
     "checkpoint_version", "parent_task_id", "parent_trigger",
-    "estimated_cost", "cost_tracking", "max_cost", "max_tokens",
+    "estimated_cost", "cost_tracking", "evaluation", "max_cost", "max_tokens",
     "queue_wait_ms", "duration_ms",
-    "restore_pending", "task_group", "task_type", "batch_id", "tags",
-    "metadata", "max_retries", "retry_delay", "retry_backoff",
+    "restore_pending", "task_group", "task_type", "batch_id", "session_id",
+    "tags", "metadata", "max_retries", "retry_delay", "retry_backoff",
     "retry_max_delay", "error_info", "lock_fence", "executor_options",
 }
 
@@ -75,11 +82,12 @@ _TASK_INSERT_COLUMNS_SQL = (
     "progress_message, failure_reason, checkpoint_version, parent_task_id, "
     "estimated_cost, cost_tracking, queue_wait_ms, duration_ms, "
     "signal_timeout_at, restore_pending, task_group, task_type, batch_id, "
-    "tags, metadata, max_retries, retry_delay, error_info, lock_fence, "
-    "executor_options, progress_step, progress_total_steps, parent_trigger, "
-    "retry_backoff, retry_max_delay, max_cost, max_tokens"
+    "session_id, tags, metadata, max_retries, retry_delay, error_info, "
+    "lock_fence, executor_options, progress_step, progress_total_steps, "
+    "parent_trigger, retry_backoff, retry_max_delay, max_cost, max_tokens, "
+    "evaluation"
 )
-_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(40))
+_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(42))
 _TASK_INSERT_SQL = (
     "INSERT OR IGNORE INTO tasks (" + _TASK_INSERT_COLUMNS_SQL + ") "
     "VALUES (" + _TASK_INSERT_VALUES_SQL + ")"
@@ -107,6 +115,8 @@ _NEW_TASK_COLUMNS = (
     # v1.7.0：结构化元数据（可索引字段 + JSON 容器）、逐任务重试覆盖、结构化错误
     ("task_type", "TEXT"),
     ("batch_id", "TEXT"),
+    # v1.14.0：会话 ID（可索引）；旧行按 "" 读取
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
     ("tags", "TEXT"),
     ("metadata", "TEXT"),
     ("max_retries", "INTEGER"),
@@ -127,6 +137,8 @@ _NEW_TASK_COLUMNS = (
     # v1.13.0：任务级成本/Token 预算护栏；旧行按不限处理
     ("max_cost", "REAL"),
     ("max_tokens", "INTEGER"),
+    # v1.14.0：评估结果 JSON 对象；未评估或旧行按 NULL 读取
+    ("evaluation", "TEXT"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -365,6 +377,8 @@ def _serialize_field(name: str, value: Any) -> Any:
         return json.dumps(value) if value is not None else None
     if name == "cost_tracking":
         return json.dumps(value) if value else None
+    if name == "evaluation":
+        return json.dumps(dict(value), ensure_ascii=False, default=str) if value else None
     if name == "tags":
         return json.dumps(list(value or []), ensure_ascii=False)
     if name == "metadata":
@@ -406,6 +420,7 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "parent_trigger": row.get("parent_trigger"),
         "estimated_cost": row.get("estimated_cost", 0.0),
         "cost_tracking": row.get("cost_tracking"),
+        "evaluation": row.get("evaluation"),
         "max_cost": row.get("max_cost"),
         "max_tokens": row.get("max_tokens"),
         "queue_wait_ms": row.get("queue_wait_ms"),
@@ -413,6 +428,7 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "restore_pending": row.get("restore_pending", 1),
         "task_type": row.get("task_type"),
         "batch_id": row.get("batch_id"),
+        "session_id": row.get("session_id"),
         "tags": row.get("tags"),
         "metadata": row.get("metadata"),
         "max_retries": row.get("max_retries"),
@@ -462,9 +478,15 @@ class SQLiteTaskRepository(TaskRepository):
             db_path: Optional[str] = None,
             *,
             pragmas: Optional[Iterable[str]] = None,
+            group_commit: bool = False,
+            group_commit_max_batch: int = 16,
+            group_commit_window_ms: float = 1.0,
     ):
         self.db_path = Path(db_path or "/data/tasks.db")
         self._pragmas = pragmas
+        self._group_commit = group_commit
+        self._group_commit_max_batch = group_commit_max_batch
+        self._group_commit_window_ms = group_commit_window_ms
 
         # 自动创建所有缺失的父目录（如 data 文件夹）
         # parents=True 表示如果父目录不存在一并创建
@@ -484,10 +506,16 @@ class SQLiteTaskRepository(TaskRepository):
         if self._conn is None:
             # loop 安全连接：所有 SQL 操作统一在专用事件循环执行；
             # 同路径的任务/队列仓储共用一条连接，避免互抢写锁
-            self._conn = sqlite_compat.acquire_shared_connection(
+            shared_conn = sqlite_compat.acquire_shared_connection(
                 self.db_path,
                 pragmas=self._pragmas,
             )
+            shared_conn.configure_group_commit(
+                enabled=self._group_commit,
+                max_batch=self._group_commit_max_batch,
+                window_ms=self._group_commit_window_ms,
+            )
+            self._conn = shared_conn
         conn = self._conn
         await self._init_db(conn)
         if self._conn is conn:
@@ -605,6 +633,7 @@ class SQLiteTaskRepository(TaskRepository):
             "key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(task_type)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(task_group)",
         )
         for statement in statements:
@@ -760,6 +789,7 @@ class SQLiteTaskRepository(TaskRepository):
             getattr(task, 'group', None),
             getattr(task, 'task_type', '') or "",
             getattr(task, 'batch_id', '') or "",
+            getattr(task, 'session_id', '') or "",
             json.dumps(list(task.tags or []), ensure_ascii=False),
             json.dumps(
                 dict(task.metadata or {}), ensure_ascii=False, default=str
@@ -782,6 +812,10 @@ class SQLiteTaskRepository(TaskRepository):
             getattr(task, 'retry_max_delay', None),
             getattr(task, 'max_cost', None),
             getattr(task, 'max_tokens', None),
+            (
+                json.dumps(dict(task.evaluation), ensure_ascii=False, default=str)
+                if task.evaluation else None
+            ),
         )
 
     @staticmethod
@@ -1436,6 +1470,9 @@ class SQLiteTaskRepository(TaskRepository):
         if query.batch_id is not None:
             clauses.append("batch_id = ?")
             params.append(query.batch_id)
+        if query.session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(query.session_id)
         if query.task_group is not None:
             clauses.append("task_group = ?")
             params.append(query.task_group)
@@ -1728,21 +1765,29 @@ class SQLiteTaskRepository(TaskRepository):
             for row in rows
         ]
 
-    async def cost_summary(self, task_ids=None) -> Dict[str, Any]:
+    async def cost_summary(
+            self,
+            task_ids=None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """成本聚合：金额与计数下推 SQL，明细 JSON 在 Python 侧累加"""
         if task_ids is not None:
             # 指定任务列表时复用基类（按主键逐条读取，无需全表扫描）
-            return await super().cost_summary(task_ids)
+            return await super().cost_summary(task_ids, session_id=session_id)
 
         await self._ensure_init()
         conn: Any = self._conn
+        where = "WHERE session_id = ?" if session_id is not None else ""
+        params: Tuple[Any, ...] = (session_id,) if session_id is not None else ()
         cursor = await conn.execute(
             "SELECT COUNT(*), "
             "COALESCE(SUM(estimated_cost), 0), "
             "SUM(CASE WHEN estimated_cost <> 0 "
             "OR (cost_tracking IS NOT NULL AND cost_tracking <> '') "
             "THEN 1 ELSE 0 END) "
-            "FROM tasks"
+            f"FROM tasks {where}",
+            params,
         )
         try:
             row = await cursor.fetchone()
@@ -1755,9 +1800,12 @@ class SQLiteTaskRepository(TaskRepository):
             summary["tasks_with_cost"] = int(row[2] or 0)
             summary["estimated_cost"] = float(row[1] or 0.0)
 
+        detail_where = "cost_tracking IS NOT NULL AND cost_tracking <> ''"
+        if session_id is not None:
+            detail_where = f"session_id = ? AND {detail_where}"
         cursor = await conn.execute(
-            "SELECT cost_tracking FROM tasks "
-            "WHERE cost_tracking IS NOT NULL AND cost_tracking <> ''"
+            f"SELECT cost_tracking FROM tasks WHERE {detail_where}",
+            params,
         )
         try:
             rows = await cursor.fetchall()
@@ -1772,6 +1820,42 @@ class SQLiteTaskRepository(TaskRepository):
             if isinstance(detail, dict):
                 merge_cost_detail(summary, detail)
         return summary
+
+    async def evaluation_summary(
+            self,
+            task_ids=None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """评估聚合：只读取 evaluation 列，避免反序列化整行任务"""
+        if task_ids is not None:
+            return await super().evaluation_summary(
+                task_ids, session_id=session_id
+            )
+        await self._ensure_init()
+        conn: Any = self._conn
+        where = "WHERE session_id = ?" if session_id is not None else ""
+        params: Tuple[Any, ...] = (session_id,) if session_id is not None else ()
+        cursor = await conn.execute(
+            f"SELECT evaluation FROM tasks {where}", params
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+
+        summary = new_evaluation_summary()
+        summary["task_count"] = len(rows)
+        for (raw,) in rows:
+            if not raw:
+                continue
+            try:
+                evaluation = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(evaluation, dict):
+                merge_evaluation_detail(summary, evaluation)
+        return finalize_evaluation_summary(summary)
 
     async def update_status(self, task_id: str, status: TaskStatus, **kwargs) -> bool:
         await self._ensure_init()
@@ -3175,6 +3259,32 @@ class SQLiteCheckpointRepository(CheckpointRepository):
             await cursor.close()
         return _row_to_checkpoint(row) if row else None
 
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        await self._ensure_init()
+        conn: Any = self._conn
+        cursor = await conn.execute(
+            "SELECT task_id, version, state, created_at FROM task_checkpoints "
+            "WHERE task_id = ? ORDER BY version ASC",
+            (task_id,)
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        return [_row_to_checkpoint(row) for row in rows]
+
+    async def truncate(self, task_id: str, version: int) -> int:
+        await self._ensure_init()
+        conn: Any = self._conn
+        cursor = await conn.execute(
+            "DELETE FROM task_checkpoints WHERE task_id = ? AND version > ?",
+            (task_id, int(version))
+        )
+        removed = cursor.rowcount
+        await cursor.close()
+        await conn.commit()
+        return max(0, int(removed or 0))
+
     async def prune(self, task_id: str, keep: int) -> int:
         """只保留版本号最大的 keep 个 checkpoint，返回淘汰数量"""
         await self._ensure_init()
@@ -3215,6 +3325,207 @@ class SQLiteCheckpointRepository(CheckpointRepository):
         finally:
             await cursor.close()
         return int(row[0]) if row else 0
+
+    async def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._initialized = False
+        if conn is not None and self._owns_connection:
+            await sqlite_compat.release_shared_connection(conn)
+
+
+class SQLiteBlackboardStore(BlackboardStore):
+    """SQLite Blackboard 存储（跨进程共享同一数据库文件 + LRU 上限）"""
+
+    def __init__(
+            self,
+            db_path: Optional[str] = None,
+            *,
+            pragmas: Optional[Iterable[str]] = None,
+            max_entries: Optional[int] = None,
+            connection: Optional[Any] = None,
+    ):
+        self.db_path = Path(db_path or "/data/tasks.db")
+        self._pragmas = pragmas
+        self._max_entries = validate_blackboard_max_entries(max_entries)
+        self._conn = connection
+        self._owns_connection = connection is None
+        if self._owns_connection:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialized = False
+
+    async def _ensure_init(self) -> None:
+        if self._initialized:
+            return
+        if self._conn is None:
+            self._conn = sqlite_compat.acquire_shared_connection(
+                self.db_path,
+                pragmas=self._pragmas,
+            )
+        conn = self._conn
+        await self._init_db(conn)
+        if self._conn is conn:
+            self._initialized = True
+
+    async def ensure_ready(self) -> None:
+        """启动期创建 ``blackboard`` 表与索引"""
+        await self._ensure_init()
+
+    async def _init_db(self, conn: Any) -> None:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS blackboard (
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                expires_at REAL,
+                accessed_at REAL NOT NULL,
+                PRIMARY KEY (scope, key)
+            )
+        """)
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_blackboard_expires "
+            "ON blackboard(expires_at) WHERE expires_at IS NOT NULL"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_blackboard_accessed "
+            "ON blackboard(accessed_at)"
+        )
+        await conn.commit()
+
+    @staticmethod
+    async def _purge_expired(conn: Any, now: float) -> None:
+        cursor = await conn.execute(
+            "DELETE FROM blackboard "
+            "WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (now,),
+        )
+        await cursor.close()
+
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        payload = json.dumps(value, ensure_ascii=False)
+        await self._ensure_init()
+        conn: Any = self._conn
+        max_entries = self._max_entries
+
+        async def _tx(db: Any) -> bool:
+            now = time.time()
+            expires_at = now + float(ttl) if ttl is not None else None
+            await self._purge_expired(db, now)
+            cursor = await db.execute(
+                "INSERT INTO blackboard "
+                "(scope, key, value, expires_at, accessed_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(scope, key) DO UPDATE SET "
+                "value = excluded.value, "
+                "expires_at = excluded.expires_at, "
+                "accessed_at = excluded.accessed_at",
+                (scope_text, key, payload, expires_at, now),
+            )
+            await cursor.close()
+            if max_entries is not None:
+                cursor = await db.execute(
+                    "SELECT COUNT(*) FROM blackboard"
+                )
+                row = await cursor.fetchone()
+                await cursor.close()
+                total = int(row[0]) if row else 0
+                overflow = total - max_entries
+                if overflow > 0:
+                    cursor = await db.execute(
+                        "DELETE FROM blackboard WHERE rowid IN ("
+                        "SELECT rowid FROM blackboard "
+                        "ORDER BY accessed_at ASC, rowid ASC LIMIT ?)",
+                        (overflow,),
+                    )
+                    await cursor.close()
+            return True
+
+        return cast(bool, await conn.run_transaction(_tx))
+
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _tx(db: Any) -> Any:
+            now = time.time()
+            cursor = await db.execute(
+                "SELECT value, expires_at FROM blackboard "
+                "WHERE scope = ? AND key = ?",
+                (scope_text, key),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                return None
+            raw_value, expires_at = row
+            if expires_at is not None and float(expires_at) <= now:
+                cursor = await db.execute(
+                    "DELETE FROM blackboard WHERE scope = ? AND key = ?",
+                    (scope_text, key),
+                )
+                await cursor.close()
+                return None
+            cursor = await db.execute(
+                "UPDATE blackboard SET accessed_at = ? "
+                "WHERE scope = ? AND key = ?",
+                (now, scope_text, key),
+            )
+            await cursor.close()
+            return json.loads(raw_value)
+
+        return await conn.run_transaction(_tx)
+
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _tx(db: Any) -> bool:
+            now = time.time()
+            cursor = await db.execute(
+                "SELECT expires_at FROM blackboard "
+                "WHERE scope = ? AND key = ?",
+                (scope_text, key),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                return False
+            expires_at = row[0]
+            alive = expires_at is None or float(expires_at) > now
+            cursor = await db.execute(
+                "DELETE FROM blackboard WHERE scope = ? AND key = ?",
+                (scope_text, key),
+            )
+            await cursor.close()
+            return alive
+
+        return cast(bool, await conn.run_transaction(_tx))
+
+    async def count(self) -> int:
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _tx(db: Any) -> int:
+            await self._purge_expired(db, time.time())
+            cursor = await db.execute("SELECT COUNT(*) FROM blackboard")
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row[0]) if row else 0
+
+        return cast(int, await conn.run_transaction(_tx))
 
     async def close(self) -> None:
         conn = self._conn

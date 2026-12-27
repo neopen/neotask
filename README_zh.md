@@ -46,7 +46,12 @@
 - **成本采集** *(v1.1)* - 按任务或批次汇总 token、调用次数与预估费用
 - **父子关联** *(v1.1)* - 任务可关联父任务并查询父子关系
 - **断点续跑** *(v1.1)* - 保存中间状态，重试或恢复时从最近检查点继续
-- **本地上下文** *(v1.1，仅 Memory)* - 进程内共享键值数据，支持可选 TTL
+- **Checkpoint 历史版本与回退** *(v1.14)* - 支持按版本读取 / 列出历史 checkpoint（`load_checkpoint(version=...)` / `list_checkpoints`），并可带原因将终态任务回退到指定版本（`rollback_checkpoint`）：截断更高版本，使后续重试从回退头继续
+- **共享上下文（Blackboard）** *(v1.1；v1.14 起三后端)* - 支持 Memory / SQLite / Redis 后端、scope 命名空间（task / group / session）、可选 TTL 与 `max_entries` LRU 淘汰
+- **Session 维度** *(v1.14)* - 任务可选 `session_id`（≤128 字符），支持按会话查询（`TaskQuery` / `list_tasks(session_id=...)`）与成本聚合（`get_cost_summary(session_id=...)`），可与 Blackboard `scope="session:<id>"` 联动
+- **Evals 写读链路** *(v1.14)* - `report_evaluation` 在任务上写入最新 `{score, labels, evaluator}`（终态可写），发布 `task.evaluation_reported`，并透传任务 JSON / 结果视图 / `explain_task`；`get_evaluation_summary` 聚合评估结果，不解释分数、不参与调度
+- **只读 Analytics / 本地质量报表** *(v1.14)* - `neotask analytics`（及 `neotask.contrib.analytics.build_quality_report`）只读消费持久化事件，按 `task_type` / `session` / `group` 聚合成功率、重试率与 token 成本，`--min-samples` 控制冷启动样本量下限；`task.cost_reported` 自 v1.14 起随持久化事件写入，保证重试与补报成本完整累计
+- **SQLite 组提交** *(v1.14，可选，默认关闭)* - 并发 SQLite 事务合并为更少的 BEGIN/COMMIT 提交（`sqlite_group_commit`）；批内失败时整批回滚并按序逐条重放
 - **人工介入** *(v1.3)* - 任务可等待外部信号唤醒，并释放 worker 槽位
 - **分组限流** *(v1.5)* - 按业务分组限制进程内并发与启动速率
 - **周期去重** *(v1.5)* - 多实例周期执行按确定性 slot ID 去重，避免重复执行
@@ -297,11 +302,11 @@ timeline
                                  : NonRetryableError 与可重试业务失败
                                  : 智能体嵌入实践
 
-    section v1.14（规划中）
+    section v1.14（已发布）
         1.x 本地数字员工底座 : Blackboard 端口与 Redis / SQLite 后端
                              : Session 维度与聚合
                              : Evals 上报与汇总
-                             : 只读 Analytics、Checkpoint 版本读取
+                             : 只读 Analytics、Checkpoint 历史与回退
                              : SQLite 写批处理（C4b）
 
     section v2.0
@@ -561,6 +566,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
 - **预算辅助（C2 已实现）**：执行体内 `neotask.remaining_budget()` 返回只读快照（async / thread 可见，无预算或上下文外为 `None`；process 执行器改用 `pool.report_cost` 上报，同样触发预算判定）；`explain_task` 仅在配置预算时附加可选 `budget` 段，`schema_version` 保持 1；结果视图不新增预算字段。
 - **重试分类（C3 已实现）**：执行体抛 `NonRetryableError` 时直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=null`），不重试、不进死信、`retry_count` 不变；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变，`retryable=True` 时走既有自动重试/退避链路并保留 `error_info.code="BUSINESS_FAILURE"` / `retryable=true` 与 `failure_reason`，重试耗尽后进入既有死信，重试成功清除 `failure_reason`。`pool.report_failure[_async]` 仅支持直接失败（不提供 `retryable` 参数，父进程无法保证执行器状态与锁语义）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
 - **智能体实践（C4 已实现）**：[智能体嵌入指南](https://task.helpenx.com/docs/v1.0/agent-embedding/) 覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
+- **验证 / 反思配方（v1.14，文档 + 示例）**：指南 §16 给出宿主侧 `@with_verifier` 装饰器，以 `submit_chain` + checkpoint + `rollback_checkpoint(reason=...)` 组合 `NonRetryableError`（质量拒绝）与 `report_failure(..., retryable=True)`（验证临时故障）；可运行示例 `examples/40_verify_reflect_recipe.py`，仍不新增核心 API。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
 
 ### 可靠持久化事件（v1.6，默认关闭）
@@ -593,6 +599,13 @@ with TaskPool(executor=my_executor, config=config) as pool:
 
 ```bash
 neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
+```
+
+基于同一份持久化事件生成只读本地质量报表（按 `task_type` / `session` / `group` 聚合成功率、重试率与 token 成本；终态样本量低于 `--min-samples` 的分组标记 `cold_start` 且不给出比率）：
+
+```bash
+neotask analytics --storage sqlite --sqlite-path tasks.db --min-samples 20
+neotask analytics --storage sqlite --sqlite-path tasks.db --json
 ```
 
 事件独立于任务行保留，并按自身保留策略清理；容量超限抛 `EventStoreFullError`而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。详见 [可靠持久化事件](https://task.helpenx.com/docs/v1.0/event-store/)。
@@ -651,22 +664,25 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.submit(data, parent_task_id=parent_id)`                | 提交关联父任务的子任务                                       |
 | `pool.get_children(task_id)` / `pool.get_parent(task_id)`    | 查询父子关系                                                 |
 | `pool.report_cost(task_id, tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | 累加任务成本并发布 `task.cost_reported` |
-| `pool.get_cost_summary(task_ids=None)`                       | 按指定任务或全部任务聚合成本                                  |
-| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | 显式写入 checkpoint / 读取最近状态（进程执行器可用） |
+| `pool.get_cost_summary(task_ids=None, *, session_id=None)`   | 按指定任务或全部任务聚合成本；`session_id` 仅统计该会话（与 `task_ids` 取交集，v1.14） |
+| `pool.report_evaluation(task_id, score, labels=None, evaluator="")` | v1.14 写入最新评估 `{score, labels, evaluator}`（有限数字分数；标签 ≤16 个且单个 ≤64 字符；evaluator ≤128 字符；终态任务同样接受）并发布 `task.evaluation_reported`；提供 `_async` 版本 |
+| `pool.get_evaluation_summary(task_ids=None, *, session_id=None)` | v1.14 聚合评估结果：`{task_count, evaluated_count, average_score, min_score, max_score, label_counts, evaluator_counts}`；无评估时分数为 `null`；支持 `session_id` 过滤并与 `task_ids` 取交集 |
+| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id, version=None)` / `pool.list_checkpoints(task_id)` | 显式写入 checkpoint / 读取最新或指定版本 / 按版本升序列出 `{version, created_at}` 历史（v1.14 新增按版本与列表；均有 `_async` 版本；进程执行器可用） |
+| `pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` | v1.14 将终态任务回退到指定 checkpoint 版本（默认最新），截断更高版本、注入状态、把 `{version, reason}` 写入 `data["__checkpoint_rollback__"]` 并重新入队；提供 `_async` 版本 |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | 用外部 task_id 重提交并注入最近 checkpoint |
-| `pool.context_set(key, value, ttl=None) / context_get(key) / context_delete(key)` | 进程内 Blackboard（仅 Memory 后端） |
+| `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | 共享上下文 Blackboard（Memory / SQLite / Redis；异步版本加 `_async`；`blackboard_max_entries` 控制全局 LRU 上限） |
 | `await neotask.wait_for_signal(signal, timeout=None)`        | 在 Handler 内挂起为 `waiting`，信号到达后返回 payload |
 | `pool.signal(task_id, payload=None)`                         | 唤醒 `waiting` 任务并重新入队（先到先得） |
-| `pool.list_tasks(status=None, limit=100, offset=0)`          | 按状态列出任务（如 `"waiting"`；非法状态名抛 `ValueError`） |
-| `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 结构化字段与幂等提交：同键同参数返回原 task_id，同键不同参数抛 `IdempotencyConflictError` |
+| `pool.list_tasks(status=None, limit=100, offset=0, *, session_id=None)` | 按状态与/或 `session_id` 列出任务（如 `"waiting"`；非法状态名抛 `ValueError`；v1.14 支持会话过滤） |
+| `pool.submit(..., task_type="etl", batch_id="b1", session_id="chat-7", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 结构化字段与幂等提交：`session_id` 为 v1.14 新增（≤128 字符）；同键同参数返回原 task_id，同键不同参数抛 `IdempotencyConflictError` |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | 单任务重试覆盖（缺省继承全局配置）                            |
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 重试策略（与显式 `max_retries`/`retry_delay` 冲突报错） |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 单父依赖与顺序链：父成功后释放子任务，可注入 `data["__parent_result__"]` |
 | `pool.submit(..., max_cost=0.25, max_tokens=10_000)`          | 任务级成本 / Token 预算上限（v1.13 C2；`submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 同样支持；越界以 `BUDGET_EXCEEDED` 非重试终结） |
 | `neotask.remaining_budget()`                                 | 执行体内预算只读快照（v1.13 C2；async / thread 可见，无预算或上下文外返回 `None`） |
-| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`；配置预算时含可选 `budget` 段，v1.13 C2） |
+| `pool.explain_task(task_id)`                                 | v1.11 任务解释（schema v1：队列/依赖阻塞/重试/错误/建议，不含 `data/result`；配置预算时含可选 `budget` 段，v1.13；已评估时含可选 `evaluation` 段，v1.14） |
 | `pool.update_priority(task_id, priority)`                    | v1.11 修改 PENDING 任务优先级（用户 0–3；best-effort 重排） |
-| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
+| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | 按类型 / 批次 / 会话（v1.14） / 标签 / 状态 / 分组 / 白名单 metadata 做 AND 组合查询，稳定按 `created_at DESC, task_id ASC` 排序 |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | 仅删除终态匹配任务，返回 `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | 共享截止时间并行等待；结果按输入顺序返回（缺失为 `None`），超时抛 `WaitAllTimeoutError` |
 | `pool.iter_results_async(task_ids, timeout=None)`            | 异步生成器，按完成顺序逐条产出结果视图；超时抛 `WaitStreamTimeoutError`（`WAIT_STREAM_TIMEOUT`）且不取消任务（v1.13） |
@@ -697,10 +713,11 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
 
 以下几处行为容易被误解，特此说明：
 
-- **`get_result` 与 `wait_for_result` 的区别**：`wait_for_result(task_id)` 直接返回 executor 的原始结果；`get_result(task_id)` 返回元数据包装字典`{task_id, status, result, error, error_info, failure_reason, task_type, batch_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
+- **`get_result` 与 `wait_for_result` 的区别**：`wait_for_result(task_id)` 直接返回 executor 的原始结果；`get_result(task_id)` 返回元数据包装字典`{task_id, status, result, error, error_info, failure_reason, task_type, batch_id, session_id, evaluation, tags, metadata, parent_task_id, estimated_cost, cost_tracking, queue_wait_ms,
   duration_ms, created_at, completed_at}`，真实结果在 `result` 字段。
   `error_info` 为 v1.7 结构化错误（`{code, exception_type, retryable, traceback}`）。
 - **`wait_all` 返回类型（v1.7）**：返回与输入顺序一致的结果视图列表（缺失为 `None`，重复 ID 重复输出），替换旧的 `task_id → 结果` 字典；共享截止时间超时抛 `WaitAllTimeoutError`，携带部分 `results` 与 `timed_out`。
+- **评估上报（v1.14 Evals）**：调用 `pool.report_evaluation(task_id, score, labels=["pass"], evaluator="rubric")`（执行器内用 `_async` 版本）写入最新评估；重复上报以最新一次覆盖，终态任务同样接受。`score` 必须为有限数字（不解释范围、不裁剪）；`labels` 去首尾空白并按首次出现顺序去重（≤16 个、单个 ≤64 字符）；`evaluator` 去首尾空白（≤128 字符，可为空串）。非法值抛 `InvalidTaskFieldError` 且不写入。成功后发布 `task.evaluation_reported`，并体现在任务 JSON、结果视图与 `explain_task`；`get_evaluation_summary` 聚合 `evaluated_count`、平均/最小/最大分数、标签计数与非空 evaluator 计数，不影响调度、重试或预算。
 - **成本上报**：在执行器内调用 `neotask.report_cost(tokens_in=..., tokens_out=..., api_calls=..., estimated_cost=..., currency="USD")`；进程执行器或任务结束后才拿到的用量改用 `pool.report_cost(task_id, ...)`。多次上报按字段累加。任务上报过成本时，`task.completed` 事件的 `data` 变为 `{"result": ..., "cost": {...}}`；未上报时保持原始结果不变。
 - **预算护栏（v1.13 C2）**：任务设置 `max_cost` / `max_tokens` 后，成本或 Token 严格超过上限会以 `FAILED` + `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"` 终结，保留已累计成本、不重试、不进死信；终态任务追加成本不改变终态。预算是协作式，不强制中断在途调用；执行体内可用 `neotask.remaining_budget()` 查询只读快照（async / thread；process 通过 `pool.report_cost` 上报）。
 - **业务失败与异常失败**：审核不通过、风控拒绝这类"业务判失败"应在执行器内调用`neotask.report_failure("qa_failed", "score=10")` 后正常返回——NeoTask 会把任务定稿为`FAILED`、记录 `failure_reason="qa_failed"`、`retry_count` 保持 0，并在 `task.failed`事件里带上 `reason`；抛异常仍走原有的自动重试与死信投递。执行器之外用`pool.report_failure(task_id, reason)`，它只接受 RUNNING 状态的任务。
@@ -709,8 +726,11 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
 - **断点续跑**：异步执行器内用 `await neotask.save_checkpoint(state)` / `await neotask.load_checkpoint()`；线程执行器用 `_sync` 版本；进程执行器必须用`pool.save_checkpoint(task_id, state)` / `pool.load_checkpoint(task_id)`。自动重试与
   手动重试会把最近 checkpoint 注入 `task.data["__checkpoint__"]`；
   `submit` / `create_pending_task` 传入 `resume_from_checkpoint=True`（需显式`task_id`）也会恢复。历史版本按 `checkpoint_keep_versions`（默认 5）淘汰，`get_task()["checkpoint_version"]` 体现存在性，每次写入发布 `task.checkpointed`。
+  v1.14 新增历史读取与回退：`pool.load_checkpoint(task_id, version=...)`、执行器内 `neotask.load_checkpoint(version=...)` / `load_checkpoint_sync(version=...)` 可读取指定版本（`version=None` 为最新）；`pool.list_checkpoints(task_id)` 按版本升序返回 `[{version, created_at}]`。`pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` 仅接受终态任务（`failed` / `cancelled` / `success`）：截断版本号大于目标的 checkpoint 使目标成为最新版，注入目标状态，把 `{version, reason}` 写入保留键 `task.data["__checkpoint_rollback__"]`，按手动重试语义重置为 `pending` 并重新入队（`task.retry` 事件额外带 `checkpoint_version` 与 `rollback_reason`），后续保存从目标版本 +1 继续。目标不存在/无效、非终态或未启用 checkpoint 时返回 `False` 且不修改任务；`reason` 为字符串且不超过 1024 字符（非法值抛 `InvalidTaskFieldError`）。
 - **人工介入**：Handler 内用 `await neotask.wait_for_signal("approval")`（线程执行器用 `wait_for_signal_sync`，进程执行器不支持）。任务落库为 `waiting`、释放 worker槽位，不占 `ttl`、不自动重试；外部用 `pool.signal(task_id, payload)` 唤醒，只有第一次 signal 生效，Handler 从最近 checkpoint 重放并直接拿到 payload。等待任务在 Memory / SQLite / Redis 上均可跨重启保留；设置 `waiting_timeout`（或传 `timeout=`）后超时转 `failed`，`failure_reason="waiting_timeout"`。`task.data["__signal__"]`为保留键，业务不得占用。
-- **本地上下文**：`context_set` / `context_get` / `context_delete` 仅限 **Memory 后端**；SQLite / Redis 会抛 `UnsupportedFeatureError`，不静默降级。
+- **共享上下文（Blackboard）**：`context_set` / `context_get` / `context_delete`（及 `_async`）在 Memory / SQLite / Redis 后端均可用，通过 `scope`（如 `task:<id>` / `group:<g>` / `session:<s>`，`None` 为全局命名空间）隔离；支持 `ttl` 与全局上限 `blackboard_max_entries`（按最近访问 LRU 淘汰）。Memory 保留任意可深拷贝值与任务内同步调用；SQLite / Redis 要求 JSON 可序列化值；外部后端的同步 API 会自动启动任务池，但在任务执行线程内请使用 `_async` 版本。并发写同一键以最后一次写入为准。SQLite 后端随基础包提供，Redis 后端需 `neotask[memory-redis]`（另有 `neotask[memory-sqlite]` 别名）；也可能通过 `TaskPool(..., blackboard_store=...)` / `TaskScheduler(..., blackboard_store=...)` 注入自定义 `BlackboardStore`。容量建议：单实例先设 `blackboard_max_entries=1000~10000`（按平均值大小评估，单值建议控制在 10KB 内），短期数据优先用 `ttl`；Redis 后端的该上限为跨进程共享。
+- **Session 维度（v1.14）**：`submit[_async]` / `submit_many` / `submit_batch` / `submit_chain` 及调度器入口均可传可选 `session_id`（≤128 字符）；任务 JSON 与结果视图包含 `session_id`，旧任务或未设置时为 `""`。`list_tasks(session_id=...)` 与 `TaskQuery(session_id=...)` 按会话过滤（排序与分页不变），`get_cost_summary(session_id=...)` 仅统计该会话（与 `task_ids` 同时给出取交集）。SQLite 老库启动时自动补列；不传 `session_id` 时幂等摘要与旧 API 行为保持不变。与 Blackboard 联动时建议使用 `scope=f"session:{session_id}"`。
+- **SQLite 组提交（v1.14，可选，默认关闭）**：在 `StorageConfig.sqlite(...)`、`TaskPoolConfig`、`SchedulerConfig` 或 `EngineConfig` 设置 `sqlite_group_commit=True` 后，同一 SQLite 库上并发的 `run_transaction` 会合并为一次提交；`sqlite_group_commit_max_batch`（默认 16）与 `sqlite_group_commit_window_ms`（默认 1.0）控制单批规模与合并窗口。批内任一事务失败时整批回滚，再按原顺序逐条重放（成功项各自提交、失败项各自回滚），保持逐事务提交与失败隔离语义；因此事务体内应只做可重放的数据库操作。适合并发生产者或较高 worker 并发；单提交协程串行提交且窗口非 0 时，每个批次都要等待窗口，可能反而降低吞吐（可调小窗口或填 0）。交错 A/B 基准（300 任务、16 workers、8 个并发提交协程、1ms 窗口）：吞吐 215.7 → 304.2 任务/秒（+41.0%），p95 完成延迟 232.5 → 151.7 ms，平均每批合并 13.4 个事务（脚本 `scripts/benchmark_sqlite_group_commit.py`，数据 `benchmarks/sqlite_group_commit_ab.json`）。
 - **优雅关闭的范围**：`shutdown(graceful=True)` 只会把已入队的任务（pending + running）排空后返回。未到期的延时任务、周期/Cron 调度在关闭期间**不会**被触发——请先`cancel_periodic` 取消周期调度，或用 `graceful=False` 立即返回。停机时会输出摘要，明确告知未触发的延时任务数与未入队的 pending 记录数；若希望停机前立即执行未到期的延时任务，可设置 `drain_delayed_on_shutdown=True`（默认 `False`，保持兼容）。
 - **崩溃/重启恢复**：自动恢复只针对曾**成功入队**的任务，包括崩溃时已被预取器从队列弹出、但仍为 `PENDING` 的记录。仅通过 `create_pending_task()` 落库、从未调用`enqueue_task()` 入队的记录不属于队列，重启后**不会**自动执行——需显式入队。
   SQLite 老库的历史 `PENDING` 记录默认按可恢复处理；确需保留未入队语义时，请在升级前通过迁移脚本补列并将对应记录的 `restore_pending` 标记为 `0`。

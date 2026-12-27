@@ -4,7 +4,7 @@ Licensed under the Apache License, Version 2.0.
 See LICENSE File For Details.
 
 @FileName: test_agent_practice_examples.py
-@Description: v1.13 C4 智能体实践示例 37-39 实跑与输出断言
+@Description: v1.13 C4 智能体实践示例 37-39 与 v1.14 验证反思配方示例 40 实跑与输出断言
 @Author: neopen
 @GitHub: https://github.com/neopen/neotask
 @Time: 2026/12/20
@@ -49,4 +49,13 @@ def test_retry_classification_example():
     output = _run_example("39_retry_classification.py")
     assert "NON_RETRYABLE_ERROR" in output
     assert "BUSINESS_FAILURE" in output
+    assert "断言通过" in output
+
+
+def test_verify_reflect_recipe_example():
+    output = _run_example("40_verify_reflect_recipe.py")
+    assert "accepted=True round=3" in output
+    assert "rubric rejected round 1" in output
+    assert "首轮 verifier 重试次数=1" in output
+    assert "回退事件=2 次" in output
     assert "断言通过" in output

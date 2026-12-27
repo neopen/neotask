@@ -115,7 +115,7 @@ def demo_taskpool():
             [{"name": f"batch_{i}", "duration": 0.1} for i in range(5)]
         )
         results = pool.wait_all(batch_ids, timeout=10)
-        completed = sum(1 for r in results.values() if isinstance(r, dict) and "error" not in r)
+        completed = sum(1 for view in results if view and view["status"] == "success")
         print(f"   提交 {len(batch_ids)} 个，完成 {completed} 个")
 
         # 4. 进度上报（触发 task.progress 事件）

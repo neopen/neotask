@@ -52,6 +52,7 @@ def build_submit_payload(
     task_type: Optional[str],
     batch_id: Optional[str],
     tags: Optional[Any],
+    session_id: Optional[str] = None,
     metadata: Optional[Mapping[str, Any]],
     max_retries: Optional[int],
     retry_delay: Optional[float],
@@ -98,6 +99,8 @@ def build_submit_payload(
         payload["max_cost"] = float(max_cost)
     if max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
+    if session_id:
+        payload["session_id"] = session_id
     return payload
 
 

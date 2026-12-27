@@ -14,6 +14,7 @@ See LICENSE File For Details.
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union, cast
@@ -40,6 +41,18 @@ def _is_readonly_sql(sql: str) -> bool:
     """判断语句是否只读（只读语句走读连接）。"""
     head = sql.lstrip()[:6].upper()
     return head == "SELECT" or sql.lstrip()[:4].upper() == "WITH"
+
+
+class _GroupTransactionItem:
+    """组提交批次中的一笔 ``run_transaction`` 调用。"""
+
+    __slots__ = ("exception", "factory", "future", "result")
+
+    def __init__(self, factory: Callable[[aiosqlite.Connection], Awaitable[Any]]) -> None:
+        self.factory = factory
+        self.future: Optional[asyncio.Future] = None
+        self.result: Any = None
+        self.exception: Optional[BaseException] = None
 
 
 class LoopBoundCursor:
@@ -192,6 +205,59 @@ class LoopBoundSQLiteConnection:
         # 读快照在语句存活期间固定，两条并发 SELECT 若在连接上交错，后发起的一条
         # 会复用前一条的旧快照，读到写入提交前的数据。
         self._read_lock: Optional[asyncio.Lock] = None
+        # 组提交（group commit，v1.14 C4b）：默认关闭；开启后把并发
+        # run_transaction 调用合并进同一个 BEGIN IMMEDIATE / COMMIT；任一条
+        # 失败时整批回滚并按序逐条重放，隔离失败并保持逐事务提交语义。
+        self._group_commit_enabled = False
+        self._group_commit_max_batch = 16
+        self._group_commit_window_ms = 1.0
+        self._gc_queue: List[_GroupTransactionItem] = []
+        self._gc_wakeup: Optional[asyncio.Event] = None
+        self._gc_flusher: Optional[asyncio.Task] = None
+        self._gc_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._gc_stats: Dict[str, int] = {
+            "batches": 0,
+            "transactions": 0,
+            "rollbacks": 0,
+            "commit_failures": 0,
+        }
+
+    def configure_group_commit(
+            self,
+            *,
+            enabled: Optional[bool] = None,
+            max_batch: Optional[int] = None,
+            window_ms: Optional[float] = None,
+    ) -> None:
+        """配置 SQLite 组提交（默认关闭；参数非法时抛 ``ValueError``）。"""
+        if max_batch is not None:
+            if (
+                    isinstance(max_batch, bool)
+                    or not isinstance(max_batch, int)
+                    or max_batch < 1
+            ):
+                raise ValueError("group_commit max_batch must be a positive integer")
+        if window_ms is not None:
+            if (
+                    isinstance(window_ms, bool)
+                    or not isinstance(window_ms, (int, float))
+                    or not math.isfinite(float(window_ms))
+                    or float(window_ms) < 0
+            ):
+                raise ValueError("group_commit window_ms must be a non-negative finite number")
+        if enabled is not None:
+            self._group_commit_enabled = bool(enabled)
+        if max_batch is not None:
+            self._group_commit_max_batch = max_batch
+        if window_ms is not None:
+            self._group_commit_window_ms = float(window_ms)
+
+    def _reset_group_state(self) -> None:
+        """丢弃绑定旧 loop 的组提交队列与 flusher（在连接关闭/loop 重建时调用）。"""
+        self._gc_queue = []
+        self._gc_wakeup = None
+        self._gc_flusher = None
+        self._gc_loop = None
 
     def _write_lock_on_loop(self) -> asyncio.Lock:
         """返回写串行锁，必要时创建（必须在专用 loop 内调用）。
@@ -257,6 +323,7 @@ class LoopBoundSQLiteConnection:
                 # 旧锁绑定在已关闭的 loop 上，随连接一起丢弃，在新 loop 重建
                 self._write_lock = None
                 self._read_lock = None
+                self._reset_group_state()
             self._bound_loop = loop
 
             async def _runner() -> Any:
@@ -418,9 +485,17 @@ class LoopBoundSQLiteConnection:
         体可以读取查询结果（如容量校验），用于把「查一次 + 写一次」合并成一次
         跨 loop 往返。
 
-        事务体内直接使用底层 ``conn``，不得回调本代理的 execute/commit 等
-        加锁方法，否则会二次加锁而死锁。
+        启用组提交（:meth:`configure_group_commit`）后，并发调用会被合并到同一
+        个 ``BEGIN IMMEDIATE / COMMIT`` 中；批次内任一条失败时整批回滚并按原顺序
+        逐条重放，成功项各自提交、失败项各自回滚，等价于逐事务提交语义；每条调用
+        都在所在批次提交完成后才返回。事务体内直接使用底层 ``conn``，不得回调本代理
+        的 execute/commit 等加锁方法，否则会二次加锁而死锁。
         """
+        if self._group_commit_enabled:
+            async def _grouped(conn: aiosqlite.Connection) -> Any:
+                return await self._enqueue_group_transaction(factory)
+
+            return await self._run(_grouped)
 
         async def _factory(conn: aiosqlite.Connection) -> Any:
             async with self._write_lock_on_loop():
@@ -435,6 +510,219 @@ class LoopBoundSQLiteConnection:
                     raise
 
         return await self._run(_factory)
+
+    async def _enqueue_group_transaction(
+            self,
+            factory: Callable[[aiosqlite.Connection], Awaitable[Any]],
+    ) -> Any:
+        """把一笔事务放进当前 loop 的组提交队列，等待批次提交结果。"""
+        loop = asyncio.get_running_loop()
+        if self._gc_loop is not loop:
+            self._reset_group_state()
+            self._gc_loop = loop
+        if self._gc_wakeup is None:
+            self._gc_wakeup = asyncio.Event()
+        item = _GroupTransactionItem(factory)
+        future = loop.create_future()
+        item.future = future
+        self._gc_queue.append(item)
+        self._gc_wakeup.set()
+        if self._gc_flusher is None or self._gc_flusher.done():
+            self._gc_flusher = loop.create_task(self._gc_flusher_main(loop))
+        return await future
+
+    async def _gc_flusher_main(self, loop: asyncio.AbstractEventLoop) -> None:
+        """组提交协调循环：按批大小或合并窗口收集事务并一次提交。"""
+        try:
+            while True:
+                wakeup = self._gc_wakeup
+                if wakeup is None:
+                    wakeup = asyncio.Event()
+                    self._gc_wakeup = wakeup
+                if not self._gc_queue:
+                    wakeup.clear()
+                    await wakeup.wait()
+                    continue
+                max_batch = self._group_commit_max_batch
+                window_ms = self._group_commit_window_ms
+                if window_ms > 0 and len(self._gc_queue) < max_batch:
+                    deadline = loop.time() + window_ms / 1000.0
+                    wakeup.clear()
+                    while len(self._gc_queue) < max_batch:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        try:
+                            await asyncio.wait_for(wakeup.wait(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            break
+                        wakeup.clear()
+                batch = self._gc_queue[:max_batch]
+                if not batch:
+                    continue
+                del self._gc_queue[:len(batch)]
+                try:
+                    conn = await self._ensure_connection(readonly=False)
+                    async with self._write_lock_on_loop():
+                        await self._execute_group_batch(conn, batch)
+                except asyncio.CancelledError as exc:
+                    for item in batch:
+                        self._resolve_group_item(item, exc=exc)
+                    raise
+                except BaseException as exc:
+                    for item in batch:
+                        self._resolve_group_item(item, exc=exc)
+                    continue
+        except asyncio.CancelledError:
+            self._fail_pending_group(RuntimeError("SQLite connection closed"))
+            raise
+        except BaseException as exc:
+            self._fail_pending_group(exc)
+            raise
+
+    def _fail_pending_group(self, exc: BaseException) -> None:
+        pending = self._gc_queue
+        self._gc_queue = []
+        for item in pending:
+            self._resolve_group_item(item, exc=exc)
+
+    def _resolve_group_item(
+            self,
+            item: _GroupTransactionItem,
+            *,
+            result: Any = None,
+            exc: Optional[BaseException] = None,
+    ) -> None:
+        future = item.future
+        if future is None or future.done():
+            return
+        item.future = None
+        if exc is not None:
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+
+    async def _begin_immediate(self, conn: aiosqlite.Connection) -> None:
+        cursor = await conn.execute("BEGIN IMMEDIATE")
+        await cursor.close()
+
+    async def _rollback_quietly(self, conn: aiosqlite.Connection) -> None:
+        try:
+            await conn.rollback()
+        except BaseException:
+            pass
+
+    async def _run_single_transaction(
+            self,
+            conn: aiosqlite.Connection,
+            item: _GroupTransactionItem,
+    ) -> None:
+        try:
+            await self._begin_immediate(conn)
+            result = await item.factory(conn)
+            await conn.commit()
+        except BaseException as exc:
+            await self._rollback_quietly(conn)
+            if not isinstance(exc, asyncio.CancelledError):
+                self._gc_stats["rollbacks"] += 1
+            self._resolve_group_item(item, exc=exc)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return
+        self._resolve_group_item(item, result=result)
+
+    async def _replay_group_batch_individually(
+            self,
+            conn: aiosqlite.Connection,
+            batch: List[_GroupTransactionItem],
+    ) -> None:
+        """整批回滚后按原顺序逐条重放，复现逐事务提交语义并隔离失败。"""
+        for item in batch:
+            try:
+                await self._begin_immediate(conn)
+                item.result = await item.factory(conn)
+                await conn.commit()
+            except asyncio.CancelledError as exc:
+                await self._rollback_quietly(conn)
+                item.exception = exc
+                for pending in batch:
+                    if pending is item:
+                        continue
+                    if pending.future is not None and not pending.future.done():
+                        pending.exception = exc
+                self._resolve_all_group_items(batch)
+                raise
+            except BaseException as exc:
+                await self._rollback_quietly(conn)
+                item.exception = exc
+                self._gc_stats["rollbacks"] += 1
+        self._resolve_all_group_items(batch)
+
+    def _resolve_all_group_items(
+            self, batch: List[_GroupTransactionItem]
+    ) -> None:
+        for item in batch:
+            if item.exception is not None:
+                self._resolve_group_item(item, exc=item.exception)
+            else:
+                self._resolve_group_item(item, result=item.result)
+
+    async def _execute_group_batch(
+            self,
+            conn: aiosqlite.Connection,
+            batch: List[_GroupTransactionItem],
+    ) -> None:
+        """组提交执行：无失败时一个事务统一提交；失败时整批回滚并逐条重放。
+
+        事务体内不做逐条 SAVEPOINT（每条 SAVEPOINT/RELEASE 都是一次 SQLite
+        命令往返，在并发批次里会抵消合并收益）。任一条事务体抛错时先整体回滚，
+        再按原顺序逐条重放：成功项各自提交、失败项各自回滚，等价于逐事务提交
+        的可见性与失败隔离。事务体内应只做数据库操作，避免依赖 Python 副作用
+        的不可重放逻辑。
+        """
+        self._gc_stats["batches"] += 1
+        self._gc_stats["transactions"] += len(batch)
+        if len(batch) == 1:
+            await self._run_single_transaction(conn, batch[0])
+            return
+
+        try:
+            await self._begin_immediate(conn)
+        except BaseException as exc:
+            self._gc_stats["commit_failures"] += 1
+            for item in batch:
+                self._resolve_group_item(item, exc=exc)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return
+
+        failure: Optional[BaseException] = None
+        try:
+            for item in batch:
+                item.result = await item.factory(conn)
+        except BaseException as exc:
+            failure = exc
+
+        if failure is None:
+            try:
+                await conn.commit()
+            except BaseException as exc:
+                await self._rollback_quietly(conn)
+                self._gc_stats["commit_failures"] += 1
+                for item in batch:
+                    self._resolve_group_item(item, exc=exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return
+            self._resolve_all_group_items(batch)
+            return
+
+        await self._rollback_quietly(conn)
+        if isinstance(failure, asyncio.CancelledError):
+            for item in batch:
+                self._resolve_group_item(item, exc=failure)
+            raise failure
+        await self._replay_group_batch_individually(conn, batch)
 
     async def executescript(self, sql_script: str) -> LoopBoundCursor:
         """执行 SQL 脚本（持写串行锁，执行完立即关闭底层语句）。"""
@@ -493,16 +781,34 @@ class LoopBoundSQLiteConnection:
         """
         write_conn, read_conn = self._write_conn, self._read_conn
         loop = self._bound_loop
+        gc_loop = self._gc_loop
+        gc_flusher = self._gc_flusher
+        gc_pending = self._gc_queue
         self._write_conn = None
         self._read_conn = None
         self._bound_loop = None
         self._write_lock = None
         self._read_lock = None
         self._explicit_transaction = False
+        self._reset_group_state()
 
         # loop 已不可用时直接放弃：守护线程退出后连接随之释放
         if loop is None or loop.is_closed() or not loop.is_running():
             return
+
+        if gc_loop is not None and gc_loop.is_running() and not gc_loop.is_closed():
+            async def _stop_group_commit() -> None:
+                for item in gc_pending:
+                    self._resolve_group_item(
+                        item, exc=RuntimeError("SQLite connection closed")
+                    )
+                if gc_flusher is not None and not gc_flusher.done():
+                    gc_flusher.cancel()
+
+            try:
+                await run_on_loop(_stop_group_commit, loop=gc_loop)
+            except Exception:
+                pass
 
         for conn in (write_conn, read_conn):
             if conn is None:

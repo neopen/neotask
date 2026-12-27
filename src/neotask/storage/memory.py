@@ -53,24 +53,30 @@ from neotask.models.idempotency import (
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskStatus
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRecord,
     CheckpointRepository,
     EventRepository,
     QueueRepository,
     TaskRepository,
+    finalize_evaluation_summary,
     new_cost_summary,
+    new_evaluation_summary,
+    normalize_blackboard_scope,
     recent_task_sort_key,
     record_task_cost,
+    record_task_evaluation,
+    validate_blackboard_key,
+    validate_blackboard_max_entries,
     waiting_timeout_at,
 )
-
 
 #: 写回存储时需从调用方对象隔离的可变容器字段。其余字段（状态枚举、时间戳、
 #: 字符串、标量）不可变或按不可变对待，直接共享引用即可。整对象 ``clone()`` 会
 #: 对每个容器走一遍 ``copy.deepcopy``，而无缓存持有旧容器引用时属于纯浪费；
 #: 只在写入字段命中这些容器时才做一次深拷贝。
 _MUTABLE_CONTAINER_FIELDS = frozenset({
-    "data", "result", "cost_tracking", "metadata", "tags",
+    "data", "result", "cost_tracking", "evaluation", "metadata", "tags",
     "error_info", "executor_options",
 })
 
@@ -519,7 +525,9 @@ class MemoryTaskRepository(TaskRepository):
             )
         return children[offset:offset + limit]
 
-    async def cost_summary(self, task_ids=None) -> Dict:
+    async def cost_summary(
+            self, task_ids=None, *, session_id: Optional[str] = None
+    ) -> Dict:
         """内存后端直接遍历字典聚合，无需反序列化"""
         summary = new_cost_summary()
         with self._lock:
@@ -531,8 +539,29 @@ class MemoryTaskRepository(TaskRepository):
                     if task_id in self._tasks
                 ]
             for task in tasks:
+                if session_id is not None and task.session_id != session_id:
+                    continue
                 record_task_cost(summary, task)
         return summary
+
+    async def evaluation_summary(
+            self, task_ids=None, *, session_id: Optional[str] = None
+    ) -> Dict:
+        """内存后端直接遍历字典聚合评估结果"""
+        summary = new_evaluation_summary()
+        with self._lock:
+            if task_ids is None:
+                tasks = list(self._tasks.values())
+            else:
+                tasks = [
+                    self._tasks[task_id] for task_id in task_ids
+                    if task_id in self._tasks
+                ]
+            for task in tasks:
+                if session_id is not None and task.session_id != session_id:
+                    continue
+                record_task_evaluation(summary, task)
+        return finalize_evaluation_summary(summary)
 
     async def update_status(
             self,
@@ -742,6 +771,27 @@ class MemoryCheckpointRepository(CheckpointRepository):
                 if record.version == version:
                     return copy.deepcopy(record)
         return None
+
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        with self._lock:
+            records = self._records.get(task_id) or []
+            return copy.deepcopy(records)
+
+    async def truncate(self, task_id: str, version: int) -> int:
+        version = int(version)
+        with self._lock:
+            records = self._records.get(task_id)
+            if not records:
+                return 0
+            kept = [record for record in records if record.version <= version]
+            removed = len(records) - len(kept)
+            if not removed:
+                return 0
+            if kept:
+                self._records[task_id] = kept
+            else:
+                self._records.pop(task_id, None)
+            return removed
 
     async def prune(self, task_id: str, keep: int) -> int:
         keep = max(0, int(keep))
@@ -1527,14 +1577,15 @@ class MemoryQueueRepository(QueueRepository):
 
 
 class MemoryContextStore:
-    """进程内 Blackboard：``key -> (value, expires_at)``
+    """进程内 Blackboard：``key -> (value, expires_at)``（v1.14 起属 BlackboardStore）
 
-    仅 Memory 后端提供。TTL 采用惰性过期（读取时判定）+ 写入时顺带清扫，
-    不启动后台线程，符合「本地轻量上下文」的定位。
+    TTL 采用惰性过期（读取时判定）+ 写入时顺带清扫，不启动后台线程。
+    ``max_entries`` 达到上限时按 LRU 淘汰最久未使用的键（None 表示不限）。
     """
 
-    def __init__(self):
-        self._data: Dict[str, Tuple[Any, Optional[float]]] = {}
+    def __init__(self, max_entries: Optional[int] = None):
+        self._max_entries = validate_blackboard_max_entries(max_entries)
+        self._data: OrderedDict[str, Tuple[Any, Optional[float]]] = OrderedDict()
         # 过期时间最小堆：(expires_at, key)。写入 TTL 键时入堆，惰性清理时
         # 只弹出已到期项，避免每次写入都全量扫描所有键（旧实现为 O(n)）。
         self._expiry: List[Tuple[float, str]] = []
@@ -1550,7 +1601,7 @@ class MemoryContextStore:
         expiry = self._expiry
         data = self._data
         while expiry and expiry[0][0] <= now:
-            deadline, name = heapq.heappop(expiry)
+            _, name = heapq.heappop(expiry)
             item = data.get(name)
             # 只删除仍处于该过期时刻的条目：键可能已被覆盖为更长 TTL 或无 TTL，
             # 此时旧堆条目属于陈旧记录，直接丢弃即可。
@@ -1561,10 +1612,16 @@ class MemoryContextStore:
         """写入或覆盖一个键；``ttl`` 为秒，None 表示不过期"""
         expires_at = time.time() + float(ttl) if ttl is not None else None
         with self._lock:
-            self._data[key] = (copy.deepcopy(value), expires_at)
+            data = self._data
+            self._purge_expired_locked()
+            if key in data:
+                del data[key]
+            if self._max_entries is not None:
+                while len(data) >= self._max_entries:
+                    data.popitem(last=False)
+            data[key] = (copy.deepcopy(value), expires_at)
             if expires_at is not None:
                 heapq.heappush(self._expiry, (expires_at, key))
-            self._purge_expired_locked()
         return True
 
     def get(self, key: str) -> Any:
@@ -1577,6 +1634,7 @@ class MemoryContextStore:
             if self._is_expired(expires_at):
                 self._data.pop(key, None)
                 return None
+            self._data.move_to_end(key)
             return copy.deepcopy(value)
 
     def delete(self, key: str) -> bool:
@@ -1589,3 +1647,58 @@ class MemoryContextStore:
         with self._lock:
             self._purge_expired_locked()
             return len(self._data)
+
+
+class MemoryBlackboardStore(BlackboardStore):
+    """BlackboardStore 的进程内实现（包装 MemoryContextStore 并支持 scope）"""
+
+    #: 进程内实现可安全提供同步 API（任务执行线程内也可调用）
+    supports_sync = True
+
+    def __init__(self, max_entries: Optional[int] = None):
+        self._store = MemoryContextStore(max_entries=max_entries)
+
+    @staticmethod
+    def _composed(key: str, scope: Optional[str]) -> str:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        # 长度前缀保证任意 scope / key 组合都不会碰撞（scope 为空即全局命名空间）
+        return f"{len(scope_text)}:{scope_text}{key}"
+
+    def set_sync(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        return self._store.set(self._composed(key, scope), value, ttl)
+
+    def get_sync(self, key: str, *, scope: Optional[str] = None) -> Any:
+        return self._store.get(self._composed(key, scope))
+
+    def delete_sync(self, key: str, *, scope: Optional[str] = None) -> bool:
+        return self._store.delete(self._composed(key, scope))
+
+    def count_sync(self) -> int:
+        return self._store.count()
+
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        return self.set_sync(key, value, ttl, scope=scope)
+
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        return self.get_sync(key, scope=scope)
+
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        return self.delete_sync(key, scope=scope)
+
+    async def count(self) -> int:
+        return self.count_sync()

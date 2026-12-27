@@ -224,7 +224,7 @@ graph LR
 | 组件 | 职责 |
 | :--- | :--- |
 | `DedicatedLoopRunner`（`utils/dedicated_loop.py`） | 进程内共享的专用事件循环线程（daemon，惰性启动，异常退出后自动重建）；Redis 与 SQLite 共用同一 loop |
-| `LoopBoundRedisClient`（`utils/redis_compat.py`） | 首次使用时创建 `ConnectionPool` 并缓存客户端，所有命令投递到专用 loop 执行；检测到共享 loop 变化时丢弃旧客户端并重新建池 |
+| `LoopBoundRedisClient`（`utils/redis_compat.py`） | 首次使用时创建 `BlockingConnectionPool` 并缓存客户端（超过 `max_connections` 时等待空闲连接而非立即失败），所有命令投递到专用 loop 执行；检测到共享 loop 变化时丢弃旧客户端并重新建池 |
 | `LoopBoundSQLiteConnection`（`utils/sqlite_compat.py`） | 同上，SQLite 连接与游标只在专用 loop 内使用 |
 
 要点：

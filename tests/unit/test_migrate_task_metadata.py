@@ -36,6 +36,8 @@ _NEW_COLUMNS = {
     "parent_trigger", "retry_backoff", "retry_max_delay",
     # v1.13
     "max_cost", "max_tokens",
+    # v1.14
+    "session_id", "evaluation",
 }
 
 

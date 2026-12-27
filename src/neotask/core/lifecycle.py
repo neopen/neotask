@@ -48,7 +48,7 @@ from neotask.core.budget import (
     budget_exceeded_message,
     build_task_budget_snapshot,
 )
-from neotask.core.checkpoint import CHECKPOINT_DATA_KEY
+from neotask.core.checkpoint import CHECKPOINT_DATA_KEY, CHECKPOINT_ROLLBACK_KEY
 from neotask.core.future import FutureManager, TaskFuture
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.event.bus import EventBus, TaskEvent
@@ -56,6 +56,7 @@ from neotask.models.event import EventDraft
 from neotask.models.idempotency import IdempotencyRecord, IdempotencySubmitResult
 from neotask.models.query import TaskQuery
 from neotask.models.task import Task, TaskPriority, TaskStats, TaskStatus
+from neotask.models.task_fields import normalize_checkpoint_rollback_reason
 from neotask.storage.base import CheckpointRepository, TaskRepository
 from neotask.utils.async_utils import run_uninterruptibly
 
@@ -197,6 +198,7 @@ class TaskLifecycleManager:
             group: Optional[str] = None,
             task_type: str = "",
             batch_id: str = "",
+            session_id: str = "",
             tags: Optional[List[str]] = None,
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -227,6 +229,7 @@ class TaskLifecycleManager:
             group=group,
             task_type=task_type,
             batch_id=batch_id,
+            session_id=session_id,
             tags=list(tags or []),
             metadata=dict(metadata or {}),
             max_retries=max_retries,
@@ -267,6 +270,7 @@ class TaskLifecycleManager:
             group: Optional[str] = None,
             task_type: str = "",
             batch_id: str = "",
+            session_id: str = "",
             tags: Optional[List[str]] = None,
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -301,6 +305,7 @@ class TaskLifecycleManager:
             group=group,
             task_type=task_type,
             batch_id=batch_id,
+            session_id=session_id,
             tags=list(tags or []),
             metadata=dict(metadata or {}),
             max_retries=max_retries,
@@ -440,6 +445,7 @@ class TaskLifecycleManager:
             parent_trigger: str = "none",
             task_type: str = "",
             batch_id: str = "",
+            session_id: str = "",
             tags: Optional[List[str]] = None,
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -480,6 +486,7 @@ class TaskLifecycleManager:
                 parent_trigger=parent_trigger or "none",
                 task_type=task_type,
                 batch_id=batch_id,
+                session_id=session_id,
                 tags=list(tags or []),
                 metadata=dict(metadata or {}),
                 max_retries=max_retries,
@@ -1621,7 +1628,11 @@ class TaskLifecycleManager:
 
         self._merge_cost(task, cost)
         await self._task_repo.save_fields(
-            task, ("estimated_cost", "cost_tracking")
+            task,
+            ("estimated_cost", "cost_tracking"),
+            events=self._event_drafts(
+                EventType.COST_REPORTED, task_id, dict(cost)
+            ),
         )
         if self._cache_enabled:
             self._cache_put(task_id, task)
@@ -1646,6 +1657,33 @@ class TaskLifecycleManager:
                     ),
                     lock_fence=lock_fence,
                 )
+        return True
+
+    async def apply_evaluation(
+            self,
+            task_id: str,
+            evaluation: Dict[str, Any],
+    ) -> bool:
+        """写入任务评估结果（最新覆盖）并发布 ``task.evaluation_reported``。
+
+        终态任务同样接受上报；评估不参与调度、重试、预算判定或失败分类。
+        """
+        if not evaluation:
+            return False
+
+        task = await self.get_task(task_id)
+        if not task:
+            return False
+
+        payload = dict(evaluation)
+        task.evaluation = payload
+        await self._task_repo.save_fields(task, ("evaluation",))
+        if self._cache_enabled:
+            self._cache_put(task_id, task)
+
+        await self._emit_event(
+            EventType.EVALUATION_REPORTED, task_id, dict(payload)
+        )
         return True
 
     # ========== checkpoint ==========
@@ -1694,12 +1732,38 @@ class TaskLifecycleManager:
         )
         return version
 
-    async def load_checkpoint(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint 的状态；没有则返回 None"""
+    async def load_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """读取任务 checkpoint 状态；``version`` 为 None 时读取最新版"""
         if self._checkpoint_repo is None:
             return None
-        record = await self._checkpoint_repo.load_latest(task_id)
+        if version is None:
+            record = await self._checkpoint_repo.load_latest(task_id)
+        else:
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version < 1
+            ):
+                return None
+            record = await self._checkpoint_repo.load(task_id, version)
         return record.state if record else None
+
+    async def list_checkpoints(self, task_id: str) -> List[Dict[str, Any]]:
+        """按版本号升序列出 checkpoint 摘要 ``{version, created_at}``"""
+        if self._checkpoint_repo is None:
+            return []
+        records = await self._checkpoint_repo.list_records(task_id)
+        return [
+            {
+                "version": record.version,
+                "created_at": record.created_at.isoformat(),
+            }
+            for record in records
+        ]
 
     async def resume_from_checkpoint(self, task: Task) -> bool:
         """把最近一次 checkpoint 注入 ``task.data``（不落库）
@@ -2299,19 +2363,53 @@ class TaskLifecycleManager:
         await self._notify_dependents(task_id, TaskStatus.CANCELLED)
         return True
 
-    async def reset_for_retry(self, task_id: str) -> bool:
-        """把已结束的任务重置为 PENDING，供手动重试
+    async def reset_for_retry(
+            self,
+            task_id: str,
+            *,
+            checkpoint_version: Optional[int] = None,
+            rollback_reason: Optional[str] = None,
+    ) -> bool:
+        """把已结束的任务重置为 PENDING，供手动重试或 checkpoint 回退
 
         与 Worker 内部的自动重试不同，手动 ``retry()`` 面对的是已经进入终态的
         任务，必须先恢复成 PENDING 才能再次执行。旧的 future 一并丢弃，
         否则等待方会立刻拿到上一次的失败结果。
 
+        ``checkpoint_version`` / ``rollback_reason`` 任一提供即进入回退模式：
+        从指定版本（None 为最新）恢复，删除更新版本并把 ``{version, reason}``
+        写入 ``task.data["__checkpoint_rollback__"]``。版本无效、不存在或
+        checkpoint 未启用时返回 False 且不修改任务。
+
         Returns:
-            是否重置成功（任务不存在或仍在运行 / 已完成时返回 False）
+            是否重置成功（任务不存在、非终态或回退目标无效时返回 False）
         """
         task = await self.get_task(task_id)
         if not task or not task.status.is_terminal():
             return False
+
+        rollback = checkpoint_version is not None or rollback_reason is not None
+        checkpoint_repo = self._checkpoint_repo
+        record = None
+        reason = ""
+        if rollback:
+            if checkpoint_repo is None:
+                return False
+            if checkpoint_version is not None and (
+                isinstance(checkpoint_version, bool)
+                or not isinstance(checkpoint_version, int)
+                or checkpoint_version < 1
+            ):
+                return False
+            reason = normalize_checkpoint_rollback_reason(rollback_reason)
+            if checkpoint_version is None:
+                record = await checkpoint_repo.load_latest(task_id)
+            else:
+                record = await checkpoint_repo.load(
+                    task_id, checkpoint_version
+                )
+            if record is None:
+                return False
 
         old_status = task.status
         shadow = self._shadow_task(task)
@@ -2324,13 +2422,26 @@ class TaskLifecycleManager:
             "queue_wait_ms", "duration_ms", "data", "checkpoint_version",
             "restore_pending",
         ]
-        await self.resume_from_checkpoint(shadow)
+        if rollback:
+            assert record is not None
+            shadow.checkpoint_version = record.version
+            shadow.data[CHECKPOINT_DATA_KEY] = record.state
+            shadow.data[CHECKPOINT_ROLLBACK_KEY] = {
+                "version": record.version,
+                "reason": reason,
+            }
+        else:
+            await self.resume_from_checkpoint(shadow)
 
         event_data = {
             "retry_count": shadow.retry_count,
             "manual": True,
             "old_status": old_status.value,
         }
+        if rollback:
+            assert record is not None
+            event_data["checkpoint_version"] = record.version
+            event_data["rollback_reason"] = reason
         if not await self._task_repo.save_fields_if_status(
                 shadow,
                 tuple(fields),
@@ -2342,6 +2453,10 @@ class TaskLifecycleManager:
             # 终态被别人先重置（或已删除）时不再重复重试
             self._cache_discard(task_id)
             return False
+        if rollback:
+            assert record is not None and checkpoint_repo is not None
+            # 回退后高版本不再是当前分支：截断使目标版本成为最新版
+            await checkpoint_repo.truncate(task_id, record.version)
         self._clear_progress_flush(task_id)
 
         if self._cache_enabled:

@@ -1080,8 +1080,10 @@ class WorkerPool:
         async def checkpoint_save(state: Dict[str, Any]) -> bool:
             return await self._lifecycle.save_checkpoint(task_id, state) > 0
 
-        async def checkpoint_load() -> Optional[Dict[str, Any]]:
-            return await self._lifecycle.load_checkpoint(task_id)
+        async def checkpoint_load(
+                version: Optional[int] = None,
+        ) -> Optional[Dict[str, Any]]:
+            return await self._lifecycle.load_checkpoint(task_id, version)
 
         async def signal_suspend(signal: str, timeout: Optional[float]) -> bool:
             return await self._lifecycle.suspend_for_signal(task_id, signal, timeout)

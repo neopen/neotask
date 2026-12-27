@@ -10,7 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/4/8 00:00
 """
 
-__version__ = "1.13.1"
+__version__ = "1.14.0"
 __author__ = "neopen"
 
 # API 入口
@@ -49,6 +49,7 @@ from neotask.common.exceptions import (
 from neotask.core.budget import remaining_budget
 from neotask.core.checkpoint import (
     CHECKPOINT_DATA_KEY,
+    CHECKPOINT_ROLLBACK_KEY,
     CheckpointContext,
     load_checkpoint,
     load_checkpoint_sync,
@@ -168,6 +169,7 @@ from neotask.queue.queue_scheduler import QueueScheduler
 
 # 存储
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRepository,
     EventRepository,
     QueueRepository,
@@ -175,6 +177,7 @@ from neotask.storage.base import (
 )
 from neotask.storage.factory import StorageFactory
 from neotask.storage.memory import (
+    MemoryBlackboardStore,
     MemoryCheckpointRepository,
     MemoryContextStore,
     MemoryEventRepository,
@@ -182,12 +185,14 @@ from neotask.storage.memory import (
     MemoryTaskRepository,
 )
 from neotask.storage.redis import (
+    RedisBlackboardStore,
     RedisCheckpointRepository,
     RedisEventRepository,
     RedisQueueRepository,
     RedisTaskRepository,
 )
 from neotask.storage.sqlite import (
+    SQLiteBlackboardStore,
     SQLiteCheckpointRepository,
     SQLiteEventRepository,
     SQLiteQueueRepository,
@@ -246,6 +251,7 @@ __all__ = [
     "report_cost",
     "remaining_budget",
     "CHECKPOINT_DATA_KEY",
+    "CHECKPOINT_ROLLBACK_KEY",
     "CheckpointContext",
     "save_checkpoint",
     "save_checkpoint_sync",
@@ -281,19 +287,23 @@ __all__ = [
     "LockManager",
 
     # 存储
+    "BlackboardStore",
     "TaskRepository",
     "QueueRepository",
     "CheckpointRepository",
     "EventRepository",
+    "MemoryBlackboardStore",
     "MemoryTaskRepository",
     "MemoryQueueRepository",
     "MemoryCheckpointRepository",
     "MemoryEventRepository",
     "MemoryContextStore",
+    "SQLiteBlackboardStore",
     "SQLiteTaskRepository",
     "SQLiteQueueRepository",
     "SQLiteCheckpointRepository",
     "SQLiteEventRepository",
+    "RedisBlackboardStore",
     "RedisTaskRepository",
     "RedisQueueRepository",
     "RedisCheckpointRepository",

@@ -30,7 +30,7 @@ class TestRedisFailover:
     @pytest.mark.asyncio
     async def test_redis_connection_timeout(self):
         """测试 Redis 连接超时"""
-        with patch('redis.asyncio.ConnectionPool.from_url') as mock_pool:
+        with patch('redis.asyncio.BlockingConnectionPool.from_url') as mock_pool:
             mock_pool.side_effect = Exception("Connection timeout")
 
             with pytest.raises(Exception):

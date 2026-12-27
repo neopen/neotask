@@ -1,0 +1,163 @@
+{
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "python": "3.13.15",
+    "sqlite": "3.50.4",
+    "timestamp": "2026-12-27T20:29:16",
+    "rounds": 3,
+    "max_batch": 16,
+    "window_ms": 1.0
+  },
+  "scenarios": [
+    {
+      "tasks": 300,
+      "concurrency": 16,
+      "durable_events": false,
+      "group_commit": {
+        "off": {
+          "wall_ms": 1390.841,
+          "submit_ms": 1280.366,
+          "drain_ms": 110.848,
+          "throughput_per_s": 215.7,
+          "latency_p50_ms": 189.215,
+          "latency_p95_ms": 232.466,
+          "success_rate_pct": 100.0,
+          "rounds": 3,
+          "gc_batches": 0,
+          "gc_transactions": 0,
+          "gc_rollbacks": 0,
+          "gc_commit_failures": 0,
+          "samples": [
+            {
+              "tasks": 300,
+              "concurrency": 16,
+              "group_commit": false,
+              "durable_events": false,
+              "wall_ms": 1266.476,
+              "submit_ms": 1155.628,
+              "drain_ms": 110.848,
+              "throughput_per_s": 236.88,
+              "latency_p50_ms": 178.945,
+              "latency_p95_ms": 200.744,
+              "success_rate_pct": 100.0,
+              "gc_batches": 0,
+              "gc_transactions": 0,
+              "gc_rollbacks": 0,
+              "gc_commit_failures": 0,
+              "started_at": "2026-12-27T20:29:08"
+            },
+            {
+              "tasks": 300,
+              "concurrency": 16,
+              "group_commit": false,
+              "durable_events": false,
+              "wall_ms": 1390.841,
+              "submit_ms": 1280.366,
+              "drain_ms": 110.475,
+              "throughput_per_s": 215.7,
+              "latency_p50_ms": 189.215,
+              "latency_p95_ms": 232.466,
+              "success_rate_pct": 100.0,
+              "gc_batches": 0,
+              "gc_transactions": 0,
+              "gc_rollbacks": 0,
+              "gc_commit_failures": 0,
+              "started_at": "2026-12-27T20:29:12"
+            },
+            {
+              "tasks": 300,
+              "concurrency": 16,
+              "group_commit": false,
+              "durable_events": false,
+              "wall_ms": 1449.855,
+              "submit_ms": 1322.857,
+              "drain_ms": 126.998,
+              "throughput_per_s": 206.92,
+              "latency_p50_ms": 207.671,
+              "latency_p95_ms": 260.044,
+              "success_rate_pct": 100.0,
+              "gc_batches": 0,
+              "gc_transactions": 0,
+              "gc_rollbacks": 0,
+              "gc_commit_failures": 0,
+              "started_at": "2026-12-27T20:29:13"
+            }
+          ]
+        },
+        "on": {
+          "wall_ms": 986.321,
+          "submit_ms": 897.835,
+          "drain_ms": 98.165,
+          "throughput_per_s": 304.16,
+          "latency_p50_ms": 116.443,
+          "latency_p95_ms": 151.68,
+          "success_rate_pct": 100.0,
+          "rounds": 3,
+          "gc_batches": 202,
+          "gc_transactions": 2700,
+          "gc_rollbacks": 0,
+          "gc_commit_failures": 0,
+          "samples": [
+            {
+              "tasks": 300,
+              "concurrency": 16,
+              "group_commit": true,
+              "durable_events": false,
+              "wall_ms": 976.42,
+              "submit_ms": 862.621,
+              "drain_ms": 113.799,
+              "throughput_per_s": 307.24,
+              "latency_p50_ms": 104.252,
+              "latency_p95_ms": 131.911,
+              "success_rate_pct": 100.0,
+              "gc_batches": 65,
+              "gc_transactions": 900,
+              "gc_rollbacks": 0,
+              "gc_commit_failures": 0,
+              "started_at": "2026-12-27T20:29:10"
+            },
+            {
+              "tasks": 300,
+              "concurrency": 16,
+              "group_commit": true,
+              "durable_events": false,
+              "wall_ms": 1032.3,
+              "submit_ms": 934.135,
+              "drain_ms": 98.165,
+              "throughput_per_s": 290.61,
+              "latency_p50_ms": 137.976,
+              "latency_p95_ms": 177.564,
+              "success_rate_pct": 100.0,
+              "gc_batches": 71,
+              "gc_transactions": 900,
+              "gc_rollbacks": 0,
+              "gc_commit_failures": 0,
+              "started_at": "2026-12-27T20:29:11"
+            },
+            {
+              "tasks": 300,
+              "concurrency": 16,
+              "group_commit": true,
+              "durable_events": false,
+              "wall_ms": 986.321,
+              "submit_ms": 897.835,
+              "drain_ms": 88.486,
+              "throughput_per_s": 304.16,
+              "latency_p50_ms": 116.443,
+              "latency_p95_ms": 151.68,
+              "success_rate_pct": 100.0,
+              "gc_batches": 66,
+              "gc_transactions": 900,
+              "gc_rollbacks": 0,
+              "gc_commit_failures": 0,
+              "started_at": "2026-12-27T20:29:15"
+            }
+          ]
+        }
+      },
+      "throughput_gain_pct": 41.01,
+      "p95_delta_ms": -80.786,
+      "batch_coalesce_ratio": 13.366
+    }
+  ]
+}

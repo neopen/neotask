@@ -1,9 +1,10 @@
-# NeoTask 智能体嵌入指南（v1.12–v1.13）
+# NeoTask 智能体嵌入指南（v1.12–v1.14）
 
 NeoTask 是嵌入宿主进程的执行 SDK，不是独立服务。本文面向智能体/工作流宿主，说明
 v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限流、生产预设与扩展配方，
 以及 v1.13.0 已发布的流式结果回收（C1）、预算护栏（C2）、重试分类（C3）
-与智能体实践章节及示例（C4，`examples/37`–`39`）。
+与智能体实践章节及示例（C4，`examples/37`–`39`），并补充 v1.14 的验证 / 反思配方
+（`@with_verifier`，`examples/40_verify_reflect_recipe.py`）。
 
 > NeoTask 不发布官方 Docker 镜像、Compose 或 Helm Chart；容器化由宿主应用自行完成。
 > 跨节点聚合 UI、分布式令牌桶与完整 DAG 仍归 2.0 或可选伴随包。
@@ -569,3 +570,84 @@ pool.submit(
   即可把生命周期事件、失败错误码、成本与外部 trace 关联；子任务提交时显式传递
   `trace_id` / `run_id` 到 `metadata`（`submit_chain` 的步骤条目同样支持 `metadata`）。
 - 仅把低基数、小体积标识写入 `metadata`；大段 span/日志留在宿主追踪系统，按 `trace_id` 关联。
+
+## 16. 验证 / 反思配方（v1.14，文档 + 示例，不新增核心 API）
+
+本节给出宿主层的 `@with_verifier` 配方：用 `submit_chain` 串起“生产者 → 验证者”，生产者以
+checkpoint 保存每轮草稿与反馈，验证者按失败性质区分临时故障与质量拒绝，宿主在质量拒绝后
+用 v1.14 的 `rollback_checkpoint(reason=...)` 回退生产者进入下一轮反思。完整可运行示例见
+`examples/40_verify_reflect_recipe.py`（断言由 `tests/unit/test_agent_practice_examples.py` 实跑）。
+
+### 16.1 组合方式
+
+| 角色 | 使用能力 | 要点 |
+| :--- | :--- | :--- |
+| 生产者 | `save_checkpoint` / `load_checkpoint` + `CHECKPOINT_ROLLBACK_KEY` | 每轮先读 `__checkpoint__` 与 `__checkpoint_rollback__`，把轮次、草稿、反馈写入新 checkpoint 后返回候选结果 |
+| 验证者 | `submit_chain(..., inject_parent_result=True)` 子任务 | 从 `data["__parent_result__"]` 读取候选；步骤 `max_retries` 只覆盖验证调用本身，不消耗生产者重试 |
+| 验证临时故障 | `report_failure("verifier_unavailable", "429", retryable=True)` | 走既有 `max_retries` / 退避链路，保留 `BUSINESS_FAILURE` 与 `failure_reason`；429/5xx 不触发反思回退 |
+| 验证质量拒绝 | `raise NonRetryableError("rubric rejected: ...")` | 零重试、零死信，`error_info.code="NON_RETRYABLE_ERROR"`；宿主据此进入反思分支 |
+| 反思回退 | `pool.rollback_checkpoint(producer_id, reason=feedback)` | 终态生产者回到最新 checkpoint 并重跑；原因写入 `data["__checkpoint_rollback__"]` 与 `task.retry`，下一次保存版本为回退头 +1 |
+| 宿主循环 | `pool.pause()` → 回退 + 追加验证子任务 → `pool.resume()` | 暂停出队可避免生产者跑完后再挂子任务的竞态；追加子任务用 `submit_chain(..., parent_task_id=producer_id, inject_parent_result=True)` 等待父成功释放 |
+
+### 16.2 装饰器骨架
+
+```python
+def with_verifier(pool, *, verifier_role="verify", max_rounds=3, timeout=10.0):
+    def decorator(producer):
+        @functools.wraps(producer)
+        async def handler(data):
+            return await producer(data)  # worker 仍按原 handler 执行
+
+        def run_job(data):
+            producer_id, verifier_id = pool.submit_chain(
+                [
+                    {"data": {"role": "produce", **data}, "max_retries": 0},
+                    {"data": {"role": verifier_role}, "max_retries": 1, "retry_delay": 0.01},
+                ],
+                inject_parent_result=True,
+            )
+            for _ in range(max_rounds):
+                try:
+                    verdict = pool.wait_for_result(verifier_id, timeout=timeout)
+                    return {"accepted": True, "verdict": verdict, "producer_id": producer_id}
+                except Exception:
+                    view = pool.get_result(verifier_id)
+                    if view["error_info"]["code"] != "NON_RETRYABLE_ERROR":
+                        raise
+                    feedback = view["error"]
+                    pool.pause()
+                    try:
+                        pool.rollback_checkpoint(producer_id, reason=feedback)
+                        verifier_id = pool.submit_chain(
+                            [{"data": {"role": verifier_role}, "max_retries": 1, "retry_delay": 0.01}],
+                            parent_task_id=producer_id,
+                            inject_parent_result=True,
+                        )[0]
+                    finally:
+                        pool.resume()
+            return {"accepted": False, "producer_id": producer_id}
+
+        handler.run_job = run_job
+        return handler
+    return decorator
+```
+
+### 16.3 运行与验收要点
+
+```bash
+python examples/40_verify_reflect_recipe.py
+```
+
+- 示例输出验证：首轮验证先触发一次可重试 429（`retry_count=1`）再以 `NON_RETRYABLE_ERROR`
+  拒绝；两轮质量拒绝各触发一次 `rollback_checkpoint`（`task.retry` 携带
+  `checkpoint_version` / `rollback_reason`）；第三轮通过，生产者 checkpoint 历史保留
+  `[1, 2, 3]` 且 `v2` / `v3` 分别带上一轮反馈。
+- 预算与上限：验证子任务步骤可传 `max_cost` / `max_tokens`，链级预算继承仍属 P2；`max_rounds`
+  由宿主控制，耗尽返回 `accepted=False`，不无限循环；生产任务成本不因回退清零。
+- 边界：`@with_verifier` 只是宿主侧组合示例，不进入核心 API；verify 提示词、rubric 与反思
+  策略属于智能体/宿主；跨任务并发编排与多父 fan-in 仍归 2.0 / NeoFlow。
+- 注意：测试中验证者作为 `submit_chain` 子任务并注入 `__parent_result__`；若用独立新任务而非
+  链，需要自行把候选结果放入子任务 `data`，不要依赖自动注入。
+
+> 对齐 v1.13 C4：示例同样只使用公开 API、在 `main()` 内自断言，并由
+> `tests/unit/test_agent_practice_examples.py` 自动实跑；不新增核心字段、事件或错误码。

@@ -59,7 +59,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已发布（2026-12-18），见 v1.12 计划 |
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
-| v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 规划中，见 [evolution-roadmap.md](./evolution-roadmap.md) |
+| v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 已发布（2026-12-27），见 [evolution-roadmap.md](./evolution-roadmap.md) |
 | v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 后移                     |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
@@ -78,8 +78,8 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 **目标**：在不引入任何控制面前提下，把本地执行能力补全到可直接支撑生产任务的程度。
 
 > **实现依据**：本节范围已由 [neotask-v1.1.0-design.md](./neotask-v1.1.0-design.md) 定稿细化，
-> 其中第 5 项 Blackboard 收缩为仅 Memory 后端，第 7 项外部 task_id 在 1.0.x 已基本落地、本版本
-> 仅补 `task_exists()` 的重复提交校验。与本文档冲突处以设计文档为准。
+> 其中第 5 项 Blackboard 在 v1.1 收缩为仅 Memory 后端（v1.14 起已端口化并支持 Memory / SQLite / Redis 三后端），
+> 第 7 项外部 task_id 在 1.0.x 已基本落地、本版本仅补 `task_exists()` 的重复提交校验。与本文档冲突处以设计文档为准。
 
 ### P0 功能项
 
@@ -115,11 +115,15 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 - `task.failed` 事件携带 `reason` 字段，区别于系统异常。
 - 收尾语义与持久化细节见设计文档决策 2；用法见 `examples/17_business_failure.py`。
 
-#### 5. 本地上下文读写原语（Blackboard，已交付）
-- `context_set(key, value, ttl=...)` / `context_get(key)` / `context_delete(key)`。
-- 仅实现 Memory 后端（进程内 dict + 惰性 TTL 清理）；SQLite / Redis 调用时抛
-  `UnsupportedFeatureError`，不静默降级。
-- 仅在单进程内生效，**不承担跨服务数据传递职责**；用法见 `examples/21_blackboard.py`。
+#### 5. 共享上下文读写原语（Blackboard，已交付；v1.14 三后端化）
+- `context_set(key, value, ttl=..., scope=...)` / `context_get(key, scope=...)` / `context_delete(key, scope=...)`（含 `_async` 变体）。
+- v1.1 仅实现 Memory 后端；v1.14 起统一为 `BlackboardStore` 端口，Memory / SQLite / Redis 三后端可用，并支持
+  `TaskPool` / `TaskScheduler` 的 `blackboard_store=` 注入。
+- 命名空间通过 `scope` 隔离（如 `task:<id>` / `group:<g>` / `session:<s>`，`None` 为全局）；支持可选 TTL 与全局条目上限
+  `blackboard_max_entries`（按最近访问 LRU 淘汰）。外部后端只支持 JSON 可序列化值，并发写同一键以最后一次写入为准。
+- Memory 后端保持进程内 dict + 惰性 TTL 清理与同步调用兼容；SQLite / Redis 后端可跨进程共享，SQLite 随基础包提供，
+  Redis 需 `neotask[memory-redis]`（`neotask[memory-sqlite]` 为别名）。
+- Blackboard 仍是本地 SDK 共享上下文，**不承担跨服务契约数据传递职责**；用法见 `examples/21_blackboard.py`。
 
 #### 6. 事件类型补全（已交付）
 - 已有：`task.created` / `task.started` / `task.completed` / `task.failed` /
@@ -138,7 +142,7 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 ### 验收标准
 
-- Memory / SQLite / Redis 后端下所有功能可用（Blackboard 仅 Memory），每项配示例与测试，
+- Memory / SQLite / Redis 后端下所有功能可用（Blackboard 自 v1.14 起三后端统一），每项配示例与测试，
   新增模块行覆盖率 ≥80%。
 - 线协议与契约文档一致，不出现文档未覆盖的公开字段。
 
@@ -999,23 +1003,23 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 - **延后项**：跨进程共享速率限制（单节点边界之外，归 2.0 / 伴随包评估）、SQLite C4b 写批处理
   （另立计划）、多父 fan-in / DAG（2.0 / NeoFlow）；强制中断、产物存储与 LLM 网关不在 v1.13 范围。
 
-## 七点六之五、v1.14.0 — 1.x 本地数字员工底座（规划中）
+## 七点六之五、v1.14.0 — 1.x 本地数字员工底座（已发布 2026-12-27）
 
 > 完整规划与判定标准见 [evolution-roadmap.md](./evolution-roadmap.md)。
 > 定位：在 1.x 独立 SDK 范围内补本地数字员工能力；不依赖 NeoFlow / `neotask.flow` / `PAUSED`，不扩张单节点边界，线协议只做可选增量。
 
 **P0**
 
-- **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。
-- **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。
-- **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。
+- **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。（端口与三后端已实现，随 v1.14.0 发布）
+- **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。（已实现三后端与迁移，随 v1.14.0 发布）
+- **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。（已实现：`StorageConfig` / `TaskPoolConfig` / `SchedulerConfig` / `EngineConfig` 可选 `sqlite_group_commit`，默认关闭；批次失败整批回滚并按序逐条重放；交错 A/B 基准 300 任务/16 workers/8 并发提交/1ms 窗口吞吐 +41.0%、p95 -80.8ms，单测 22 项通过，详见 [sqlite-group-commit 报告](./neotask-v1.14-sqlite-group-commit.md)，随 v1.14.0 发布）
 
 **P1**
 
-- **Evals 写读链路**：`report_evaluation()` / `get_evaluation_summary()`、可选 evaluation 字段与事件透传、`explain_task` 展示；不解释分数、不参与调度。
-- **只读 Analytics**：extras `neotask[analytics]` 消费 Durable Events / Outbox，按 task_type / session / group 聚合成功率、重试率、token 成本。
-- **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。
-- **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。
+- **Evals 写读链路**：`report_evaluation()` / `get_evaluation_summary()`、可选 evaluation 字段与事件透传、`explain_task` 展示；不解释分数、不参与调度。（已实现：Task/结果视图/explain 可选 `evaluation`、`task.evaluation_reported` 事件、Pool/Scheduler 上报与汇总 API、Memory/SQLite/Redis 持久化与旧 SQLite 补列；单测 17 项通过，随 v1.14.0 发布）
+- **只读 Analytics**：extras `neotask[analytics]` 消费 Durable Events / Outbox，按 task_type / session / group 聚合成功率、重试率、token 成本。（已实现：`neotask.contrib.analytics.build_quality_report` + `neotask analytics` CLI（无新增依赖），只读消费持久化事件，按 task_type/session/group 输出成功率、重试率、token 成本与 `cold_start` 冷启动标记（默认 20 样本）；`task.cost_reported` 自 v1.14 起随成本写入同事务持久化；新增 17 项单测通过，随 v1.14.0 发布）
+- **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。（已实现：`docs/agent-embedding.md` §16 + `examples/40_verify_reflect_recipe.py`，组合 `submit_chain`、checkpoint 历史与 `rollback_checkpoint(reason=...)`、`NonRetryableError` 质量拒绝与 `report_failure(retryable=True)` 验证临时故障；示例断言纳入 `test_agent_practice_examples.py`，随 v1.14.0 发布）
+- **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。（已实现：`load_checkpoint(version=...)`（Pool/Scheduler/执行器上下文）、`list_checkpoints()` 升序摘要、`rollback_checkpoint(version, reason, delay)` 截断高版本并带原因回退重跑，`task.retry` 可选携带回退字段；三后端 `list_records` / `truncate` 与 SQLite 重启持久化覆盖；新增 11 项单测通过，随 v1.14.0 发布）
 
 **P2（按需）**：向量记忆 extras（`neotask[vector-pg]`）、HITL 等待元数据（`waiting_reason` / `prompt`）、agent 身份元数据（`agent_id` / `agent_version`）、链级 / Session 预算继承、MCP 适配 extras（`neotask[mcp]`，另议）。
 
@@ -1213,9 +1217,10 @@ HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端�
 ## 九、文档同步要求
 
 - 线协议变更先改 [neotask-execution-contract.md](./neotask-execution-contract.md)，再改实现。
-- 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.13.0 已发布；v1.12 为生产预设、
-  事件驱动等待与扩展配方，已发布（2026-12-18）；v1.13 为流式回收（C1）/预算护栏（C2）/重试分类（C3）/
-  智能体实践（C4），已发布（2026-12-20）；v2.0 为
+- 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.14.0 已发布（2026-12-27）；
+  v1.12 为生产预设、事件驱动等待与扩展配方，已发布（2026-12-18）；v1.13 为流式回收（C1）/
+  预算护栏（C2）/重试分类（C3）/智能体实践（C4），已发布（2026-12-20）；v1.14 为 Blackboard 三后端 /
+  Session / Evals / Analytics / Checkpoint 回退 / SQLite 组提交；v2.0 为
   NeoFlow 执行面接入；沙箱为可选伴随组件 `neotask-sandbox`，独立版本）。
 - 每个发布版本同步 `examples/readme.txt` 索引与 CHANGELOG（由 release-please 生成）。
 

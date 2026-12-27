@@ -101,6 +101,8 @@ def build_task_explanation(
     }
     if has_budget:
         result["budget"] = budget
+    if task.evaluation:
+        result["evaluation"] = dict(task.evaluation)
     return result
 
 

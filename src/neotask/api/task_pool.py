@@ -67,6 +67,7 @@ from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.lock.factory import LockFactory
 from neotask.models.config import LockConfig, StorageConfig, StorageType, TaskPoolConfig
+from neotask.models.evaluation import normalize_evaluation
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
@@ -80,8 +81,8 @@ from neotask.monitor.metrics import MetricsCollector
 from neotask.monitor.reporter import ConsoleReporter, ReporterManager
 from neotask.queue.dead_letter import DeadLetterEntry, DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
+from neotask.storage.base import BlackboardStore
 from neotask.storage.factory import StorageFactory
-from neotask.storage.memory import MemoryContextStore
 from neotask.worker.pool import WorkerPool
 from neotask.worker.reclaimer import ReclaimerConfig, TaskReclaimer
 from neotask.worker.supervisor import WorkerSupervisor
@@ -264,6 +265,8 @@ class TaskPool:
             executor: Union[TaskExecutor, Callable, None] = None,
             config: Optional[TaskPoolConfig] = None,
             checkpoint_repo=None,
+            *,
+            blackboard_store: Optional[BlackboardStore] = None,
     ):
         """初始化任务池
 
@@ -272,6 +275,8 @@ class TaskPool:
             config: 任务池配置
             checkpoint_repo: 可选的 checkpoint 仓储；未传且
                 ``config.enable_checkpoint`` 为 True 时按存储类型自动创建
+            blackboard_store: 可选的 Blackboard 存储；未传时按存储类型自动创建
+                （Memory / SQLite / Redis 三后端统一）
         """
         self._config = config or TaskPoolConfig()
 
@@ -304,10 +309,13 @@ class TaskPool:
         # 周期清理累计删除的事件数（监控快照用）
         self._event_pruned_total = 0
 
-        # Blackboard 仅支持内存后端
-        self._context_store = (
-            MemoryContextStore() if self._config.storage_type == StorageType.MEMORY else None
-        )
+        # Blackboard：三后端统一端口，支持外部注入（v1.14）
+        self._context_store: Optional[BlackboardStore] = blackboard_store
+        if self._context_store is None:
+            self._context_store = StorageFactory.create_blackboard_store(
+                self._storage_config,
+                max_entries=self._config.blackboard_max_entries,
+            )
 
         # 初始化锁管理器
         self._lock_manager = self._init_lock()
@@ -586,6 +594,9 @@ class TaskPool:
             storage_config = StorageConfig.sqlite(
                 self._config.sqlite_path,
                 persist_queue=self._config.persist_queue,
+                group_commit=self._config.sqlite_group_commit,
+                group_commit_max_batch=self._config.sqlite_group_commit_max_batch,
+                group_commit_window_ms=self._config.sqlite_group_commit_window_ms,
             )
         elif self._config.storage_type == StorageType.REDIS:
             storage_config = StorageConfig.redis(
@@ -828,6 +839,10 @@ class TaskPool:
                     self._checkpoint_repo, "ensure_ready"
                 ):
                     await self._checkpoint_repo.ensure_ready()
+                if self._context_store is not None and hasattr(
+                    self._context_store, "ensure_ready"
+                ):
+                    await self._context_store.ensure_ready()
                 if self._event_repo is not None and hasattr(
                     self._event_repo, "ensure_ready"
                 ):
@@ -1071,6 +1086,8 @@ class TaskPool:
                 repos.append(self._checkpoint_repo)
             if self._event_repo is not None:
                 repos.append(self._event_repo)
+            if self._context_store is not None:
+                repos.append(self._context_store)
             for repo in repos:
                 try:
                     await repo.close()
@@ -1201,6 +1218,7 @@ class TaskPool:
             group: Optional[str] = None,
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
+            session_id: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1222,7 +1240,8 @@ class TaskPool:
 
         v1.7 新增 ``task_type`` / ``batch_id`` / ``tags`` / ``metadata``
         （结构化字段）、``max_retries`` / ``retry_delay``（单任务重试覆盖）
-        与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）。
+        与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）；v1.14 新增
+        ``session_id``（按会话查询与成本聚合）。
         v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
         v1.11 新增 ``parent_trigger`` / ``depends_on``：``depends_on=parent_id``
         等价于 ``parent_task_id=parent_id, parent_trigger="success"``，
@@ -1243,6 +1262,7 @@ class TaskPool:
                 group=group,
                 task_type=task_type,
                 batch_id=batch_id,
+                session_id=session_id,
                 tags=tags,
                 metadata=metadata,
                 max_retries=max_retries,
@@ -1275,6 +1295,7 @@ class TaskPool:
             group: Optional[str] = None,
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
+            session_id: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1304,6 +1325,7 @@ class TaskPool:
             group=group,
             task_type=task_type,
             batch_id=batch_id,
+            session_id=session_id,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -1332,6 +1354,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            session_id: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1353,6 +1376,7 @@ class TaskPool:
             self._dispatcher.dispatch_many(
                 tasks, priority, ttl, group,
                 max_cost=max_cost, max_tokens=max_tokens,
+                session_id=session_id,
             )
         )
 
@@ -1365,6 +1389,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            session_id: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1373,12 +1398,13 @@ class TaskPool:
         return await self._dispatcher.dispatch_many(
             tasks, priority, ttl, group,
             max_cost=max_cost, max_tokens=max_tokens,
+            session_id=session_id,
         )
 
     _CHAIN_STEP_FIELDS = (
         "data", "priority", "ttl", "max_retries", "retry_delay",
         "retry_policy", "tags", "metadata", "executor_options",
-        "max_cost", "max_tokens",
+        "max_cost", "max_tokens", "session_id",
     )
 
     def submit_chain(
@@ -1393,6 +1419,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            session_id: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（同步）
 
@@ -1414,6 +1441,7 @@ class TaskPool:
                 group=resolved_group,
                 max_cost=max_cost,
                 max_tokens=max_tokens,
+                session_id=session_id,
             )
         )
 
@@ -1429,6 +1457,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            session_id: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（异步）；参数语义同 :meth:`submit_chain`。"""
         resolved_group = resolve_group_alias(group, rate_limit_key)
@@ -1488,6 +1517,7 @@ class TaskPool:
                 "executor_options": step.get("executor_options"),
                 "max_cost": step.get("max_cost", max_cost),
                 "max_tokens": step.get("max_tokens", max_tokens),
+                "session_id": step.get("session_id", session_id),
                 "group": resolved_group,
             }
             if previous is not None:
@@ -1531,6 +1561,7 @@ class TaskPool:
             group: Optional[str] = None,
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
+            session_id: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1554,7 +1585,8 @@ class TaskPool:
         return self._run_coroutine(
             self.create_pending_task_async(
                 data, task_id, priority, ttl, resume_from_checkpoint, group,
-                task_type=task_type, batch_id=batch_id, tags=tags,
+                task_type=task_type, batch_id=batch_id, session_id=session_id,
+                tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
                 parent_task_id=parent_task_id,
@@ -1576,6 +1608,7 @@ class TaskPool:
             group: Optional[str] = None,
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
+            session_id: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1603,6 +1636,7 @@ class TaskPool:
         fields = normalize_submission_fields(
             task_type=task_type,
             batch_id=batch_id,
+            session_id=session_id,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -1704,6 +1738,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            session_id: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（同步）
 
@@ -1720,6 +1755,7 @@ class TaskPool:
                 tasks, priority=priority, ttl=ttl,
                 partial_on_error=partial_on_error, group=group,
                 max_cost=max_cost, max_tokens=max_tokens,
+                session_id=session_id,
             )
         )
 
@@ -1733,6 +1769,7 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            session_id: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（异步，默认全有或全无）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1742,6 +1779,7 @@ class TaskPool:
             tasks, priority=priority, ttl=ttl,
             partial_on_error=partial_on_error, group=group,
             max_cost=max_cost, max_tokens=max_tokens,
+            session_id=session_id,
         )
 
     # ========== 任务等待 API ==========
@@ -2221,23 +2259,30 @@ class TaskPool:
             self,
             status: Optional[Union[TaskStatus, str]] = None,
             limit: int = 100,
-            offset: int = 0
+            offset: int = 0,
+            *,
+            session_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（同步）
 
         ``status`` 可传 ``TaskStatus`` 或小写状态名；不传时按状态轮询取样。
+        ``session_id``（v1.14）非空时仅返回该会话任务。
         ``waiting`` 任务可借此查询（例如 Web UI 展示等待中的任务）。
 
         Raises:
             ValueError: ``status`` 不是合法状态名
         """
-        return self._run_coroutine(self.list_tasks_async(status, limit, offset))
+        return self._run_coroutine(
+            self.list_tasks_async(status, limit, offset, session_id=session_id)
+        )
 
     async def list_tasks_async(
             self,
             status: Optional[Union[TaskStatus, str]] = None,
             limit: int = 100,
-            offset: int = 0
+            offset: int = 0,
+            *,
+            session_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（异步）
 
@@ -2246,7 +2291,18 @@ class TaskPool:
         """
         if isinstance(status, str):
             status = TaskStatus(status)
-        tasks = await self._lifecycle.list_tasks(status, limit, offset)
+        if limit <= 0:
+            return []
+        if session_id is None:
+            tasks = await self._lifecycle.list_tasks(status, limit, offset)
+        else:
+            query = TaskQuery(
+                session_id=session_id,
+                status=[status] if status is not None else None,
+            )
+            tasks = await self._lifecycle.query_tasks(
+                query, normalize_limit(limit), normalize_offset(offset)
+            )
         return [task.to_dict() for task in tasks]
 
     # ========== 结构化查询 / 清理（v1.7） ==========
@@ -2599,27 +2655,113 @@ class TaskPool:
         return await self._lifecycle.apply_cost(task_id, cost)
 
     def get_cost_summary(
-            self, task_ids: Optional[List[str]] = None
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """聚合任务成本（同步）
 
         Args:
             task_ids: 需要聚合的任务列表；为 None 时聚合全部任务
+            session_id: v1.14 可选会话过滤；与 ``task_ids`` 同时给出取交集
 
         Returns:
             ``{task_count, tasks_with_cost, tokens_in, tokens_out, api_calls,
             estimated_cost, currency}``；币种混用时 ``currency`` 为 ``MIXED``。
         """
         summary: Dict[str, Any] = self._run_coroutine(
-            self.get_cost_summary_async(task_ids)
+            self.get_cost_summary_async(task_ids, session_id=session_id)
         )
         return dict(summary)
 
     async def get_cost_summary_async(
-            self, task_ids: Optional[List[str]] = None
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """聚合任务成本（异步）"""
-        summary: Dict[str, Any] = await self._task_repo.cost_summary(task_ids)
+        summary: Dict[str, Any] = await self._task_repo.cost_summary(
+            task_ids, session_id=session_id
+        )
+        return summary
+
+    # ========== 评估上报与聚合 API（v1.14 Evals） ==========
+
+    def report_evaluation(
+            self,
+            task_id: str,
+            score: float,
+            labels: Optional[Iterable[str]] = None,
+            evaluator: Optional[str] = "",
+    ) -> bool:
+        """写入任务评估结果并发布 ``task.evaluation_reported``（同步）
+
+        与 :meth:`report_cost` 对称：适用于进程执行器父进程或外部评估器，
+        执行体内可直接 ``await pool.report_evaluation_async(...)``。多次上报
+        以最新一次覆盖；终态任务同样接受上报；不参与调度/重试/预算判定。
+
+        Args:
+            task_id: 任务ID
+            score: 有限数字分数（不解释范围）
+            labels: 标签序列（≤16 个、单个 ≤64 字符，去重保留首次顺序）
+            evaluator: 评估器标识（≤128 字符，可为空串）
+
+        Returns:
+            任务存在且写入成功返回 True
+        """
+        self._ensure_running()
+        return bool(self._run_coroutine(
+            self.report_evaluation_async(
+                task_id, score, labels=labels, evaluator=evaluator
+            )
+        ))
+
+    async def report_evaluation_async(
+            self,
+            task_id: str,
+            score: float,
+            labels: Optional[Iterable[str]] = None,
+            evaluator: Optional[str] = "",
+    ) -> bool:
+        """写入任务评估结果并发布 ``task.evaluation_reported``（异步）"""
+        evaluation = normalize_evaluation(
+            score, labels=labels, evaluator=evaluator
+        )
+        return await self._lifecycle.apply_evaluation(task_id, evaluation)
+
+    def get_evaluation_summary(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果（同步）
+
+        Args:
+            task_ids: 需要聚合的任务列表；为 None 时聚合全部任务
+            session_id: v1.14 可选会话过滤；与 ``task_ids`` 同时给出取交集
+
+        Returns:
+            ``{task_count, evaluated_count, average_score, min_score, max_score,
+            label_counts, evaluator_counts}``；无评估任务时分数为 None。
+        """
+        summary = self._run_coroutine(
+            self.get_evaluation_summary_async(task_ids, session_id=session_id)
+        )
+        return dict(summary)
+
+    async def get_evaluation_summary_async(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果（异步）"""
+        summary: Dict[str, Any] = await self._task_repo.evaluation_summary(
+            task_ids, session_id=session_id
+        )
         return summary
 
     # ========== Checkpoint API ==========
@@ -2643,23 +2785,78 @@ class TaskPool:
         """显式保存任务的中间状态（异步）"""
         return await self._lifecycle.save_checkpoint(task_id, state)
 
-    def load_checkpoint(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint（同步）"""
+    def load_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """读取任务 checkpoint（同步）；``version`` 为 None 时读取最新版"""
         self._ensure_running()
         checkpoint: Optional[Dict[str, Any]] = self._run_coroutine(
-            self.load_checkpoint_async(task_id)
+            self.load_checkpoint_async(task_id, version)
         )
         return checkpoint
 
     async def load_checkpoint_async(
-            self, task_id: str
+            self,
+            task_id: str,
+            version: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint（异步）"""
-        return await self._lifecycle.load_checkpoint(task_id)
+        """读取任务 checkpoint（异步）；``version`` 为 None 时读取最新版"""
+        return await self._lifecycle.load_checkpoint(task_id, version)
+
+    def list_checkpoints(self, task_id: str) -> List[Dict[str, Any]]:
+        """列出任务 checkpoint 历史摘要（同步，按版本号升序）"""
+        self._ensure_running()
+        checkpoints: List[Dict[str, Any]] = self._run_coroutine(
+            self.list_checkpoints_async(task_id)
+        )
+        return checkpoints
+
+    async def list_checkpoints_async(
+            self, task_id: str
+    ) -> List[Dict[str, Any]]:
+        """列出任务 checkpoint 历史摘要（异步，按版本号升序）"""
+        return await self._lifecycle.list_checkpoints(task_id)
+
+    def rollback_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+            reason: Optional[str] = None,
+            delay: float = 0,
+    ) -> bool:
+        """回退终态任务到指定 checkpoint 版本并重新入队（同步）
+
+        目标版本（None 为最新）成为新的最新 checkpoint；高版本被截断，
+        状态注入 ``task.data["__checkpoint__"]``，回退原因记录在
+        ``task.data["__checkpoint_rollback__"]``。
+        """
+        self._ensure_running()
+        return bool(
+            self._run_coroutine(
+                self.rollback_checkpoint_async(task_id, version, reason, delay)
+            )
+        )
+
+    async def rollback_checkpoint_async(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+            reason: Optional[str] = None,
+            delay: float = 0,
+    ) -> bool:
+        """回退终态任务到指定 checkpoint 版本并重新入队（异步）"""
+        return await self._dispatcher.redispatch(
+            task_id,
+            delay,
+            checkpoint_version=version,
+            rollback_reason="" if reason is None else reason,
+        )
 
     # ========== Blackboard（本地上下文）API ==========
 
-    def _require_context_store(self) -> MemoryContextStore:
+    def _require_context_store(self) -> BlackboardStore:
         if self._context_store is None:
             raise UnsupportedFeatureError(
                 "blackboard", str(self._config.storage_type)
@@ -2667,41 +2864,75 @@ class TaskPool:
         return self._context_store
 
     def context_set(
-            self, key: str, value: Any, ttl: Optional[float] = None
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
     ) -> None:
-        """写入进程内共享上下文（同步，仅 Memory 后端）
+        """写入共享上下文（同步）
 
         Args:
             key: 上下文键
-            value: 任意可深拷贝的值
+            value: 值（Memory 支持任意可深拷贝值，SQLite/Redis 要求 JSON 可序列化）
             ttl: 过期时间（秒）；None 表示不过期
+            scope: 命名空间（如 ``task:123`` / ``group:g1`` / ``session:s1``）；
+                None 表示默认全局命名空间
 
         Raises:
-            UnsupportedFeatureError: 存储后端不是 Memory
+            RuntimeError: 在任务池事件循环线程内调用非 Memory 后端的同步 API，
+                或任务池正在关闭 / 启动失败
         """
-        self._require_context_store().set(key, value, ttl)
+        store = self._require_context_store()
+        if store.supports_sync:
+            cast(Any, store).set_sync(key, value, ttl, scope=scope)
+            return
+        self._ensure_running()
+        self._run_coroutine(store.set(key, value, ttl, scope=scope))
 
     async def context_set_async(
-            self, key: str, value: Any, ttl: Optional[float] = None
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
     ) -> None:
-        """写入进程内共享上下文（异步，仅 Memory 后端）"""
-        self._require_context_store().set(key, value, ttl)
+        """写入共享上下文（异步）"""
+        await self._require_context_store().set(key, value, ttl, scope=scope)
 
-    def context_get(self, key: str) -> Optional[Any]:
-        """读取进程内共享上下文（同步，仅 Memory 后端）"""
-        return self._require_context_store().get(key)
+    def context_get(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> Optional[Any]:
+        """读取共享上下文（同步）"""
+        store = self._require_context_store()
+        if store.supports_sync:
+            return cast(Any, store).get_sync(key, scope=scope)
+        self._ensure_running()
+        return self._run_coroutine(store.get(key, scope=scope))
 
-    async def context_get_async(self, key: str) -> Optional[Any]:
-        """读取进程内共享上下文（异步，仅 Memory 后端）"""
-        return self._require_context_store().get(key)
+    async def context_get_async(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> Optional[Any]:
+        """读取共享上下文（异步）"""
+        return await self._require_context_store().get(key, scope=scope)
 
-    def context_delete(self, key: str) -> bool:
-        """删除进程内共享上下文（同步，仅 Memory 后端）"""
-        return self._require_context_store().delete(key)
+    def context_delete(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> bool:
+        """删除共享上下文（同步）"""
+        store = self._require_context_store()
+        if store.supports_sync:
+            return cast(bool, cast(Any, store).delete_sync(key, scope=scope))
+        self._ensure_running()
+        return cast(bool, self._run_coroutine(store.delete(key, scope=scope)))
 
-    async def context_delete_async(self, key: str) -> bool:
-        """删除进程内共享上下文（异步，仅 Memory 后端）"""
-        return self._require_context_store().delete(key)
+    async def context_delete_async(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> bool:
+        """删除共享上下文（异步）"""
+        return await self._require_context_store().delete(key, scope=scope)
 
     # ========== 终态清理 API ==========
 
@@ -3008,7 +3239,7 @@ class TaskPool:
         context_key_count: Optional[int] = None
         if self._context_store is not None:
             try:
-                context_key_count = self._context_store.count()
+                context_key_count = await self._context_store.count()
             except Exception as e:
                 debug(f"Metrics: context store count unavailable: {e}")
 

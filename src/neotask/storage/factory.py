@@ -19,24 +19,28 @@ from neotask.models.config import (
     coerce_event_store,
 )
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRepository,
     EventRepository,
     TaskRepository,
     QueueRepository,
 )
 from neotask.storage.memory import (
+    MemoryBlackboardStore,
     MemoryCheckpointRepository,
     MemoryEventRepository,
     MemoryTaskRepository,
     MemoryQueueRepository,
 )
 from neotask.storage.redis import (
+    RedisBlackboardStore,
     RedisCheckpointRepository,
     RedisEventRepository,
     RedisTaskRepository,
     RedisQueueRepository,
 )
 from neotask.storage.sqlite import (
+    SQLiteBlackboardStore,
     SQLiteCheckpointRepository,
     SQLiteEventRepository,
     SQLiteTaskRepository,
@@ -140,7 +144,13 @@ class StorageFactory:
 
         elif storage_type == StorageType.SQLITE:
             pragmas = _sqlite_pragmas(config)
-            task_repo = SQLiteTaskRepository(config.sqlite_path, pragmas=pragmas)
+            task_repo = SQLiteTaskRepository(
+                config.sqlite_path,
+                pragmas=pragmas,
+                group_commit=config.sqlite_group_commit,
+                group_commit_max_batch=config.sqlite_group_commit_max_batch,
+                group_commit_window_ms=config.sqlite_group_commit_window_ms,
+            )
             queue_repo: QueueRepository
             if config.persist_queue:
                 queue_repo = SQLiteQueueRepository(config.sqlite_path, pragmas=pragmas)
@@ -269,6 +279,49 @@ class StorageFactory:
             )
 
         raise UnsupportedFeatureError("event store", str(storage_type))
+
+    @staticmethod
+    def create_blackboard_store(
+            config: StorageConfig,
+            *,
+            max_entries: Optional[int] = None,
+            connection: Optional[Any] = None,
+    ) -> BlackboardStore:
+        """创建 Blackboard 共享上下文存储（v1.14 三后端统一端口）。
+
+        Args:
+            config: 存储配置
+            max_entries: 全局条目上限（LRU 淘汰）；None 表示不限制
+            connection: SQLite 专用，测试注入共享连接。调用方须保证本存储
+                先于该连接关闭；默认路径自行取共享连接并按引用计数释放。
+
+        Raises:
+            UnsupportedFeatureError: 后端未注册 Blackboard 存储
+        """
+        storage_type = config.type
+
+        if storage_type == StorageType.MEMORY:
+            return MemoryBlackboardStore(max_entries=max_entries)
+
+        if storage_type == StorageType.SQLITE:
+            pragmas = _sqlite_pragmas(config)
+            return SQLiteBlackboardStore(
+                config.sqlite_path,
+                pragmas=pragmas,
+                max_entries=max_entries,
+                connection=connection,
+            )
+
+        if storage_type == StorageType.REDIS:
+            if not config.redis_url:
+                raise ValueError("Redis URL is required for redis storage")
+            return RedisBlackboardStore(
+                config.redis_url,
+                config.redis_max_connections,
+                max_entries=max_entries,
+            )
+
+        raise UnsupportedFeatureError("blackboard", str(storage_type))
 
 
 class RepositoryFactory:

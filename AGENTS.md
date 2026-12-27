@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project overview
 
-NeoTask is a pure-Python async task queue (v1.13.0 released 2026-12-20, including streaming results, budget guard, retry classification and agent practices/examples; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
+NeoTask is a pure-Python async task queue (v1.14.0 released 2026-12-27, including Blackboard backends, session dimension, evals, checkpoint history/rollback, read-only analytics, SQLite group commit and agent practices/examples; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
 
 **Package layout**: `src/neotask/` (install with `pip install -e .`).
 

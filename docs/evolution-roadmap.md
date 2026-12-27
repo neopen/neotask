@@ -1,6 +1,6 @@
 # NeoTask 演进路线：1.x 本地能力与 2.x 执行面接入
 
-> **基线（2026-12-27）**：NeoTask `1.14.0`（`main`，已发布；`releases/release_1.x` 维护线待同步）、`2.0.0rc1`（`releases/release_2.x`）、HelpenX Shared Contracts `0.4.0`、NeoFlow `v0.3.1`
+> **基线（2026-12-27）**：NeoTask `1.14.0`（`main` 已发布；`releases/release_1.x` 已同步）、`2.0.0rc1`（`releases/release_2.x`）、HelpenX Shared Contracts `0.4.0`、NeoFlow `v0.3.1`
 > **关联文档**：[版本演进规划](./neotask-roadmap.md)、[执行契约](./neotask-execution-contract.md)、[沙箱实施计划](./neotask-sandbox-plan.md)、NeoFlow 演进路线（`neoflow/docs/evolution-roadmap.md`）、数字员工能力分析（helpenx 仓库 `NeoFlow与NeoTask数字员工能力嵌入路线图.md`）
 > **定位**：规划文档，不改变已发布版本号；契约字段名均为示意，跨面字段须先走 contracts 仓库评审。
 
@@ -24,14 +24,14 @@
 
 | 线 | 定位 | 当前 | 新功能 |
 |---|---|---|---|
-| 1.x（`main` → `release_1.x`） | 独立本地执行 SDK | 1.14.0（`main`，已发布）/ 维护线待同步 | 经产品决定**开放 v1.14 新功能 minor**；v1.14 已发布，补丁线同步到 1.14.x；后续 minor 需先调整 `always-bump-patch` |
+| 1.x（`main` → `release_1.x`） | 独立本地执行 SDK | 1.14.0（`main` + 维护线） | 经产品决定**开放 v1.14 新功能 minor**；v1.14 已发布，补丁线同步到 1.14.x；后续 minor 需先调整 `always-bump-patch` |
 | 2.x（`releases/release_2.x`） | 1.x + 可选 `neotask[flow]` + `PAUSED` | 2.0.0rc1 | flow 侧对齐 NeoFlow 窗口（§3）；core 修复与 1.x 保持同步 |
 | `neotask-sandbox` | 可选伴随组件，独立版本线 | 1.0 规划中 | 沙箱资源核心 / 池化（§4） |
 | extras | 协议/存储适配 | 现有 `redis/monitor/ui/metrics/flow` | `memory-*`、`vector-*`、`analytics`、`mcp`（按需立项） |
 
 **v1.14 发布治理**：
 
-- 1.14.0 已从 `main` 出（2026-12-27，tag `v1.14.0`）；回流 `releases/release_1.x` 与 2.x core 同步待完成；后续若再开 1.x minor，需先让 1.x workflow 支持 minor 发布（当前为 `always-bump-patch`）；
+- 1.14.0 已从 `main` 出（2026-12-27，tag `v1.14.0`），并回流 `releases/release_1.x`；2.x core 同步待完成；后续若再开 1.x minor，需先让 1.x workflow 支持 minor 发布（当前为 `always-bump-patch`）；
 - 更新 [CONTRIBUTING.md](../CONTRIBUTING.md)「维护线发布（1.x）」里“避免 feat”的措辞：1.13.x 补丁线不变，1.14 起按 minor 承载新功能；
 - 1.14 与 2.x core 共享同一实现，2.x 合并/继承后不重复造第二套。
 

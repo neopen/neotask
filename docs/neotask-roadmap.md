@@ -59,7 +59,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已发布（2026-12-18），见 v1.12 计划 |
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
-| v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 规划中，见 [evolution-roadmap.md](./evolution-roadmap.md) |
+| v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 已实现（待发布 1.14.0），见 [evolution-roadmap.md](./evolution-roadmap.md) |
 | v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 后移                     |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
@@ -1003,7 +1003,7 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 - **延后项**：跨进程共享速率限制（单节点边界之外，归 2.0 / 伴随包评估）、SQLite C4b 写批处理
   （另立计划）、多父 fan-in / DAG（2.0 / NeoFlow）；强制中断、产物存储与 LLM 网关不在 v1.13 范围。
 
-## 七点六之五、v1.14.0 — 1.x 本地数字员工底座（规划中）
+## 七点六之五、v1.14.0 — 1.x 本地数字员工底座（已实现，待发布）
 
 > 完整规划与判定标准见 [evolution-roadmap.md](./evolution-roadmap.md)。
 > 定位：在 1.x 独立 SDK 范围内补本地数字员工能力；不依赖 NeoFlow / `neotask.flow` / `PAUSED`，不扩张单节点边界，线协议只做可选增量。

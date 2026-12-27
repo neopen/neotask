@@ -320,7 +320,7 @@ timeline
                                   : NonRetryableError & retryable failures
                                   : Agent embedding practices
 
-    section v1.14 (Planned)
+    section v1.14 (Implemented, pending release)
         Local Digital-Employee Base : Blackboard port & Redis / SQLite backends
                                     : Session dimension & aggregation
                                     : Evaluation report & summary

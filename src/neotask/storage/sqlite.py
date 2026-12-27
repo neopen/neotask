@@ -15,7 +15,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
 
 from neotask.common.exceptions import (
     EventCursorExpiredError,
@@ -39,6 +39,7 @@ from neotask.models.idempotency import (
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRecord,
     CheckpointRepository,
     EventRepository,
@@ -46,6 +47,9 @@ from neotask.storage.base import (
     TaskRepository,
     merge_cost_detail,
     new_cost_summary,
+    normalize_blackboard_scope,
+    validate_blackboard_key,
+    validate_blackboard_max_entries,
     waiting_timeout_at,
 )
 from neotask.utils import sqlite_compat
@@ -3215,6 +3219,207 @@ class SQLiteCheckpointRepository(CheckpointRepository):
         finally:
             await cursor.close()
         return int(row[0]) if row else 0
+
+    async def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._initialized = False
+        if conn is not None and self._owns_connection:
+            await sqlite_compat.release_shared_connection(conn)
+
+
+class SQLiteBlackboardStore(BlackboardStore):
+    """SQLite Blackboard 存储（跨进程共享同一数据库文件 + LRU 上限）"""
+
+    def __init__(
+            self,
+            db_path: Optional[str] = None,
+            *,
+            pragmas: Optional[Iterable[str]] = None,
+            max_entries: Optional[int] = None,
+            connection: Optional[Any] = None,
+    ):
+        self.db_path = Path(db_path or "/data/tasks.db")
+        self._pragmas = pragmas
+        self._max_entries = validate_blackboard_max_entries(max_entries)
+        self._conn = connection
+        self._owns_connection = connection is None
+        if self._owns_connection:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialized = False
+
+    async def _ensure_init(self) -> None:
+        if self._initialized:
+            return
+        if self._conn is None:
+            self._conn = sqlite_compat.acquire_shared_connection(
+                self.db_path,
+                pragmas=self._pragmas,
+            )
+        conn = self._conn
+        await self._init_db(conn)
+        if self._conn is conn:
+            self._initialized = True
+
+    async def ensure_ready(self) -> None:
+        """启动期创建 ``blackboard`` 表与索引"""
+        await self._ensure_init()
+
+    async def _init_db(self, conn: Any) -> None:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS blackboard (
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                expires_at REAL,
+                accessed_at REAL NOT NULL,
+                PRIMARY KEY (scope, key)
+            )
+        """)
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_blackboard_expires "
+            "ON blackboard(expires_at) WHERE expires_at IS NOT NULL"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_blackboard_accessed "
+            "ON blackboard(accessed_at)"
+        )
+        await conn.commit()
+
+    @staticmethod
+    async def _purge_expired(conn: Any, now: float) -> None:
+        cursor = await conn.execute(
+            "DELETE FROM blackboard "
+            "WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (now,),
+        )
+        await cursor.close()
+
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        payload = json.dumps(value, ensure_ascii=False)
+        await self._ensure_init()
+        conn: Any = self._conn
+        max_entries = self._max_entries
+
+        async def _tx(db: Any) -> bool:
+            now = time.time()
+            expires_at = now + float(ttl) if ttl is not None else None
+            await self._purge_expired(db, now)
+            cursor = await db.execute(
+                "INSERT INTO blackboard "
+                "(scope, key, value, expires_at, accessed_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(scope, key) DO UPDATE SET "
+                "value = excluded.value, "
+                "expires_at = excluded.expires_at, "
+                "accessed_at = excluded.accessed_at",
+                (scope_text, key, payload, expires_at, now),
+            )
+            await cursor.close()
+            if max_entries is not None:
+                cursor = await db.execute(
+                    "SELECT COUNT(*) FROM blackboard"
+                )
+                row = await cursor.fetchone()
+                await cursor.close()
+                total = int(row[0]) if row else 0
+                overflow = total - max_entries
+                if overflow > 0:
+                    cursor = await db.execute(
+                        "DELETE FROM blackboard WHERE rowid IN ("
+                        "SELECT rowid FROM blackboard "
+                        "ORDER BY accessed_at ASC, rowid ASC LIMIT ?)",
+                        (overflow,),
+                    )
+                    await cursor.close()
+            return True
+
+        return cast(bool, await conn.run_transaction(_tx))
+
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _tx(db: Any) -> Any:
+            now = time.time()
+            cursor = await db.execute(
+                "SELECT value, expires_at FROM blackboard "
+                "WHERE scope = ? AND key = ?",
+                (scope_text, key),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                return None
+            raw_value, expires_at = row
+            if expires_at is not None and float(expires_at) <= now:
+                cursor = await db.execute(
+                    "DELETE FROM blackboard WHERE scope = ? AND key = ?",
+                    (scope_text, key),
+                )
+                await cursor.close()
+                return None
+            cursor = await db.execute(
+                "UPDATE blackboard SET accessed_at = ? "
+                "WHERE scope = ? AND key = ?",
+                (now, scope_text, key),
+            )
+            await cursor.close()
+            return json.loads(raw_value)
+
+        return await conn.run_transaction(_tx)
+
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _tx(db: Any) -> bool:
+            now = time.time()
+            cursor = await db.execute(
+                "SELECT expires_at FROM blackboard "
+                "WHERE scope = ? AND key = ?",
+                (scope_text, key),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                return False
+            expires_at = row[0]
+            alive = expires_at is None or float(expires_at) > now
+            cursor = await db.execute(
+                "DELETE FROM blackboard WHERE scope = ? AND key = ?",
+                (scope_text, key),
+            )
+            await cursor.close()
+            return alive
+
+        return cast(bool, await conn.run_transaction(_tx))
+
+    async def count(self) -> int:
+        await self._ensure_init()
+        conn: Any = self._conn
+
+        async def _tx(db: Any) -> int:
+            await self._purge_expired(db, time.time())
+            cursor = await db.execute("SELECT COUNT(*) FROM blackboard")
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row[0]) if row else 0
+
+        return cast(int, await conn.run_transaction(_tx))
 
     async def close(self) -> None:
         conn = self._conn

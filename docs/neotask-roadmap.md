@@ -78,8 +78,8 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 **目标**：在不引入任何控制面前提下，把本地执行能力补全到可直接支撑生产任务的程度。
 
 > **实现依据**：本节范围已由 [neotask-v1.1.0-design.md](./neotask-v1.1.0-design.md) 定稿细化，
-> 其中第 5 项 Blackboard 收缩为仅 Memory 后端，第 7 项外部 task_id 在 1.0.x 已基本落地、本版本
-> 仅补 `task_exists()` 的重复提交校验。与本文档冲突处以设计文档为准。
+> 其中第 5 项 Blackboard 在 v1.1 收缩为仅 Memory 后端（v1.14 起已端口化并支持 Memory / SQLite / Redis 三后端），
+> 第 7 项外部 task_id 在 1.0.x 已基本落地、本版本仅补 `task_exists()` 的重复提交校验。与本文档冲突处以设计文档为准。
 
 ### P0 功能项
 
@@ -115,11 +115,15 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 - `task.failed` 事件携带 `reason` 字段，区别于系统异常。
 - 收尾语义与持久化细节见设计文档决策 2；用法见 `examples/17_business_failure.py`。
 
-#### 5. 本地上下文读写原语（Blackboard，已交付）
-- `context_set(key, value, ttl=...)` / `context_get(key)` / `context_delete(key)`。
-- 仅实现 Memory 后端（进程内 dict + 惰性 TTL 清理）；SQLite / Redis 调用时抛
-  `UnsupportedFeatureError`，不静默降级。
-- 仅在单进程内生效，**不承担跨服务数据传递职责**；用法见 `examples/21_blackboard.py`。
+#### 5. 共享上下文读写原语（Blackboard，已交付；v1.14 三后端化）
+- `context_set(key, value, ttl=..., scope=...)` / `context_get(key, scope=...)` / `context_delete(key, scope=...)`（含 `_async` 变体）。
+- v1.1 仅实现 Memory 后端；v1.14 起统一为 `BlackboardStore` 端口，Memory / SQLite / Redis 三后端可用，并支持
+  `TaskPool` / `TaskScheduler` 的 `blackboard_store=` 注入。
+- 命名空间通过 `scope` 隔离（如 `task:<id>` / `group:<g>` / `session:<s>`，`None` 为全局）；支持可选 TTL 与全局条目上限
+  `blackboard_max_entries`（按最近访问 LRU 淘汰）。外部后端只支持 JSON 可序列化值，并发写同一键以最后一次写入为准。
+- Memory 后端保持进程内 dict + 惰性 TTL 清理与同步调用兼容；SQLite / Redis 后端可跨进程共享，SQLite 随基础包提供，
+  Redis 需 `neotask[memory-redis]`（`neotask[memory-sqlite]` 为别名）。
+- Blackboard 仍是本地 SDK 共享上下文，**不承担跨服务契约数据传递职责**；用法见 `examples/21_blackboard.py`。
 
 #### 6. 事件类型补全（已交付）
 - 已有：`task.created` / `task.started` / `task.completed` / `task.failed` /
@@ -138,7 +142,7 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 ### 验收标准
 
-- Memory / SQLite / Redis 后端下所有功能可用（Blackboard 仅 Memory），每项配示例与测试，
+- Memory / SQLite / Redis 后端下所有功能可用（Blackboard 自 v1.14 起三后端统一），每项配示例与测试，
   新增模块行覆盖率 ≥80%。
 - 线协议与契约文档一致，不出现文档未覆盖的公开字段。
 
@@ -1006,7 +1010,7 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 
 **P0**
 
-- **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。
+- **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。（端口与三后端已实现，随 v1.14.0 发布）
 - **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。
 - **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。
 

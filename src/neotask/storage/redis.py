@@ -56,10 +56,14 @@ from neotask.models.idempotency import (
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRecord,
     CheckpointRepository,
     QueueRepository,
     TaskRepository,
+    normalize_blackboard_scope,
+    validate_blackboard_key,
+    validate_blackboard_max_entries,
     waiting_timeout_at,
 )
 from neotask.storage.redis_events import (
@@ -2913,3 +2917,210 @@ class RedisCheckpointRepository(CheckpointRepository):
         if self._client:
             await self._client.close()
             self._client = None
+
+
+#: Blackboard 原子操作：hash 存 JSON 值，lru zset 记最近访问，exp zset 记过期时刻。
+#: 所有清理 / 淘汰 / 读写都在同一 Lua 脚本内完成，跨进程并发写不会互相覆盖索引。
+_BB_KEYS_PREAMBLE = """
+if redis.replicate_commands then
+    redis.replicate_commands()
+end
+local hash_key = KEYS[1]
+local lru_key = KEYS[2]
+local exp_key = KEYS[3]
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local function purge_expired()
+    local expired = redis.call('ZRANGEBYSCORE', exp_key, '-inf', now)
+    for _, member in ipairs(expired) do
+        redis.call('HDEL', hash_key, member)
+        redis.call('ZREM', lru_key, member)
+        redis.call('ZREM', exp_key, member)
+    end
+end
+"""
+
+_BB_SET_LUA = _BB_KEYS_PREAMBLE + """
+local field = ARGV[1]
+local value = ARGV[2]
+local ttl = ARGV[3]
+local max_entries = tonumber(ARGV[4]) or 0
+purge_expired()
+local exists = redis.call('HEXISTS', hash_key, field)
+if exists == 0 and max_entries > 0 then
+    while redis.call('HLEN', hash_key) >= max_entries do
+        local oldest = redis.call('ZRANGE', lru_key, 0, 0)
+        if #oldest == 0 then
+            break
+        end
+        local victim = oldest[1]
+        redis.call('ZREM', lru_key, victim)
+        redis.call('HDEL', hash_key, victim)
+        redis.call('ZREM', exp_key, victim)
+    end
+end
+redis.call('HSET', hash_key, field, value)
+redis.call('ZADD', lru_key, now, field)
+if ttl ~= '' then
+    redis.call('ZADD', exp_key, now + tonumber(ttl), field)
+else
+    redis.call('ZREM', exp_key, field)
+end
+if max_entries > 0 then
+    while redis.call('HLEN', hash_key) > max_entries do
+        local oldest = redis.call('ZRANGE', lru_key, 0, 0)
+        if #oldest == 0 then
+            break
+        end
+        local victim = oldest[1]
+        if victim == field then
+            redis.call('ZADD', lru_key, now, field)
+            break
+        end
+        redis.call('ZREM', lru_key, victim)
+        redis.call('HDEL', hash_key, victim)
+        redis.call('ZREM', exp_key, victim)
+    end
+end
+return 1
+"""
+
+_BB_GET_LUA = _BB_KEYS_PREAMBLE + """
+local field = ARGV[1]
+local exp = redis.call('ZSCORE', exp_key, field)
+if exp and tonumber(exp) <= now then
+    redis.call('HDEL', hash_key, field)
+    redis.call('ZREM', lru_key, field)
+    redis.call('ZREM', exp_key, field)
+    return false
+end
+local value = redis.call('HGET', hash_key, field)
+if not value then
+    redis.call('ZREM', lru_key, field)
+    redis.call('ZREM', exp_key, field)
+    return false
+end
+redis.call('ZADD', lru_key, now, field)
+return value
+"""
+
+_BB_DELETE_LUA = _BB_KEYS_PREAMBLE + """
+local field = ARGV[1]
+local exp = redis.call('ZSCORE', exp_key, field)
+if exp and tonumber(exp) <= now then
+    redis.call('HDEL', hash_key, field)
+    redis.call('ZREM', lru_key, field)
+    redis.call('ZREM', exp_key, field)
+    return 0
+end
+local removed = redis.call('HDEL', hash_key, field)
+redis.call('ZREM', lru_key, field)
+redis.call('ZREM', exp_key, field)
+return removed
+"""
+
+_BB_COUNT_LUA = _BB_KEYS_PREAMBLE + """
+purge_expired()
+return redis.call('HLEN', hash_key)
+"""
+
+
+class RedisBlackboardStore(BlackboardStore):
+    """Redis Blackboard 存储（跨进程共享 + Lua 原子 TTL / LRU 淘汰）"""
+
+    def __init__(
+            self,
+            redis_url: str,
+            max_connections: int = 10,
+            max_entries: Optional[int] = None,
+    ):
+        self.redis_url = redis_url
+        self.max_connections = max_connections
+        self._max_entries = validate_blackboard_max_entries(max_entries)
+        self._client: Optional[Any] = None
+        self._set_script: Optional[Any] = None
+        self._get_script: Optional[Any] = None
+        self._delete_script: Optional[Any] = None
+        self._count_script: Optional[Any] = None
+
+    async def _get_client(self) -> Any:
+        if not HAS_REDIS:
+            raise RuntimeError("redis not installed. Run: pip install neotask[memory-redis]")
+        if self._client is None:
+            self._client = redis_compat.create_client(
+                self.redis_url,
+                max_connections=self.max_connections,
+                decode_responses=True,
+            )
+        return self._client
+
+    @staticmethod
+    def _keys() -> List[str]:
+        return [
+            redis_key("blackboard"),
+            redis_key("blackboard:lru"),
+            redis_key("blackboard:exp"),
+        ]
+
+    @staticmethod
+    def _field(key: str, scope: Optional[str]) -> str:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        return json.dumps([scope_text, key], ensure_ascii=False, separators=(",", ":"))
+
+    async def _scripts(self) -> Tuple[Any, Any, Any, Any]:
+        client = await self._get_client()
+        if self._set_script is None:
+            self._set_script = client.register_script(_BB_SET_LUA)
+            self._get_script = client.register_script(_BB_GET_LUA)
+            self._delete_script = client.register_script(_BB_DELETE_LUA)
+            self._count_script = client.register_script(_BB_COUNT_LUA)
+        return (
+            self._set_script,
+            self._get_script,
+            self._delete_script,
+            self._count_script,
+        )
+
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        field = self._field(key, scope)
+        payload = json.dumps(value, ensure_ascii=False)
+        ttl_arg = "" if ttl is None else repr(float(ttl))
+        set_script, _, _, _ = await self._scripts()
+        await set_script(
+            keys=self._keys(),
+            args=[field, payload, ttl_arg, str(self._max_entries or 0)],
+        )
+        return True
+
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        field = self._field(key, scope)
+        _, get_script, _, _ = await self._scripts()
+        raw = await get_script(keys=self._keys(), args=[field])
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        field = self._field(key, scope)
+        _, _, delete_script, _ = await self._scripts()
+        removed = await delete_script(keys=self._keys(), args=[field])
+        return bool(removed)
+
+    async def count(self) -> int:
+        _, _, _, count_script = await self._scripts()
+        total = await count_script(keys=self._keys(), args=[])
+        return int(total or 0)
+
+    async def close(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.close()

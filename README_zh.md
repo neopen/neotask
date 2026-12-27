@@ -46,7 +46,7 @@
 - **成本采集** *(v1.1)* - 按任务或批次汇总 token、调用次数与预估费用
 - **父子关联** *(v1.1)* - 任务可关联父任务并查询父子关系
 - **断点续跑** *(v1.1)* - 保存中间状态，重试或恢复时从最近检查点继续
-- **本地上下文** *(v1.1，仅 Memory)* - 进程内共享键值数据，支持可选 TTL
+- **共享上下文（Blackboard）** *(v1.1；v1.14 起三后端)* - 支持 Memory / SQLite / Redis 后端、scope 命名空间（task / group / session）、可选 TTL 与 `max_entries` LRU 淘汰
 - **人工介入** *(v1.3)* - 任务可等待外部信号唤醒，并释放 worker 槽位
 - **分组限流** *(v1.5)* - 按业务分组限制进程内并发与启动速率
 - **周期去重** *(v1.5)* - 多实例周期执行按确定性 slot ID 去重，避免重复执行
@@ -654,7 +654,7 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `pool.get_cost_summary(task_ids=None)`                       | 按指定任务或全部任务聚合成本                                  |
 | `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | 显式写入 checkpoint / 读取最近状态（进程执行器可用） |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | 用外部 task_id 重提交并注入最近 checkpoint |
-| `pool.context_set(key, value, ttl=None) / context_get(key) / context_delete(key)` | 进程内 Blackboard（仅 Memory 后端） |
+| `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | 共享上下文 Blackboard（Memory / SQLite / Redis；异步版本加 `_async`；`blackboard_max_entries` 控制全局 LRU 上限） |
 | `await neotask.wait_for_signal(signal, timeout=None)`        | 在 Handler 内挂起为 `waiting`，信号到达后返回 payload |
 | `pool.signal(task_id, payload=None)`                         | 唤醒 `waiting` 任务并重新入队（先到先得） |
 | `pool.list_tasks(status=None, limit=100, offset=0)`          | 按状态列出任务（如 `"waiting"`；非法状态名抛 `ValueError`） |
@@ -710,7 +710,7 @@ print(result.failed)     # [{"index": 3, "data": {...}, "error": "queue is full"
   手动重试会把最近 checkpoint 注入 `task.data["__checkpoint__"]`；
   `submit` / `create_pending_task` 传入 `resume_from_checkpoint=True`（需显式`task_id`）也会恢复。历史版本按 `checkpoint_keep_versions`（默认 5）淘汰，`get_task()["checkpoint_version"]` 体现存在性，每次写入发布 `task.checkpointed`。
 - **人工介入**：Handler 内用 `await neotask.wait_for_signal("approval")`（线程执行器用 `wait_for_signal_sync`，进程执行器不支持）。任务落库为 `waiting`、释放 worker槽位，不占 `ttl`、不自动重试；外部用 `pool.signal(task_id, payload)` 唤醒，只有第一次 signal 生效，Handler 从最近 checkpoint 重放并直接拿到 payload。等待任务在 Memory / SQLite / Redis 上均可跨重启保留；设置 `waiting_timeout`（或传 `timeout=`）后超时转 `failed`，`failure_reason="waiting_timeout"`。`task.data["__signal__"]`为保留键，业务不得占用。
-- **本地上下文**：`context_set` / `context_get` / `context_delete` 仅限 **Memory 后端**；SQLite / Redis 会抛 `UnsupportedFeatureError`，不静默降级。
+- **共享上下文（Blackboard）**：`context_set` / `context_get` / `context_delete`（及 `_async`）在 Memory / SQLite / Redis 后端均可用，通过 `scope`（如 `task:<id>` / `group:<g>` / `session:<s>`，`None` 为全局命名空间）隔离；支持 `ttl` 与全局上限 `blackboard_max_entries`（按最近访问 LRU 淘汰）。Memory 保留任意可深拷贝值与任务内同步调用；SQLite / Redis 要求 JSON 可序列化值；外部后端的同步 API 会自动启动任务池，但在任务执行线程内请使用 `_async` 版本。并发写同一键以最后一次写入为准。SQLite 后端随基础包提供，Redis 后端需 `neotask[memory-redis]`（另有 `neotask[memory-sqlite]` 别名）；也可能通过 `TaskPool(..., blackboard_store=...)` / `TaskScheduler(..., blackboard_store=...)` 注入自定义 `BlackboardStore`。容量建议：单实例先设 `blackboard_max_entries=1000~10000`（按平均值大小评估，单值建议控制在 10KB 内），短期数据优先用 `ttl`；Redis 后端的该上限为跨进程共享。
 - **优雅关闭的范围**：`shutdown(graceful=True)` 只会把已入队的任务（pending + running）排空后返回。未到期的延时任务、周期/Cron 调度在关闭期间**不会**被触发——请先`cancel_periodic` 取消周期调度，或用 `graceful=False` 立即返回。停机时会输出摘要，明确告知未触发的延时任务数与未入队的 pending 记录数；若希望停机前立即执行未到期的延时任务，可设置 `drain_delayed_on_shutdown=True`（默认 `False`，保持兼容）。
 - **崩溃/重启恢复**：自动恢复只针对曾**成功入队**的任务，包括崩溃时已被预取器从队列弹出、但仍为 `PENDING` 的记录。仅通过 `create_pending_task()` 落库、从未调用`enqueue_task()` 入队的记录不属于队列，重启后**不会**自动执行——需显式入队。
   SQLite 老库的历史 `PENDING` 记录默认按可恢复处理；确需保留未入队语义时，请在升级前通过迁移脚本补列并将对应记录的 `restore_pending` 标记为 `0`。

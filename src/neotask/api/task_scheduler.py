@@ -42,6 +42,7 @@ from neotask.models.task_fields import resolve_group_alias
 from neotask.scheduler.cron_parser import CronParser
 from neotask.scheduler.periodic import PeriodicTaskManager
 from neotask.scheduler.time_wheel import TimeWheel
+from neotask.storage.base import BlackboardStore
 from neotask.storage.periodic import create_periodic_store
 
 # 重启前回收上一轮调度线程的等待上限（秒）
@@ -86,6 +87,8 @@ class TaskScheduler:
             executor: Optional[Union[Callable]] = None,
             config: Optional[SchedulerConfig] = None,
             checkpoint_repo=None,
+            *,
+            blackboard_store: Optional[BlackboardStore] = None,
     ):
         """初始化定时任务调度器
 
@@ -93,6 +96,7 @@ class TaskScheduler:
             executor: 任务执行函数，可以是同步或异步函数
             config: 调度器配置，包含存储、Worker、重试等配置
             checkpoint_repo: 可选 checkpoint 仓储，透传给内部 TaskPool
+            blackboard_store: 可选 Blackboard 存储，透传给内部 TaskPool
         """
         self._config = config or SchedulerConfig()
 
@@ -121,6 +125,7 @@ class TaskScheduler:
             event_slow_handler_threshold=self._config.event_slow_handler_threshold,
             enable_checkpoint=self._config.enable_checkpoint,
             checkpoint_keep_versions=self._config.checkpoint_keep_versions,
+            blackboard_max_entries=self._config.blackboard_max_entries,
             waiting_timeout=self._config.waiting_timeout,
             waiting_scan_interval=self._config.waiting_scan_interval,
             event_store=self._config.event_store,
@@ -133,7 +138,12 @@ class TaskScheduler:
             shutdown_drain_scope=self._config.shutdown_drain_scope,
         )
 
-        self._pool = TaskPool(executor, pool_config, checkpoint_repo)
+        self._pool = TaskPool(
+            executor,
+            pool_config,
+            checkpoint_repo,
+            blackboard_store=blackboard_store,
+        )
 
         self._periodic_manager: Optional[PeriodicTaskManager] = None
         self._time_wheel: Optional[TimeWheel] = None
@@ -1821,32 +1831,50 @@ class TaskScheduler:
     # ========== Blackboard（本地上下文）API ==========
 
     def context_set(
-            self, key: str, value: Any, ttl: Optional[float] = None
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
     ) -> None:
-        """写入进程内共享上下文（同步，仅 Memory 后端）"""
-        self._pool.context_set(key, value, ttl)
+        """写入共享上下文（同步）"""
+        self._pool.context_set(key, value, ttl, scope=scope)
 
     async def context_set_async(
-            self, key: str, value: Any, ttl: Optional[float] = None
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
     ) -> None:
-        """写入进程内共享上下文（异步，仅 Memory 后端）"""
-        await self._pool.context_set_async(key, value, ttl)
+        """写入共享上下文（异步）"""
+        await self._pool.context_set_async(key, value, ttl, scope=scope)
 
-    def context_get(self, key: str) -> Optional[Any]:
-        """读取进程内共享上下文（同步，仅 Memory 后端）"""
-        return self._pool.context_get(key)
+    def context_get(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> Optional[Any]:
+        """读取共享上下文（同步）"""
+        return self._pool.context_get(key, scope=scope)
 
-    async def context_get_async(self, key: str) -> Optional[Any]:
-        """读取进程内共享上下文（异步，仅 Memory 后端）"""
-        return await self._pool.context_get_async(key)
+    async def context_get_async(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> Optional[Any]:
+        """读取共享上下文（异步）"""
+        return await self._pool.context_get_async(key, scope=scope)
 
-    def context_delete(self, key: str) -> bool:
-        """删除进程内共享上下文（同步，仅 Memory 后端）"""
-        return self._pool.context_delete(key)
+    def context_delete(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> bool:
+        """删除共享上下文（同步）"""
+        return self._pool.context_delete(key, scope=scope)
 
-    async def context_delete_async(self, key: str) -> bool:
-        """删除进程内共享上下文（异步，仅 Memory 后端）"""
-        return await self._pool.context_delete_async(key)
+    async def context_delete_async(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> bool:
+        """删除共享上下文（异步）"""
+        return await self._pool.context_delete_async(key, scope=scope)
 
     def get_stats(self) -> Dict[str, Any]:
         """获取统计信息

@@ -59,7 +59,7 @@
 - **Cost Tracking** *(v1.1)* - Aggregate tokens, calls, and estimated cost per task or batch
 - **Parent-Child Association** *(v1.1)* - Link tasks to a parent and query the relationship
 - **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
-- **Local Blackboard** *(v1.1, Memory backend)* - Share process-local key-value data with optional TTL
+- **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
 - **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
 - **Periodic Slot Dedupe** *(v1.5)* - Multi-instance periodic runs are deduplicated by deterministic slot IDs
@@ -679,7 +679,7 @@ How the numbers are measured:
 | `pool.get_cost_summary(task_ids=None)`                       | Aggregate cost across selected tasks or all tasks             |
 | `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | Explicit checkpoint write / latest-state read (works for process executors) |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | Resubmit with an external id and inject its latest checkpoint |
-| `pool.context_set(key, value, ttl=None) / context_get(key) / context_delete(key)` | Process-local blackboard (Memory backend only) |
+| `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | Shared blackboard (Memory / SQLite / Redis; `_async` variants available; `blackboard_max_entries` caps global size with LRU eviction) |
 | `await neotask.wait_for_signal(signal, timeout=None)`        | Suspend the handler in `waiting` until a signal arrives; returns the signal payload |
 | `pool.signal(task_id, payload=None)`                         | Wake a `waiting` task and re-enqueue it (first come, first served) |
 | `pool.list_tasks(status=None, limit=100, offset=0)`          | List tasks, optionally filtered by status (e.g. `"waiting"`); unknown names raise `ValueError` |
@@ -790,9 +790,21 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   payload already arrived. Waiting tasks survive restarts on Memory / SQLite /
   Redis; set `waiting_timeout` (or pass `timeout=`) to fail expired waits with
   `failure_reason="waiting_timeout"`. `task.data["__signal__"]` is reserved.
-- **Local blackboard**: `context_set` / `context_get` / `context_delete` are
-  process-local and **Memory backend only**. SQLite / Redis raise
-  `UnsupportedFeatureError` instead of silently doing nothing.
+- **Shared blackboard**: `context_set` / `context_get` / `context_delete` (and
+  `_async` variants) work on Memory / SQLite / Redis and are isolated by `scope`
+  (e.g. `task:<id>` / `group:<g>` / `session:<s>`; `None` is the global namespace).
+  TTL and a global `blackboard_max_entries` cap (LRU eviction) are supported.
+  Memory keeps arbitrary deep-copyable values and sync calls inside handlers;
+  SQLite / Redis require JSON-serializable values; sync calls on external
+  backends start the pool automatically, but async variants should be used inside
+  pool handlers. Concurrent writes to the same key resolve to last-write-wins.
+  SQLite ships with the base
+  package; Redis needs `neotask[memory-redis]` (`neotask[memory-sqlite]` alias is
+  also provided), or inject a custom `BlackboardStore` via
+  `TaskPool(..., blackboard_store=...)` / `TaskScheduler(..., blackboard_store=...)`.
+  Capacity guidance: start with `blackboard_max_entries=1000~10000` (size by average
+  value and memory budget; keep individual values under ~10KB), prefer `ttl` for
+  short-lived data, and note the Redis cap is shared across processes.
 - **Graceful shutdown scope**: `shutdown(graceful=True)` drains tasks that are
   already enqueued (pending + running) before returning. Unexpired delayed
   tasks and periodic/cron schedules are **not** fired during shutdown — cancel

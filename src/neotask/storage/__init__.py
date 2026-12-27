@@ -10,18 +10,26 @@ See LICENSE File For Details.
 @Time: 2026/4/8 00:00
 """
 
-from neotask.storage.base import EventRepository, TaskRepository, QueueRepository
+from neotask.storage.base import (
+    BlackboardStore,
+    EventRepository,
+    TaskRepository,
+    QueueRepository,
+)
 from neotask.storage.memory import (
+    MemoryBlackboardStore,
     MemoryEventRepository,
     MemoryTaskRepository,
     MemoryQueueRepository,
 )
 from neotask.storage.redis import (
+    RedisBlackboardStore,
     RedisEventRepository,
     RedisTaskRepository,
     RedisQueueRepository,
 )
 from neotask.storage.sqlite import (
+    SQLiteBlackboardStore,
     SQLiteEventRepository,
     SQLiteTaskRepository,
     SQLiteQueueRepository,
@@ -36,15 +44,19 @@ from neotask.storage.periodic import (
 )
 
 __all__ = [
+    "BlackboardStore",
     "TaskRepository",
     "QueueRepository",
     "EventRepository",
+    "MemoryBlackboardStore",
     "MemoryTaskRepository",
     "MemoryQueueRepository",
     "MemoryEventRepository",
+    "RedisBlackboardStore",
     "RedisTaskRepository",
     "RedisQueueRepository",
     "RedisEventRepository",
+    "SQLiteBlackboardStore",
     "SQLiteTaskRepository",
     "SQLiteQueueRepository",
     "SQLiteEventRepository",

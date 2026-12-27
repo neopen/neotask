@@ -474,6 +474,10 @@ class TaskPoolConfig:
     # 等待超时扫描间隔（秒）；<=0 关闭后台扫描（仍可手动调用清理接口）
     waiting_scan_interval: float = 30.0
 
+    # 共享上下文（Blackboard，v1.14）：全局条目上限；None 表示不限制。
+    # 达到上限时按最近访问时间淘汰最久未使用的键（跨全部 scope 生效）。
+    blackboard_max_entries: Optional[int] = None
+
     # 预取配置
     enable_prefetch: bool = True
     prefetch_min_threshold: int = 5
@@ -531,6 +535,15 @@ class TaskPoolConfig:
             raise ValueError("idempotency_ttl must be >= 0")
         if self.error_traceback_max_bytes < 0:
             raise ValueError("error_traceback_max_bytes must be >= 0")
+        if self.blackboard_max_entries is not None:
+            if (
+                isinstance(self.blackboard_max_entries, bool)
+                or not isinstance(self.blackboard_max_entries, int)
+                or self.blackboard_max_entries < 1
+            ):
+                raise ValueError(
+                    "blackboard_max_entries must be a positive integer or None"
+                )
         self.metadata_index_keys = [
             str(key) for key in self.metadata_index_keys if str(key).strip()
         ]
@@ -698,6 +711,9 @@ class SchedulerConfig:
     # 等待超时扫描间隔（秒）；<=0 关闭后台扫描
     waiting_scan_interval: float = 30.0
 
+    # 共享上下文（Blackboard，v1.14）：全局条目上限；None 表示不限制
+    blackboard_max_entries: Optional[int] = None
+
     # 持久化配置
     # 默认开启：sqlite/redis 下周期任务会跨重启恢复；memory 模式下仍只存在内存中，
     # 注册周期任务时会输出一次明确的降级警告。
@@ -730,6 +746,15 @@ class SchedulerConfig:
             raise ValueError("idempotency_ttl must be >= 0")
         if self.error_traceback_max_bytes < 0:
             raise ValueError("error_traceback_max_bytes must be >= 0")
+        if self.blackboard_max_entries is not None:
+            if (
+                isinstance(self.blackboard_max_entries, bool)
+                or not isinstance(self.blackboard_max_entries, int)
+                or self.blackboard_max_entries < 1
+            ):
+                raise ValueError(
+                    "blackboard_max_entries must be a positive integer or None"
+                )
         self.metadata_index_keys = [
             str(key) for key in self.metadata_index_keys if str(key).strip()
         ]

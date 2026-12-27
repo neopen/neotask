@@ -168,6 +168,7 @@ from neotask.queue.queue_scheduler import QueueScheduler
 
 # 存储
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRepository,
     EventRepository,
     QueueRepository,
@@ -175,6 +176,7 @@ from neotask.storage.base import (
 )
 from neotask.storage.factory import StorageFactory
 from neotask.storage.memory import (
+    MemoryBlackboardStore,
     MemoryCheckpointRepository,
     MemoryContextStore,
     MemoryEventRepository,
@@ -182,12 +184,14 @@ from neotask.storage.memory import (
     MemoryTaskRepository,
 )
 from neotask.storage.redis import (
+    RedisBlackboardStore,
     RedisCheckpointRepository,
     RedisEventRepository,
     RedisQueueRepository,
     RedisTaskRepository,
 )
 from neotask.storage.sqlite import (
+    SQLiteBlackboardStore,
     SQLiteCheckpointRepository,
     SQLiteEventRepository,
     SQLiteQueueRepository,
@@ -281,19 +285,23 @@ __all__ = [
     "LockManager",
 
     # 存储
+    "BlackboardStore",
     "TaskRepository",
     "QueueRepository",
     "CheckpointRepository",
     "EventRepository",
+    "MemoryBlackboardStore",
     "MemoryTaskRepository",
     "MemoryQueueRepository",
     "MemoryCheckpointRepository",
     "MemoryEventRepository",
     "MemoryContextStore",
+    "SQLiteBlackboardStore",
     "SQLiteTaskRepository",
     "SQLiteQueueRepository",
     "SQLiteCheckpointRepository",
     "SQLiteEventRepository",
+    "RedisBlackboardStore",
     "RedisTaskRepository",
     "RedisQueueRepository",
     "RedisCheckpointRepository",

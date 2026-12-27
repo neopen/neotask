@@ -80,8 +80,8 @@ from neotask.monitor.metrics import MetricsCollector
 from neotask.monitor.reporter import ConsoleReporter, ReporterManager
 from neotask.queue.dead_letter import DeadLetterEntry, DeadLetterQueue, DeadLetterReason
 from neotask.queue.queue_scheduler import QueueScheduler
+from neotask.storage.base import BlackboardStore
 from neotask.storage.factory import StorageFactory
-from neotask.storage.memory import MemoryContextStore
 from neotask.worker.pool import WorkerPool
 from neotask.worker.reclaimer import ReclaimerConfig, TaskReclaimer
 from neotask.worker.supervisor import WorkerSupervisor
@@ -264,6 +264,8 @@ class TaskPool:
             executor: Union[TaskExecutor, Callable, None] = None,
             config: Optional[TaskPoolConfig] = None,
             checkpoint_repo=None,
+            *,
+            blackboard_store: Optional[BlackboardStore] = None,
     ):
         """初始化任务池
 
@@ -272,6 +274,8 @@ class TaskPool:
             config: 任务池配置
             checkpoint_repo: 可选的 checkpoint 仓储；未传且
                 ``config.enable_checkpoint`` 为 True 时按存储类型自动创建
+            blackboard_store: 可选的 Blackboard 存储；未传时按存储类型自动创建
+                （Memory / SQLite / Redis 三后端统一）
         """
         self._config = config or TaskPoolConfig()
 
@@ -304,10 +308,13 @@ class TaskPool:
         # 周期清理累计删除的事件数（监控快照用）
         self._event_pruned_total = 0
 
-        # Blackboard 仅支持内存后端
-        self._context_store = (
-            MemoryContextStore() if self._config.storage_type == StorageType.MEMORY else None
-        )
+        # Blackboard：三后端统一端口，支持外部注入（v1.14）
+        self._context_store: Optional[BlackboardStore] = blackboard_store
+        if self._context_store is None:
+            self._context_store = StorageFactory.create_blackboard_store(
+                self._storage_config,
+                max_entries=self._config.blackboard_max_entries,
+            )
 
         # 初始化锁管理器
         self._lock_manager = self._init_lock()
@@ -828,6 +835,10 @@ class TaskPool:
                     self._checkpoint_repo, "ensure_ready"
                 ):
                     await self._checkpoint_repo.ensure_ready()
+                if self._context_store is not None and hasattr(
+                    self._context_store, "ensure_ready"
+                ):
+                    await self._context_store.ensure_ready()
                 if self._event_repo is not None and hasattr(
                     self._event_repo, "ensure_ready"
                 ):
@@ -1071,6 +1082,8 @@ class TaskPool:
                 repos.append(self._checkpoint_repo)
             if self._event_repo is not None:
                 repos.append(self._event_repo)
+            if self._context_store is not None:
+                repos.append(self._context_store)
             for repo in repos:
                 try:
                     await repo.close()
@@ -2659,7 +2672,7 @@ class TaskPool:
 
     # ========== Blackboard（本地上下文）API ==========
 
-    def _require_context_store(self) -> MemoryContextStore:
+    def _require_context_store(self) -> BlackboardStore:
         if self._context_store is None:
             raise UnsupportedFeatureError(
                 "blackboard", str(self._config.storage_type)
@@ -2667,41 +2680,75 @@ class TaskPool:
         return self._context_store
 
     def context_set(
-            self, key: str, value: Any, ttl: Optional[float] = None
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
     ) -> None:
-        """写入进程内共享上下文（同步，仅 Memory 后端）
+        """写入共享上下文（同步）
 
         Args:
             key: 上下文键
-            value: 任意可深拷贝的值
+            value: 值（Memory 支持任意可深拷贝值，SQLite/Redis 要求 JSON 可序列化）
             ttl: 过期时间（秒）；None 表示不过期
+            scope: 命名空间（如 ``task:123`` / ``group:g1`` / ``session:s1``）；
+                None 表示默认全局命名空间
 
         Raises:
-            UnsupportedFeatureError: 存储后端不是 Memory
+            RuntimeError: 在任务池事件循环线程内调用非 Memory 后端的同步 API，
+                或任务池正在关闭 / 启动失败
         """
-        self._require_context_store().set(key, value, ttl)
+        store = self._require_context_store()
+        if store.supports_sync:
+            cast(Any, store).set_sync(key, value, ttl, scope=scope)
+            return
+        self._ensure_running()
+        self._run_coroutine(store.set(key, value, ttl, scope=scope))
 
     async def context_set_async(
-            self, key: str, value: Any, ttl: Optional[float] = None
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
     ) -> None:
-        """写入进程内共享上下文（异步，仅 Memory 后端）"""
-        self._require_context_store().set(key, value, ttl)
+        """写入共享上下文（异步）"""
+        await self._require_context_store().set(key, value, ttl, scope=scope)
 
-    def context_get(self, key: str) -> Optional[Any]:
-        """读取进程内共享上下文（同步，仅 Memory 后端）"""
-        return self._require_context_store().get(key)
+    def context_get(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> Optional[Any]:
+        """读取共享上下文（同步）"""
+        store = self._require_context_store()
+        if store.supports_sync:
+            return cast(Any, store).get_sync(key, scope=scope)
+        self._ensure_running()
+        return self._run_coroutine(store.get(key, scope=scope))
 
-    async def context_get_async(self, key: str) -> Optional[Any]:
-        """读取进程内共享上下文（异步，仅 Memory 后端）"""
-        return self._require_context_store().get(key)
+    async def context_get_async(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> Optional[Any]:
+        """读取共享上下文（异步）"""
+        return await self._require_context_store().get(key, scope=scope)
 
-    def context_delete(self, key: str) -> bool:
-        """删除进程内共享上下文（同步，仅 Memory 后端）"""
-        return self._require_context_store().delete(key)
+    def context_delete(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> bool:
+        """删除共享上下文（同步）"""
+        store = self._require_context_store()
+        if store.supports_sync:
+            return cast(bool, cast(Any, store).delete_sync(key, scope=scope))
+        self._ensure_running()
+        return cast(bool, self._run_coroutine(store.delete(key, scope=scope)))
 
-    async def context_delete_async(self, key: str) -> bool:
-        """删除进程内共享上下文（异步，仅 Memory 后端）"""
-        return self._require_context_store().delete(key)
+    async def context_delete_async(
+            self, key: str, *, scope: Optional[str] = None
+    ) -> bool:
+        """删除共享上下文（异步）"""
+        return await self._require_context_store().delete(key, scope=scope)
 
     # ========== 终态清理 API ==========
 
@@ -3008,7 +3055,7 @@ class TaskPool:
         context_key_count: Optional[int] = None
         if self._context_store is not None:
             try:
-                context_key_count = self._context_store.count()
+                context_key_count = await self._context_store.count()
             except Exception as e:
                 debug(f"Metrics: context store count unavailable: {e}")
 

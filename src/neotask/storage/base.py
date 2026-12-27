@@ -1036,6 +1036,82 @@ class EventRepository(ABC):
         return None
 
 
+class BlackboardStore(ABC):
+    """Blackboard 共享上下文端口（v1.14）。
+
+    所有实现均为异步；``scope`` 为可选命名空间（如 ``session:abc`` /
+    ``group:g1`` / ``task:123``），``None`` 表示默认全局命名空间。
+    外部后端只支持 JSON 可序列化的值。
+    """
+
+    #: 是否额外提供同步 set_sync/get_sync/delete_sync/count_sync（Memory 为 True）
+    supports_sync = False
+
+    async def ensure_ready(self) -> None:
+        """确保存储结构就绪（默认无操作）"""
+        return None
+
+    @abstractmethod
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        """写入或覆盖一个键；``ttl`` 为秒，None 表示不过期"""
+        pass
+
+    @abstractmethod
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        """读取一个键；不存在或已过期返回 None"""
+        pass
+
+    @abstractmethod
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        """删除一个键，返回是否命中"""
+        pass
+
+    @abstractmethod
+    async def count(self) -> int:
+        """统计未过期键的数量（跨全部 scope）"""
+        pass
+
+    async def close(self) -> None:
+        """释放连接等资源（默认无操作）"""
+        return None
+
+
+def validate_blackboard_key(key: str) -> str:
+    """校验 Blackboard 键：非空字符串"""
+    if not isinstance(key, str) or not key:
+        raise ValueError("blackboard key must be a non-empty string")
+    return key
+
+
+def normalize_blackboard_scope(scope: Optional[str]) -> str:
+    """把可选 scope 归一化为内部存储值；None 表示默认命名空间"""
+    if scope is None:
+        return ""
+    if not isinstance(scope, str) or not scope:
+        raise ValueError("blackboard scope must be a non-empty string or None")
+    return scope
+
+
+def validate_blackboard_max_entries(
+        max_entries: Optional[int],
+) -> Optional[int]:
+    """校验 Blackboard 全局条目上限；None 表示不限制"""
+    if max_entries is None:
+        return None
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int):
+        raise ValueError("max_entries must be a positive integer or None")
+    if max_entries < 1:
+        raise ValueError("max_entries must be >= 1")
+    return max_entries
+
+
 class QueueRepository(ABC):
     """Repository interface for task queue."""
 

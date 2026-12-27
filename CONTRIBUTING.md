@@ -607,6 +607,14 @@ Fixes #123
 
 > 开发分支无需手动改版本号，保持与 `main` 已发布版本一致即可，由 Release PR 统一提升。
 
+### 维护线发布（1.x）
+
+`main` 始终跟随最新版本线；1.x 维护线固定在 `releases/release_1.x` 分支独立发布：
+
+1. 1.x 的修复直接提交到 `releases/release_1.x`（`main` 跟随新版线后不再从 `main` 合并到维护线）；`.github/workflows/release-please-1x.yml` 以 `target-branch: releases/release_1.x` 运行，配置 `versioning: always-bump-patch`，只产出补丁版本（如 `1.13.1`）
+2. 1.x 维护线提交以 `fix:` / `docs:` / `chore:`（以及 `ci:`）为主，**避免 `feat:` 进入补丁版本**；新功能只进入最新版本线
+3. 合并 Release PR 后自动创建 `vX.Y.Z` 标签与 GitHub Release；`.github/workflows/publish-pypi.yml` 按 Release 对应的 tag 检出源码后构建并发布到 PyPI
+
 ### 手动发布（兜底）
 
 仅在 release-please 不可用时使用：

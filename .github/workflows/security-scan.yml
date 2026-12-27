@@ -2,10 +2,10 @@ name: Security Scan  # 工作流名称：自动化安全诊断与扫描
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "releases/release_1.x", "releases/release_2.x" ]
 
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "releases/release_1.x", "releases/release_2.x" ]
 
   schedule:
     - cron: '0 0 * * 1'  # 定时任务：每周一 00:00 UTC 自动执行一次全局扫描

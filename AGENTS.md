@@ -4,9 +4,15 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project overview
 
-NeoTask is a pure-Python async task queue (v1.13.0 released 2026-12-20, including streaming results, budget guard, retry classification and agent practices/examples; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
+NeoTask is a pure-Python async task queue (v1.13.1 released 2026-12-27, including streaming results, budget guard, retry classification and agent practices/examples; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
 
 **Package layout**: `src/neotask/` (install with `pip install -e .`).
+
+## Release flow
+
+- `main` tracks the latest version line; older lines live on `releases/release_*` branches with their own `release-please-*` workflow (`release-please-1x.yml` targets `releases/release_1.x` with `always-bump-patch` and only produces patch releases).
+- Keep 1.x maintenance commits to `fix:` / `docs:` / `chore:` (and `ci:`); avoid `feat:` on `releases/release_1.x` so new features do not ship as patch releases — new features go to the latest line.
+- `publish-pypi.yml` checks out the Release tag ref before building, so maintenance-branch releases publish the tagged source.
 
 ## Commands
 

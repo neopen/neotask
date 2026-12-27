@@ -276,6 +276,34 @@ timeline
                            : 可观测性、诊断与死信运维
                            : 单机多进程部署
 
+    section v1.10
+        智能体嵌入与本地运维 : current_task()、snapshot() 与进度子步骤
+                             : 死信 UI 与只读 cluster status
+                             : purge、TTL 语义收口与 SQLite compact
+
+    section v1.11
+        任务依赖与执行策略 : 单父 depends_on / submit_chain
+                           : RetryPolicy 与 explain_task()
+                           : PENDING 限定 update_priority()
+
+    section v1.12
+        生产预设与事件驱动等待 : production 预设（sqlite / redis）
+                               : wait_any 与完成通知快路径
+                               : 执行器路由与 fan-in 配方
+
+    section v1.13
+        流式回收、预算与重试分类 : iter_results_async / as_completed
+                                 : max_cost / max_tokens 预算护栏
+                                 : NonRetryableError 与可重试业务失败
+                                 : 智能体嵌入实践
+
+    section v1.14（规划中）
+        1.x 本地数字员工底座 : Blackboard 端口与 Redis / SQLite 后端
+                             : Session 维度与聚合
+                             : Evals 上报与汇总
+                             : 只读 Analytics、Checkpoint 版本读取
+                             : SQLite 写批处理（C4b）
+
     section v2.0
         NeoFlow执行面接入 : 任务入站（TaskSource / TaskConsumer）
                                  : 事件与状态上报（EventSink / EventReporter）
@@ -295,6 +323,8 @@ timeline
 ```
 
 > 可选伴随组件 `neotask-sandbox` 使用独立版本线，按需启动，不占用核心 minor。
+>
+> 1.x / 2.x 能力归属与 v1.14 候选范围详见 [NeoTask 演进路线](docs/evolution-roadmap.md)。
 >
 
 ------

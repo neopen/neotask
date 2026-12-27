@@ -15,7 +15,7 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README_zh.md" target="_blank">中文文档</a> •
     <a href="https://task.helpenx.com" target="_blank">Website</a> •
-<a href="https://task.helpenx.com/en/docs/latest/" target="_blank">Documentation</a> •
+<a href="https://task.helpenx.com/en/docs/v1.0/" target="_blank">Documentation</a> •
     <a href="https://github.com/neopen/neotask/discussions" target="_blank">Community</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">Issues</a>
   </p>
@@ -205,7 +205,7 @@ flowchart TB
 
 **Note**: NeoTask is a self-sufficient local execution SDK — DAG decomposition, task dispatch and state progression belong to an upper-layer **control plane** (NeoFlow), which NeoTask only integrates with as an **execution plane** (pull task → run handler → report event). v2.0 (NeoFlow execution-plane integration) : built-in DAG, dynamic routing and a plugin system remain out of scope.
 
-> The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry and read-only durable-event views, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [API reference](https://task.helpenx.com/en/docs/latest/api-reference/).
+> The only UI is an optional single-node **operations panel** (`neotask[ui]`) for the current node — task details plus signal / cancel / retry and read-only durable-event views, with audit logging and optional token protection. It has no cross-node view and no delete operation. Launch it with `neotask webui --executor module:func`, or embed `WebUIServer` into an existing process. The task/event wire contract is frozen across 1.x — see [API reference](https://task.helpenx.com/en/docs/v1.0/api-reference/).
 
 ```mermaid
 timeline
@@ -334,9 +334,9 @@ pip install neotask[redis]
 pip install neotask[full]
 ```
 
-PyPI distributions bundle the pinned HelpenX Shared Contracts `v0.4.0` package (fetched and verified from `https://contracts.helpenx.com` during release builds), so `load_contract_bundle()` works offline after installation. Source checkouts without a generated bundle fetch the pinned version into the local cache on first use; set `NEOTASK_CONTRACTS_DIR` to override with an external directory. See [HelpenX contract adapter](https://task.helpenx.com/en/docs/latest/helpenx-contract-adapter/#contract-bundle).
+PyPI distributions bundle the pinned HelpenX Shared Contracts `v0.4.0` package (fetched and verified from `https://contracts.helpenx.com` during release builds), so `load_contract_bundle()` works offline after installation. Source checkouts without a generated bundle fetch the pinned version into the local cache on first use; set `NEOTASK_CONTRACTS_DIR` to override with an external directory. See [HelpenX contract adapter](https://task.helpenx.com/en/docs/v1.0/helpenx-contract-adapter/#contract-bundle).
 
-Version lines: pin the maintained 1.x line with `pip install "neotask>=1.13,<2"`; the 2.x line uses `pip install "neotask>=2,<3"`. Both lines share the same pinned Shared Contracts baseline (`0.4.0`), while `PAUSED` and `neotask.flow` are 2.x-only capabilities; see [1.x / 2.x compatibility](https://task.helpenx.com/en/docs/latest/helpenx-contract-adapter/#version-compatibility).
+Version lines: pin the maintained 1.x line with `pip install "neotask>=1.13,<2"`; the 2.x line uses `pip install "neotask>=2,<3"`. Both lines share the same pinned Shared Contracts baseline (`0.4.0`), while `PAUSED` and `neotask.flow` are 2.x-only capabilities; see [1.x / 2.x compatibility](https://task.helpenx.com/en/docs/v1.0/helpenx-contract-adapter/#version-compatibility).
 
 
 
@@ -461,7 +461,7 @@ async def main():
 - use `*_async` in async endpoints and the sync `wait_for_result` in ordinary threads; do not call sync APIs from the pool loop;
 - `ProcessExecutor` does not propagate ContextVar across processes, so `current_task()` returns `None` there.
 
-See [Agent embedding guide](https://task.helpenx.com/en/docs/latest/agent-embedding/) for FastAPI/LangGraph recipes, sync/async boundaries, TTL/purge, dead-letter UI and user-owned containerization.
+See [Agent embedding guide](https://task.helpenx.com/en/docs/v1.0/agent-embedding/) for FastAPI/LangGraph recipes, sync/async boundaries, TTL/purge, dead-letter UI and user-owned containerization.
 Runnable examples: `examples/30_fastapi_embed.py`, `31_agent_chain.py`, `32_progress_steps.py`.
 
 Operations:
@@ -471,7 +471,7 @@ neotask cluster status --redis-url redis://127.0.0.1:6379/2
 neotask storage compact --sqlite-path data/tasks.db --vacuum
 ```
 
-See [operations and diagnostics](https://task.helpenx.com/en/docs/latest/operations/) for cluster status fields, dead-letter views, compact, worker status and diagnostics bundles.
+See [operations and diagnostics](https://task.helpenx.com/en/docs/v1.0/operations/) for cluster status fields, dead-letter views, compact, worker status and diagnostics bundles.
 
 ### Task Dependency & Execution Policies (v1.11)
 
@@ -533,7 +533,7 @@ Runnable examples: `examples/35_executor_routing.py`, `36_local_fan_in.py`. See 
 
 ### Streaming Results, Budget Guard, Retry Classification & Agent Practices (v1.13.0)
 
-> Streaming results (`iter_results_async` / `as_completed`), the budget guard (`max_cost` / `max_tokens`), retry classification (`NonRetryableError` / `report_failure(..., retryable=True)`) and agent practices ([Agent embedding guide](https://task.helpenx.com/en/docs/latest/agent-embedding/) + examples 37–39) are released in v1.13.0 (2026-12-20, C1–C4); see the [v1.13 plan](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-plan.md) and [test report](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-test-report-2026-12-20.md).
+> Streaming results (`iter_results_async` / `as_completed`), the budget guard (`max_cost` / `max_tokens`), retry classification (`NonRetryableError` / `report_failure(..., retryable=True)`) and agent practices ([Agent embedding guide](https://task.helpenx.com/en/docs/v1.0/agent-embedding/) + examples 37–39) are released in v1.13.0 (2026-12-20, C1–C4); see the [v1.13 plan](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-plan.md) and [test report](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-test-report-2026-12-20.md).
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # sync iterator (external threads)
@@ -546,7 +546,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # async generator
 - **Budget guard (opt-in, C2 implemented)**: per-task `max_cost` / `max_tokens`, validated on submit and persisted (rejects bool, negative values, NaN/Inf and wrong types with `InvalidTaskFieldError`; old SQLite databases add the columns automatically). Evaluated at the single `TaskLifecycleManager.apply_cost` point with a strict `>` comparison (equal to the cap does not trigger); exceeding it fails the task with `FAILED` + `BUDGET_EXCEEDED` (`retryable=false`, `failure_reason="budget_exceeded"`), keeps accumulated cost, and skips auto-retries and dead letters. Cost reports to terminal tasks append cost without changing state/errors. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
 - **Budget helpers (C2 implemented)**: inside a handler, `neotask.remaining_budget()` returns a read-only snapshot (async / thread; `None` without a budget or outside execution context; process executors report via `pool.report_cost`, which triggers the same check). `explain_task` adds an optional `budget` section only when a budget cap is configured, keeping `schema_version: 1`; result views add no budget fields.
 - **Retry classification (C3 implemented)**: raising `NonRetryableError` from a handler finalizes the task as `FAILED` (`error_info.code="NON_RETRYABLE_ERROR"`, `retryable=false`, `failure_reason=null`) with no retry, no dead letter and unchanged `retry_count`. `neotask.report_failure(reason, detail="", *, retryable=False)` keeps its default behavior; `retryable=True` enters the existing auto-retry/backoff chain with `error_info.code="BUSINESS_FAILURE"` / `retryable=true` and preserved `failure_reason`, moves to the existing dead letter on exhaustion, and clears `failure_reason` on a successful retry. `pool.report_failure[_async]` remains direct-failure only (no `retryable` parameter, since the parent process cannot guarantee executor state or lock semantics). `explain_task` adds a deterministic `NON_RETRYABLE_ERROR` suggestion and the HelpenX contract maps it to `PERMANENT / retryable=false`.
-- **Agent practices (C4 implemented)**: the [Agent embedding guide](https://task.helpenx.com/en/docs/latest/agent-embedding/) covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added.
+- **Agent practices (C4 implemented)**: the [Agent embedding guide](https://task.helpenx.com/en/docs/v1.0/agent-embedding/) covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
 
 ### Reliable Durable Events (v1.6, opt-in)
@@ -583,10 +583,10 @@ neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
 ```
 
 Events outlive task rows and are pruned by their own retention policy; capacity rejections raise `EventStoreFullError` instead of silently dropping events, and dead letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See
-[Reliable durable events](https://task.helpenx.com/en/docs/latest/event-store/).
+[Reliable durable events](https://task.helpenx.com/en/docs/v1.0/event-store/).
 
 v1.9 adds reserved system-internal priority, event/lock/dead-letter operations surfaces, diagnostics, logical backup/migration (`neotask backup|restore|migrate`), and single-host multi-process deployment.
-See [Roadmap](https://task.helpenx.com/en/docs/latest/roadmap/) and [Single-host multiprocess deployment](https://task.helpenx.com/en/docs/latest/deployment/).
+See [Roadmap](https://task.helpenx.com/en/docs/v1.0/roadmap/) and [Single-host multiprocess deployment](https://task.helpenx.com/en/docs/v1.0/deployment/).
 
 ### Quick Performance Check
 
@@ -672,7 +672,7 @@ How the numbers are measured:
 | `scheduler.submit_interval(data, interval_seconds)`          | Periodic task                                                |
 | `scheduler.submit_cron(data, cron_expr)`                     | Cron task                                                    |
 
-Detailed API documentation can be found [here](https://task.helpenx.com/en/docs/latest/api-reference/)
+Detailed API documentation can be found [here](https://task.helpenx.com/en/docs/v1.0/api-reference/)
 
 ### Batch submission semantics
 
@@ -825,7 +825,7 @@ config = TaskPoolConfig(
 pool = TaskPool(executor=process, config=config)
 ```
 
-Detailed usage examples can be found [here](https://task.helpenx.com/en/docs/latest/configuration/)
+Detailed usage examples can be found [here](https://task.helpenx.com/en/docs/v1.0/configuration/)
 
 
 
@@ -902,7 +902,7 @@ Thanks to all contributors and the open source community for their support.
 
 - GitHub：https://github.com/neopen/neotask
 - Website：https://task.helpenx.com/en/
-- Docs：https://task.helpenx.com/en/docs/latest/
+- Docs：https://task.helpenx.com/en/docs/v1.0/
 - Email：neopen.dev@gmail.com
 - Blog: https://pengline.cn/
 - HelpenX: https://helpenx.com/

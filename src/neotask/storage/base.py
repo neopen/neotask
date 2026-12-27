@@ -567,18 +567,24 @@ class TaskRepository(ABC):
         return matched[offset:offset + limit]
 
     async def cost_summary(
-            self, task_ids: Optional[List[str]] = None
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """聚合任务成本。
 
         ``task_ids=None`` 时聚合全部任务；SQLite 后端下推为 SQL 聚合。
+        传入 ``session_id`` 时仅统计该会话任务（与 ``task_ids`` 同时给出取交集）。
         币种混用时结果中的 ``currency`` 为 ``MIXED``。
         """
         summary = new_cost_summary()
         if task_ids is not None:
             for task_id in task_ids:
                 task = await self.get(task_id)
-                if task:
+                if task and (
+                    session_id is None or task.session_id == session_id
+                ):
                     record_task_cost(summary, task)
             return summary
 
@@ -587,6 +593,8 @@ class TaskRepository(ABC):
             while True:
                 tasks = await self.list_by_status(status, limit=1000, offset=offset)
                 for task in tasks:
+                    if session_id is not None and task.session_id != session_id:
+                        continue
                     record_task_cost(summary, task)
                 if len(tasks) < 1000:
                     break

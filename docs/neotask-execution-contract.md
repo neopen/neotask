@@ -34,6 +34,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 成本字段与聚合结构（第 11 节）
 - 幂等提交记录与参数摘要语义（第 4.1 节，v1.7）
 - 任务查询、批量清理与并行等待（第 7.1 / 7.2 节，v1.7）
+- Session 维度：可选 `session_id`、按 session 列出任务与成本聚合（第 6 / 7 / 7.2 / 11 节，v1.14）
 - 首个完成等待 `wait_any`（第 7.5 节，v1.12）
 - 流式结果回收 `iter_results_async` / `as_completed`（第 7.6 节，v1.13 C1）
 - 任务级成本 / Token 预算护栏与执行体内 `remaining_budget()`（第 7.7 / 11 节，v1.13 C2）
@@ -61,6 +62,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
   - 任务 JSON（`get_task()` 与 `task.created` 负载）中，`data` / `result` / `cost_tracking` 是 **JSON 字符串**；
   - `get_result()` 视图与 `task.completed` / `task.failed` 负载中的 `result` / `cost_tracking`（`cost`）是 **已解析对象**。
 - v1.7 新增字段（`task_type` / `batch_id` / `tags` / `metadata` / `error_info` 与逐任务执行策略覆盖）全部可选，缺省时旧任务行为不变；消费方忽略未知字段即可，`schema_version` 保持 `1`。其中 `tags` 为字符串数组、`metadata` 与 `error_info` 为**已解析对象**，与上一组字符串字段的差异同时存在。
+- v1.14 新增可选字段 `session_id`（≤ 128 字符，缺省或旧任务为 `""`）；不传时查询/提交/成本聚合行为与旧版本一致，`schema_version` 保持 `1`。
 
 ---
 
@@ -91,6 +93,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
   v1.11 起 `parent_trigger` 仅在非默认值（`success`）时进入摘要；`none` 提交的摘要与
   1.10 及以前保持一致，升级后旧幂等记录仍可命中。`retry_backoff`（非空）与
   `retry_max_delay`（非 `null`）同样仅在非默认值时进入摘要，默认 linear 摘要不变。
+  v1.14 起 `session_id` 仅在非空时进入摘要；未设置或为空串时摘要与旧版本一致。
   摘要带版本前缀，未来调整算法时以 `v2:` 区分，不与旧摘要静默互通。
 - 同键同摘要：不创建任务、不产生事件、不重新执行，直接返回原 `task_id`。原任务可能
   已结束或已被清理，调用方用 `get_task()` 判断当前状态；原任务执行失败不影响该语义。
@@ -177,6 +180,7 @@ failed  → pending   （手动重试）
 | `task_group` | string | 业务分组（v1.5），未分组为 `""`；仅本进程调度使用 |
 | `task_type` | string | 业务类型（v1.7），未设置或旧任务为 `""`；可索引 |
 | `batch_id` | string | 批次 ID（v1.7），未设置为 `""`；可索引 |
+| `session_id` | string | 会话 ID（v1.14），未设置或旧任务为 `""`；可索引。建议与 Blackboard 的 `scope=f"session:{session_id}"` 约定对齐 |
 | `tags` | array[string] | 业务标签（v1.7），未设置为 `[]`；语义为集合，顺序不作为语义 |
 | `metadata` | object | 任意 JSON 元数据（v1.7），默认 `{}`；已解析对象，非 JSON 字符串 |
 | `max_retries` | int \| null | 单任务重试次数覆盖（v1.7）；`null` 表示继承全局配置 |
@@ -199,7 +203,7 @@ failed  → pending   （手动重试）
 `cost_tracking` 解析后字段：`{tokens_in, tokens_out, api_calls, currency}`（`currency` 可缺省）。
 
 v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务不入库）：
-`task_type` ≤ 64 字符，`batch_id` ≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
+`task_type` ≤ 64 字符，`batch_id` ≤ 128 字符，`session_id`（v1.14）≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
 重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串；`executor_options`
 序列化后 ≤ 64 KiB。字段可缺省，缺省取上表默认值；旧 SQLite 库启动时自动补列，
 旧任务按默认值读取。
@@ -230,6 +234,16 @@ v1.13 预算字段：`max_cost` 为非负有限数字（拒绝 `bool`、负数�
 `InvalidTaskFieldError("batch_entry", ...)`；原始条目保持 `data` 原样并应用 batch
 默认值。`submit_chain` 步骤可覆盖默认值。旧 SQLite 库启动时自动补列，旧任务按
 `null` 读取；Memory / Redis 无需迁移。
+
+v1.14 会话字段：`session_id` 为不超过 128 字符的字符串，缺省为空串 `""`（表示未归属
+会话）；非法值提交时抛 `InvalidTaskFieldError`（`field="session_id"`），任务不入库。
+`submit` / `submit_many` / `submit_batch` / `submit_chain` / `create_pending_task`，
+以及 `TaskScheduler` 的 `submit` / `submit_delayed` / `submit_at` / `submit_many` /
+`submit_chain` 接受该字段；`submit_batch` 结构化条目与 `submit_chain` 步骤可覆盖
+batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(session_id=...)` 为等值
+过滤（`""` 匹配未归属会话任务），`get_cost_summary(..., session_id=...)` 仅统计匹配
+会话；未传时行为与 v1.13 一致。旧 SQLite 库启动时自动补列并建 `idx_tasks_session`
+索引，旧任务按 `""` 读取；Memory / Redis 无需迁移。
 
 内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
 锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验
@@ -264,6 +278,7 @@ v1.13 预算字段：`max_cost` 为非负有限数字（拒绝 `bool`、负数�
 | `failure_reason` | string \| null | 业务失败原因 |
 | `task_type` | string | 业务类型（v1.7），未设置为 `""` |
 | `batch_id` | string | 批次 ID（v1.7），未设置为 `""` |
+| `session_id` | string | 会话 ID（v1.14），未设置为 `""` |
 | `tags` | array[string] | 业务标签（v1.7），无标签为 `[]` |
 | `metadata` | object | 任意 JSON 元数据（v1.7），无元数据为 `{}` |
 | `parent_task_id` | string \| null | 父任务 ID |
@@ -301,12 +316,16 @@ v1.13 预算字段：`max_cost` 为非负有限数字（拒绝 `bool`、负数�
 | :--- | :--- | :--- |
 | `task_type` | string \| null | 等值 |
 | `batch_id` | string \| null | 等值 |
+| `session_id` | string \| null | 等值（v1.14） |
 | `tags` | array[string] \| null | 同时包含全部标签（AND；单标签即包含） |
 | `status` | array[string] \| null | 状态 IN |
 | `task_group` | string \| null | 等值 |
 | `metadata` | object \| null | 仅限白名单键的等值匹配 |
 
 - 所有非空条件按 AND 组合；无条件的查询等价于按稳定顺序列出任务。
+- `list_tasks[_async](status=None, limit=100, offset=0, *, session_id=None)`（v1.14 起）
+  支持可选 `session_id`，按会话列出任务；排序、分页与 `query_tasks(TaskQuery(session_id=...))`
+  一致，不传时行为与旧版本相同。
 - 排序固定为 `created_at DESC, task_id ASC`（v1.4 稳定顺序契约），分页可复现。
 - `limit` 取值 1–1000（默认 100），`offset` ≥ 0；`query_tasks` 返回任务 JSON 列表
   （第 6 节），`count_tasks` 忽略分页返回匹配总数。
@@ -605,7 +624,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 上报字段：`tokens_in`、`tokens_out`、`api_calls`、`estimated_cost`、`currency`；多次上报按字段累加。
 - 每次上报发布 `task.cost_reported`，负载为本次增量。
 - `task.completed` 的负载在「上报过成本」时包装为 `{"result": ..., "cost": ...}`，否则保持「负载即结果」的原契约。
-- `pool.get_cost_summary(task_ids=None)` 返回：
+- `pool.get_cost_summary(task_ids=None, *, session_id=None)` 返回（v1.14 起支持按 `session_id` 过滤，传入时仅统计该会话任务；与 `task_ids` 同时给出取交集）：
 
 ```json
 {
@@ -884,7 +903,7 @@ terminal commit → outbox → publish → target ack → mark acked
 | `PARENT_NOT_SUCCESS` | 提交时父任务已失败/取消（v1.11） | `ParentTaskNotSuccessError` |
 | `IDEMPOTENCY_CONFLICT` | 同幂等键、不同提交参数 | `IdempotencyConflictError` |
 | `IDEMPOTENCY_KEY_INVALID` | 幂等键为空或超过 255 字符 | `InvalidTaskFieldError` |
-| `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `tags` / `metadata` / `max_cost` / `max_tokens` 非法或超限 | `InvalidTaskFieldError` |
+| `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `session_id` / `tags` / `metadata` / `max_cost` / `max_tokens` 非法或超限 | `InvalidTaskFieldError` |
 | `INVALID_PRIORITY` | 公开入口收到 `0..3` 以外的优先级（含系统保留带） | `InvalidPriorityError`（v1.9） |
 | `QUERY_FIELD_UNSUPPORTED` | 查询未登记索引的 metadata 键 | `UnsupportedQueryError` |
 | `WAIT_ALL_TIMEOUT` | `wait_all` 超过共享截止时间 | `WaitAllTimeoutError` |

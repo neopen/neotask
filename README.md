@@ -60,6 +60,7 @@
 - **Parent-Child Association** *(v1.1)* - Link tasks to a parent and query the relationship
 - **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
 - **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
+- **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
 - **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
 - **Periodic Slot Dedupe** *(v1.5)* - Multi-instance periodic runs are deduplicated by deterministic slot IDs
@@ -676,14 +677,14 @@ How the numbers are measured:
 | `pool.submit(data, parent_task_id=parent_id)`                | Submit a child task associated with a parent                 |
 | `pool.get_children(task_id)` / `pool.get_parent(task_id)`    | Query the parent-child relation                              |
 | `pool.report_cost(task_id, tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | Add cost usage to a task and emit `task.cost_reported` |
-| `pool.get_cost_summary(task_ids=None)`                       | Aggregate cost across selected tasks or all tasks             |
+| `pool.get_cost_summary(task_ids=None, *, session_id=None)`   | Aggregate cost across selected tasks or all tasks; `session_id` narrows to that session (intersection with `task_ids`, v1.14) |
 | `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | Explicit checkpoint write / latest-state read (works for process executors) |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | Resubmit with an external id and inject its latest checkpoint |
 | `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | Shared blackboard (Memory / SQLite / Redis; `_async` variants available; `blackboard_max_entries` caps global size with LRU eviction) |
 | `await neotask.wait_for_signal(signal, timeout=None)`        | Suspend the handler in `waiting` until a signal arrives; returns the signal payload |
 | `pool.signal(task_id, payload=None)`                         | Wake a `waiting` task and re-enqueue it (first come, first served) |
-| `pool.list_tasks(status=None, limit=100, offset=0)`          | List tasks, optionally filtered by status (e.g. `"waiting"`); unknown names raise `ValueError` |
-| `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
+| `pool.list_tasks(status=None, limit=100, offset=0, *, session_id=None)` | List tasks, optionally filtered by status (e.g. `"waiting"`) and/or `session_id` (v1.14); unknown status names raise `ValueError` |
+| `pool.submit(..., task_type="etl", batch_id="b1", session_id="chat-7", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; `session_id` added in v1.14 (≤ 128 chars); the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | Per-task retry overrides (fall back to global config when omitted) |
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 retry policy (conflicts with explicit `max_retries`/`retry_delay` raise) |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
@@ -691,7 +692,7 @@ How the numbers are measured:
 | `neotask.remaining_budget()`                                 | Read-only budget snapshot inside a handler (v1.13 C2; async / thread; returns `None` without a budget cap or outside execution context) |
 | `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; includes optional `budget` when a cap is configured, v1.13 C2) |
 | `pool.update_priority(task_id, priority)`                    | v1.11 change a `PENDING` task's user priority (0–3; best-effort queue reorder) |
-| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
+| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / session (v1.14) / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | Await many tasks with one shared deadline; results follow input order (`None` for missing), timeout raises `WaitAllTimeoutError` |
 | `pool.iter_results_async(task_ids, timeout=None)`            | Async generator yielding result views in completion order; timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`) without cancelling tasks (v1.13) |
@@ -727,7 +728,7 @@ A few behaviors are easy to trip over, so they are documented explicitly:
 - **`get_result` vs `wait_for_result`**: `wait_for_result(task_id)` returns the
   executor's raw value, while `get_result(task_id)` returns a metadata wrapper
   dict `{task_id, status, result, error, error_info, failure_reason, task_type,
-  batch_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
+  batch_id, session_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
   queue_wait_ms, duration_ms, created_at, completed_at}` — the real payload is
   under `result`. `error_info` carries the v1.7 structured error
   (`{code, exception_type, retryable, traceback}`) for failed tasks.
@@ -805,6 +806,16 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   Capacity guidance: start with `blackboard_max_entries=1000~10000` (size by average
   value and memory budget; keep individual values under ~10KB), prefer `ttl` for
   short-lived data, and note the Redis cap is shared across processes.
+- **Session dimension (v1.14)**: pass optional `session_id` (≤ 128 chars) to
+  `submit[_async]`, `submit_many`, `submit_batch`, `submit_chain` and the scheduler
+  entry points; tasks keep `session_id` in task JSON and result views, with `""`
+  for legacy/unset tasks. `list_tasks(session_id=...)` and
+  `TaskQuery(session_id=...)` filter by session (stable order and pagination
+  unchanged), and `get_cost_summary(session_id=...)` aggregates only that session
+  (intersect with `task_ids` when both are given). Old SQLite databases add the
+  column automatically; omitting `session_id` keeps v1.13 digest and API behavior.
+  Align Blackboard scopes with `scope=f"session:{session_id}"` when tasks in one
+  session share context.
 - **Graceful shutdown scope**: `shutdown(graceful=True)` drains tasks that are
   already enqueued (pending + running) before returning. Unexpired delayed
   tasks and periodic/cron schedules are **not** fired during shutdown — cancel

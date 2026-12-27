@@ -1011,7 +1011,7 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 **P0**
 
 - **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。（端口与三后端已实现，随 v1.14.0 发布）
-- **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。
+- **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。（已实现三后端与迁移，随 v1.14.0 发布）
 - **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。
 
 **P1**

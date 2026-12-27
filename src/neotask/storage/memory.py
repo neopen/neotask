@@ -68,7 +68,6 @@ from neotask.storage.base import (
     waiting_timeout_at,
 )
 
-
 #: 写回存储时需从调用方对象隔离的可变容器字段。其余字段（状态枚举、时间戳、
 #: 字符串、标量）不可变或按不可变对待，直接共享引用即可。整对象 ``clone()`` 会
 #: 对每个容器走一遍 ``copy.deepcopy``，而无缓存持有旧容器引用时属于纯浪费；
@@ -523,7 +522,9 @@ class MemoryTaskRepository(TaskRepository):
             )
         return children[offset:offset + limit]
 
-    async def cost_summary(self, task_ids=None) -> Dict:
+    async def cost_summary(
+            self, task_ids=None, *, session_id: Optional[str] = None
+    ) -> Dict:
         """内存后端直接遍历字典聚合，无需反序列化"""
         summary = new_cost_summary()
         with self._lock:
@@ -535,6 +536,8 @@ class MemoryTaskRepository(TaskRepository):
                     if task_id in self._tasks
                 ]
             for task in tasks:
+                if session_id is not None and task.session_id != session_id:
+                    continue
                 record_task_cost(summary, task)
         return summary
 

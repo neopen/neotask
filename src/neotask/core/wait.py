@@ -52,6 +52,7 @@ def build_result_view(task: Task) -> Dict[str, Any]:
         "failure_reason": task.failure_reason,
         "task_type": task.task_type,
         "batch_id": task.batch_id,
+        "session_id": task.session_id,
         "tags": list(task.tags or []),
         "metadata": dict(task.metadata or {}),
         "parent_task_id": task.parent_task_id,

@@ -67,8 +67,8 @@ _TASK_COLUMNS = {
     "checkpoint_version", "parent_task_id", "parent_trigger",
     "estimated_cost", "cost_tracking", "max_cost", "max_tokens",
     "queue_wait_ms", "duration_ms",
-    "restore_pending", "task_group", "task_type", "batch_id", "tags",
-    "metadata", "max_retries", "retry_delay", "retry_backoff",
+    "restore_pending", "task_group", "task_type", "batch_id", "session_id",
+    "tags", "metadata", "max_retries", "retry_delay", "retry_backoff",
     "retry_max_delay", "error_info", "lock_fence", "executor_options",
 }
 
@@ -79,11 +79,11 @@ _TASK_INSERT_COLUMNS_SQL = (
     "progress_message, failure_reason, checkpoint_version, parent_task_id, "
     "estimated_cost, cost_tracking, queue_wait_ms, duration_ms, "
     "signal_timeout_at, restore_pending, task_group, task_type, batch_id, "
-    "tags, metadata, max_retries, retry_delay, error_info, lock_fence, "
-    "executor_options, progress_step, progress_total_steps, parent_trigger, "
-    "retry_backoff, retry_max_delay, max_cost, max_tokens"
+    "session_id, tags, metadata, max_retries, retry_delay, error_info, "
+    "lock_fence, executor_options, progress_step, progress_total_steps, "
+    "parent_trigger, retry_backoff, retry_max_delay, max_cost, max_tokens"
 )
-_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(40))
+_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(41))
 _TASK_INSERT_SQL = (
     "INSERT OR IGNORE INTO tasks (" + _TASK_INSERT_COLUMNS_SQL + ") "
     "VALUES (" + _TASK_INSERT_VALUES_SQL + ")"
@@ -111,6 +111,8 @@ _NEW_TASK_COLUMNS = (
     # v1.7.0：结构化元数据（可索引字段 + JSON 容器）、逐任务重试覆盖、结构化错误
     ("task_type", "TEXT"),
     ("batch_id", "TEXT"),
+    # v1.14.0：会话 ID（可索引）；旧行按 "" 读取
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
     ("tags", "TEXT"),
     ("metadata", "TEXT"),
     ("max_retries", "INTEGER"),
@@ -417,6 +419,7 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "restore_pending": row.get("restore_pending", 1),
         "task_type": row.get("task_type"),
         "batch_id": row.get("batch_id"),
+        "session_id": row.get("session_id"),
         "tags": row.get("tags"),
         "metadata": row.get("metadata"),
         "max_retries": row.get("max_retries"),
@@ -609,6 +612,7 @@ class SQLiteTaskRepository(TaskRepository):
             "key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(task_type)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(task_group)",
         )
         for statement in statements:
@@ -764,6 +768,7 @@ class SQLiteTaskRepository(TaskRepository):
             getattr(task, 'group', None),
             getattr(task, 'task_type', '') or "",
             getattr(task, 'batch_id', '') or "",
+            getattr(task, 'session_id', '') or "",
             json.dumps(list(task.tags or []), ensure_ascii=False),
             json.dumps(
                 dict(task.metadata or {}), ensure_ascii=False, default=str
@@ -1440,6 +1445,9 @@ class SQLiteTaskRepository(TaskRepository):
         if query.batch_id is not None:
             clauses.append("batch_id = ?")
             params.append(query.batch_id)
+        if query.session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(query.session_id)
         if query.task_group is not None:
             clauses.append("task_group = ?")
             params.append(query.task_group)
@@ -1732,21 +1740,29 @@ class SQLiteTaskRepository(TaskRepository):
             for row in rows
         ]
 
-    async def cost_summary(self, task_ids=None) -> Dict[str, Any]:
+    async def cost_summary(
+            self,
+            task_ids=None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """成本聚合：金额与计数下推 SQL，明细 JSON 在 Python 侧累加"""
         if task_ids is not None:
             # 指定任务列表时复用基类（按主键逐条读取，无需全表扫描）
-            return await super().cost_summary(task_ids)
+            return await super().cost_summary(task_ids, session_id=session_id)
 
         await self._ensure_init()
         conn: Any = self._conn
+        where = "WHERE session_id = ?" if session_id is not None else ""
+        params: Tuple[Any, ...] = (session_id,) if session_id is not None else ()
         cursor = await conn.execute(
             "SELECT COUNT(*), "
             "COALESCE(SUM(estimated_cost), 0), "
             "SUM(CASE WHEN estimated_cost <> 0 "
             "OR (cost_tracking IS NOT NULL AND cost_tracking <> '') "
             "THEN 1 ELSE 0 END) "
-            "FROM tasks"
+            f"FROM tasks {where}",
+            params,
         )
         try:
             row = await cursor.fetchone()
@@ -1759,9 +1775,12 @@ class SQLiteTaskRepository(TaskRepository):
             summary["tasks_with_cost"] = int(row[2] or 0)
             summary["estimated_cost"] = float(row[1] or 0.0)
 
+        detail_where = "cost_tracking IS NOT NULL AND cost_tracking <> ''"
+        if session_id is not None:
+            detail_where = f"session_id = ? AND {detail_where}"
         cursor = await conn.execute(
-            "SELECT cost_tracking FROM tasks "
-            "WHERE cost_tracking IS NOT NULL AND cost_tracking <> ''"
+            f"SELECT cost_tracking FROM tasks WHERE {detail_where}",
+            params,
         )
         try:
             rows = await cursor.fetchall()

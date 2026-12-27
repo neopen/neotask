@@ -126,9 +126,10 @@ def _metadata_index_value(key: str, value: Any) -> str:
 def _query_index_pairs(task_dict: Dict[str, Any]) -> List[str]:
     """把任务的可索引字段展开成 ``[set_key, task_id, ...]``。
 
-    ``task_type`` / ``batch_id`` / ``group`` 为空不建索引；标签逐项、
-    metadata 逐键（值为规范化 JSON）。这些字段创建后不再变更，因此只在新
-    建路径与删除路径维护成员关系。
+    ``task_type`` / ``batch_id`` / ``group`` 为空不建索引；``session_id`` 为空串时
+    仍建索引（空串表示未归属会话，支持按 ``session_id=""`` 查询旧任务/未归属任务）；
+    标签逐项、metadata 逐键（值为规范化 JSON）。这些字段创建后不再变更，因此只在
+    新建路径与删除路径维护成员关系。
     """
     task_id = str(task_dict.get("task_id") or "")
     if not task_id:
@@ -136,16 +137,17 @@ def _query_index_pairs(task_dict: Dict[str, Any]) -> List[str]:
 
     pairs: List[str] = []
 
-    def add(dimension: str, value: Any) -> None:
+    def add(dimension: str, value: Any, *, allow_empty: bool = False) -> None:
         if value is None:
             return
         text = str(value)
-        if not text:
+        if not text and not allow_empty:
             return
         pairs.extend([_query_index_key(dimension, text), task_id])
 
     add("type", task_dict.get("task_type"))
     add("batch", task_dict.get("batch_id"))
+    add("session", task_dict.get("session_id"), allow_empty=True)
     add("group", task_dict.get("task_group"))
     for tag in task_dict.get("tags") or ():
         add("tag", tag)
@@ -2042,6 +2044,8 @@ class RedisTaskRepository(TaskRepository):
             sets.append(_query_index_key("type", query.task_type))
         if query.batch_id is not None:
             sets.append(_query_index_key("batch", query.batch_id))
+        if query.session_id is not None:
+            sets.append(_query_index_key("session", query.session_id))
         if query.task_group is not None:
             sets.append(_query_index_key("group", query.task_group))
         for tag in query.normalized_tags():

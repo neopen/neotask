@@ -59,6 +59,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已发布（2026-12-18），见 v1.12 计划 |
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
+| v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 规划中，见 [evolution-roadmap.md](./evolution-roadmap.md) |
 | v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 待发布：C1–C6 已实现（四端口、Redis Streams 与 HTTPS Webhook 适配器、多目标出站、任务级暂停/恢复、指标/结构化日志、混沌/性能/示例/升级指南，2026-12-22）；真实 NeoFlow 0.3 联调通过（成功/取消/Lease/Checkpoint/Inventory/pause-resume，5 例） |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
@@ -67,6 +68,8 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 **维护策略**：`releases/release_1.x` 只维护**当前最新的 1.x minor**（补丁版，`always-bump-patch`）。
 新 minor（如 1.8.0）发布后，维护线同步到该版本，上一 minor（如 1.7.x）即停止补丁支持；
 hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，不单独开维护分支。
+
+> **v1.14 起**：产品决定开放 1.x 新功能 minor（v1.14）；`always-bump-patch` 补丁约束仍适用于 1.13.x 及之前的维护，1.14 的功能提交走 1.x minor 发布流程。候选与判定标准见 [evolution-roadmap.md](./evolution-roadmap.md)。
 
 ---
 
@@ -995,6 +998,28 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
   （`tests/unit/test_agent_practice_examples.py` 自动实跑）；不改核心，不新增契约字段/错误码。
 - **延后项**：跨进程共享速率限制（单节点边界之外，归 2.0 / 伴随包评估）、SQLite C4b 写批处理
   （另立计划）、多父 fan-in / DAG（2.0 / NeoFlow）；强制中断、产物存储与 LLM 网关不在 v1.13 范围。
+
+## 七点六之五、v1.14.0 — 1.x 本地数字员工底座（规划中）
+
+> 完整规划与判定标准见 [evolution-roadmap.md](./evolution-roadmap.md)。
+> 定位：在 1.x 独立 SDK 范围内补本地数字员工能力；不依赖 NeoFlow / `neotask.flow` / `PAUSED`，不扩张单节点边界，线协议只做可选增量。
+
+**P0**
+
+- **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。
+- **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。
+- **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。
+
+**P1**
+
+- **Evals 写读链路**：`report_evaluation()` / `get_evaluation_summary()`、可选 evaluation 字段与事件透传、`explain_task` 展示；不解释分数、不参与调度。
+- **只读 Analytics**：extras `neotask[analytics]` 消费 Durable Events / Outbox，按 task_type / session / group 聚合成功率、重试率、token 成本。
+- **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。
+- **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。
+
+**P2（按需）**：向量记忆 extras（`neotask[vector-pg]`）、HITL 等待元数据（`waiting_reason` / `prompt`）、agent 身份元数据（`agent_id` / `agent_version`）、链级 / Session 预算继承、MCP 适配 extras（`neotask[mcp]`，另议）。
+
+**非目标**：DAG / 多父 fan-in、跨进程共享限流、全局配额、任务级 `PAUSED`、`neotask.flow` 跨面能力、沙箱运行时进 core、领域 rubric / verify 规则。
 
 ## 七点七、伴随组件 neotask-sandbox 1.0 — 沙箱资源核心（可选）
 

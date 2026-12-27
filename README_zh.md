@@ -566,6 +566,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
 - **预算辅助（C2 已实现）**：执行体内 `neotask.remaining_budget()` 返回只读快照（async / thread 可见，无预算或上下文外为 `None`；process 执行器改用 `pool.report_cost` 上报，同样触发预算判定）；`explain_task` 仅在配置预算时附加可选 `budget` 段，`schema_version` 保持 1；结果视图不新增预算字段。
 - **重试分类（C3 已实现）**：执行体抛 `NonRetryableError` 时直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=null`），不重试、不进死信、`retry_count` 不变；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变，`retryable=True` 时走既有自动重试/退避链路并保留 `error_info.code="BUSINESS_FAILURE"` / `retryable=true` 与 `failure_reason`，重试耗尽后进入既有死信，重试成功清除 `failure_reason`。`pool.report_failure[_async]` 仅支持直接失败（不提供 `retryable` 参数，父进程无法保证执行器状态与锁语义）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
 - **智能体实践（C4 已实现）**：[智能体嵌入指南](https://task.helpenx.com/docs/v1.0/agent-embedding/) 覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
+- **验证 / 反思配方（v1.14，文档 + 示例）**：指南 §16 给出宿主侧 `@with_verifier` 装饰器，以 `submit_chain` + checkpoint + `rollback_checkpoint(reason=...)` 组合 `NonRetryableError`（质量拒绝）与 `report_failure(..., retryable=True)`（验证临时故障）；可运行示例 `examples/40_verify_reflect_recipe.py`，仍不新增核心 API。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
 
 ### 可靠持久化事件（v1.6，默认关闭）

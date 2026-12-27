@@ -302,7 +302,7 @@ timeline
                                  : NonRetryableError 与可重试业务失败
                                  : 智能体嵌入实践
 
-    section v1.14（已实现，待发布）
+    section v1.14（已发布）
         1.x 本地数字员工底座 : Blackboard 端口与 Redis / SQLite 后端
                              : Session 维度与聚合
                              : Evals 上报与汇总

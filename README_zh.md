@@ -15,7 +15,7 @@
   <p align="center">
     <a href="https://github.com/neopen/neotask/blob/main/README.md" target="_blank">English</a> •
     <a href="https://task.helpenx.com" target="_blank">官网</a> •
-<a href="https://task.helpenx.com/docs/latest/" target="_blank">文档</a> •
+<a href="https://task.helpenx.com/docs/v1.0/" target="_blank">文档</a> •
     <a href="https://github.com/neopen/neotask/discussions" target="_blank">社区</a> •
     <a href="https://github.com/neopen/neotask/issues/" target="_blank">反馈</a>
   </p>
@@ -187,7 +187,7 @@ flowchart TB
 
 **图注**：NeoTask 是可独立自足的本地执行 SDK —— DAG 拆解、任务下发与状态推进属于上层**控制面**（NeoFlow），NeoTask 仅作为**执行面**与其对接（拉取任务 → 执行 Handler → 上报事件）。若需要 DAG 支持，请升级 2.0 版本，并配合 NeoFlow。
 
-> 唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情、signal / cancel / retry 与持久化事件只读视图，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [API 参考](https://task.helpenx.com/docs/latest/api-reference/)。
+> 唯一的界面是可选的**单节点操作台**（`neotask[ui]`），面向当前节点提供任务详情、signal / cancel / retry 与持久化事件只读视图，写操作记入审计日志并可选用 token 保护；不做跨节点视图，也不提供删除操作。安装后用 `neotask webui --executor 模块:函数` 直接启动，或把 `WebUIServer` 嵌入已有进程。任务与事件的线协议在 1.x 内冻结，详见 [API 参考](https://task.helpenx.com/docs/v1.0/api-reference/)。
 
 ```mermaid
 timeline
@@ -301,7 +301,7 @@ timeline
 
 ## 快速上手
 
-详细使用方式 请参阅 [文档](https://task.helpenx.com/docs/latest/quickstart/)
+详细使用方式 请参阅 [文档](https://task.helpenx.com/docs/v1.0/quickstart/)
 
 ### 安装
 
@@ -318,9 +318,9 @@ pip install neotask[redis]
 pip install neotask[full]
 ```
 
-PyPI 发布包已内嵌固定版本的 HelpenX Shared Contracts `v0.4.0` 契约包（发布构建时从 `https://contracts.helpenx.com` 拉取并校验），安装后 `load_contract_bundle()` 可离线使用。源码运行时若未生成契约包，会在首次加载时从站点拉取固定版本到本地缓存；设置 `NEOTASK_CONTRACTS_DIR` 可覆盖为外部目录。详见 [HelpenX 契约适配层](https://task.helpenx.com/docs/latest/helpenx-contract-adapter/#contract-bundle)。
+PyPI 发布包已内嵌固定版本的 HelpenX Shared Contracts `v0.4.0` 契约包（发布构建时从 `https://contracts.helpenx.com` 拉取并校验），安装后 `load_contract_bundle()` 可离线使用。源码运行时若未生成契约包，会在首次加载时从站点拉取固定版本到本地缓存；设置 `NEOTASK_CONTRACTS_DIR` 可覆盖为外部目录。详见 [HelpenX 契约适配层](https://task.helpenx.com/docs/v1.0/helpenx-contract-adapter/#contract-bundle)。
 
-版本线约束：长期维护的 1.x 建议固定 `pip install "neotask>=1.13,<2"`，2.x 固定 `pip install "neotask>=2,<3"`。两条版本线共用同一固定版本的 Shared Contracts 基线（`0.4.0`）；`PAUSED` 与 `neotask.flow` 属于 2.x 独立能力，详见 [1.x / 2.x 跨版本兼容](https://task.helpenx.com/docs/latest/helpenx-contract-adapter/#version-compatibility)。
+版本线约束：长期维护的 1.x 建议固定 `pip install "neotask>=1.13,<2"`，2.x 固定 `pip install "neotask>=2,<3"`。两条版本线共用同一固定版本的 Shared Contracts 基线（`0.4.0`）；`PAUSED` 与 `neotask.flow` 属于 2.x 独立能力，详见 [1.x / 2.x 跨版本兼容](https://task.helpenx.com/docs/v1.0/helpenx-contract-adapter/#version-compatibility)。
 
 
 
@@ -447,7 +447,7 @@ async def main():
 - 异步端点用 `*_async`，普通线程用同步 `wait_for_result`；不要池内事件循环里调同步 API；
 - process 执行器不跨进程传播 ContextVar，`current_task()` 返回 `None`。
 
-FastAPI / LangGraph 适配、同步等待、TTL/purge、死信 UI 与容器化配方见[智能体嵌入指南](https://task.helpenx.com/docs/latest/agent-embedding/)；可运行示例见
+FastAPI / LangGraph 适配、同步等待、TTL/purge、死信 UI 与容器化配方见[智能体嵌入指南](https://task.helpenx.com/docs/v1.0/agent-embedding/)；可运行示例见
 `examples/30_fastapi_embed.py`、`31_agent_chain.py`、`32_progress_steps.py`。
 
 运维入口：
@@ -517,7 +517,7 @@ with TaskPool(handler, config) as pool:
 
 ### 流式结果回收、预算护栏、重试分类与智能体实践（v1.13.0）
 
-> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）、重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）与智能体实践（[智能体嵌入指南](https://task.helpenx.com/docs/latest/agent-embedding/) + 示例 37–39）已随 v1.13.0 发布（2026-12-20，C1–C4）；详见 [v1.13 计划](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-plan.md) 与 [测试报告](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-test-report-2026-12-20.md)。
+> 流式结果回收（`iter_results_async` / `as_completed`）、预算护栏（`max_cost` / `max_tokens`）、重试分类（`NonRetryableError` / `report_failure(..., retryable=True)`）与智能体实践（[智能体嵌入指南](https://task.helpenx.com/docs/v1.0/agent-embedding/) + 示例 37–39）已随 v1.13.0 发布（2026-12-20，C1–C4）；详见 [v1.13 计划](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-plan.md) 与 [测试报告](https://github.com/neopen/neotask/blob/main/docs/neotask-v1.13-test-report-2026-12-20.md)。
 
 ```python
 for view in pool.as_completed(ids, timeout=30):        # 同步迭代（外部线程调用）
@@ -530,7 +530,7 @@ async for view in pool.iter_results_async(ids, timeout=30):  # 异步生成器
 - **预算护栏（可选开启，C2 已实现）**：任务级 `max_cost` / `max_tokens`，提交时校验并持久化（拒绝 bool、负数、NaN/Inf 与错误类型，非法抛 `InvalidTaskFieldError`；SQLite 老库自动补列）；在 `TaskLifecycleManager.apply_cost` 单点判定（严格大于，等于上限不触发），越界以 `FAILED` + `BUDGET_EXCEEDED`（`retryable=false`、`failure_reason="budget_exceeded"`）终结，保留已累计成本、不自动重试、不进死信；终态任务追加成本不改写状态/错误；协作式，在成本上报/任务收尾时生效，不强制中断在途模型调用。
 - **预算辅助（C2 已实现）**：执行体内 `neotask.remaining_budget()` 返回只读快照（async / thread 可见，无预算或上下文外为 `None`；process 执行器改用 `pool.report_cost` 上报，同样触发预算判定）；`explain_task` 仅在配置预算时附加可选 `budget` 段，`schema_version` 保持 1；结果视图不新增预算字段。
 - **重试分类（C3 已实现）**：执行体抛 `NonRetryableError` 时直接 `FAILED`（`error_info.code="NON_RETRYABLE_ERROR"`、`retryable=false`、`failure_reason=null`），不重试、不进死信、`retry_count` 不变；`neotask.report_failure(reason, detail="", *, retryable=False)` 默认行为不变，`retryable=True` 时走既有自动重试/退避链路并保留 `error_info.code="BUSINESS_FAILURE"` / `retryable=true` 与 `failure_reason`，重试耗尽后进入既有死信，重试成功清除 `failure_reason`。`pool.report_failure[_async]` 仅支持直接失败（不提供 `retryable` 参数，父进程无法保证执行器状态与锁语义）；`explain_task` 对 `NON_RETRYABLE_ERROR` 给出确定性建议，HelpenX 契约映射为 `PERMANENT / retryable=false`。
-- **智能体实践（C4 已实现）**：[智能体嵌入指南](https://task.helpenx.com/docs/latest/agent-embedding/) 覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
+- **智能体实践（C4 已实现）**：[智能体嵌入指南](https://task.helpenx.com/docs/v1.0/agent-embedding/) 覆盖流式消费、预算护栏、重试分类、产物引用、取消边界与追踪透传；可运行示例 `examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py`（断言由单元测试自动实跑）；不新增核心 API 或契约字段。
 - 不在本版：跨进程共享速率限制、SQLite C4b 写批处理、多父 fan-in / DAG、强制中断、产物存储与 LLM 网关。
 
 ### 可靠持久化事件（v1.6，默认关闭）
@@ -565,10 +565,10 @@ with TaskPool(executor=my_executor, config=config) as pool:
 neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
 ```
 
-事件独立于任务行保留，并按自身保留策略清理；容量超限抛 `EventStoreFullError`而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。详见 [可靠持久化事件](https://task.helpenx.com/docs/latest/event-store/)。
+事件独立于任务行保留，并按自身保留策略清理；容量超限抛 `EventStoreFullError`而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。详见 [可靠持久化事件](https://task.helpenx.com/docs/v1.0/event-store/)。
 
 v1.9 新增系统内部保留优先级、事件/锁/死信运维入口、诊断信息包、逻辑备份/迁移（`neotask backup|restore|migrate`）与
-单机多进程部署。参见 [版本路线图](https://task.helpenx.com/docs/latest/roadmap/) 与 [单机多进程部署](https://task.helpenx.com/docs/latest/deployment/)。
+单机多进程部署。参见 [版本路线图](https://task.helpenx.com/docs/v1.0/roadmap/) 与 [单机多进程部署](https://task.helpenx.com/docs/v1.0/deployment/)。
 
 ### 轻量性能自测
 
@@ -647,7 +647,7 @@ print(result.format())        # result.to_dict() 可直接 json.dumps
 | `scheduler.submit_interval(data, interval_seconds)`          | 提交周期任务                                                 |
 | `scheduler.submit_cron(data, cron_expr)`                     | 提交 Cron 任务                                               |
 
-详细 API 文档见[这里](https://task.helpenx.com/docs/latest/api-reference/)
+详细 API 文档见[这里](https://task.helpenx.com/docs/v1.0/api-reference/)
 
 ### 批量提交语义
 
@@ -711,7 +711,7 @@ config = TaskPoolConfig(
 pool = TaskPool(executor=process, config=config)
 ```
 
-详细使用示例请参阅 [文档](https://task.helpenx.com/docs/latest/configuration/)
+详细使用示例请参阅 [文档](https://task.helpenx.com/docs/v1.0/configuration/)
 
 
 
@@ -823,7 +823,7 @@ Apache License 2.0 © 2026 neopen（余一叶知秋尽）
 
 - 项目：https://github.com/neopen/neotask
 - 官网：https://task.helpenx.com/
-- 文档：https://task.helpenx.com/docs/latest/
+- 文档：https://task.helpenx.com/docs/v1.0/
 - 邮箱：neopen.dev@gmail.com
 - 博客: https://pengline.cn/
 - 星阵万象: https://helpenx.com/

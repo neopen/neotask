@@ -6,6 +6,30 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.14.0](https://github.com/neopen/neotask/compare/v1.13.0...v1.14.0) (2026-12-27)
+
+
+### Features (新功能)
+
+* **analytics:** v1.14 新增只读本地质量报表与成本事件持久化 ([3592900](https://github.com/neopen/neotask/commit/3592900161d390ea6b9c19d5bf2ffc4a02b99f17))
+* **blackboard:** v1.14 端口化并支持 Memory/SQLite/Redis 三后端 ([1f8e3e9](https://github.com/neopen/neotask/commit/1f8e3e9e201b3c28eeacd5350b361b307306e726))
+* **checkpoint:** v1.14 新增历史版本读取与带原因回退 ([c139b38](https://github.com/neopen/neotask/commit/c139b38800396c82c4221cb86c09fb7d1208842d))
+* **contracts:** 构建期同步 Shared Contracts 包并内嵌到 PyPI 发行包 ([27b1c00](https://github.com/neopen/neotask/commit/27b1c00175115cfba1b4cf698f83e3d1950575c9))
+* **evals:** v1.14 新增评估上报与汇总读写链路 ([b9344be](https://github.com/neopen/neotask/commit/b9344be02e9dbc119fa7ef5bd010cd95c46dbebb))
+* **session:** v1.14 新增 session_id 维度查询与成本聚合 ([491d9b5](https://github.com/neopen/neotask/commit/491d9b52d5cc8a94aafeb7fbbc3653e938c12583))
+
+
+### Bug Fixes (问题修复)
+
+* **compat:** 1.x 明确拒绝 PAUSED 并补充跨版本兼容测试 ([05d739e](https://github.com/neopen/neotask/commit/05d739e8618eff961700a1c24aa295b38a2ef3bf))
+* **examples:** 修正 wait_all 结果视图用法匹配列表契约 ([33e5fb6](https://github.com/neopen/neotask/commit/33e5fb6406b32c74d024f38aa7eb76cacd90b6f2))
+* **redis:** 使用阻塞连接池避免高并发下立即报连接池耗尽 ([9f85b61](https://github.com/neopen/neotask/commit/9f85b619eecdb0c55df6a5b5ff6122bf15c07df5))
+
+
+### Performance Improvements (性能优化)
+
+* **sqlite:** v1.14 C4b 实现可选组提交写批处理 ([f65590a](https://github.com/neopen/neotask/commit/f65590a7874c2bebfd12a99018db5fd60293fddf))
+
 ## [1.13.0](https://github.com/neopen/neotask/compare/v1.12.0...v1.13.0) (2026-12-20)
 
 

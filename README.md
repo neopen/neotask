@@ -63,6 +63,7 @@
 - **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
 - **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
 - **Evals Write/Read Path** *(v1.14)* - `report_evaluation` stores a latest-wins `{score, labels, evaluator}` object on a task (terminal tasks allowed), emits `task.evaluation_reported`, exposes it in task JSON / result views / `explain_task`, and aggregates with `get_evaluation_summary`; scores are not interpreted and never affect scheduling
+- **Read-only Analytics** *(v1.14)* - `neotask analytics` (and `neotask.contrib.analytics.build_quality_report`) consumes durable events read-only and aggregates success rate, retry rate and token cost by `task_type` / `session` / `group` with a `--min-samples` cold-start threshold; `task.cost_reported` is now persisted with durable events for accurate retry/late cost totals
 - **SQLite Group Commit** *(v1.14, opt-in)* - Batches concurrent SQLite transactions into fewer `BEGIN/COMMIT` cycles (`sqlite_group_commit`, default off); failures roll back the batch and replay item-by-item in order
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
 - **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
@@ -614,6 +615,15 @@ Inspect events without starting the pool, or read them through the operations pa
 
 ```bash
 neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
+```
+
+Build a read-only local quality report from the same durable events (success rate,
+retry rate and token cost grouped by `task_type` / `session` / `group`; groups with
+fewer than `--min-samples` terminal tasks are marked `cold_start` and hide rates):
+
+```bash
+neotask analytics --storage sqlite --sqlite-path tasks.db --min-samples 20
+neotask analytics --storage sqlite --sqlite-path tasks.db --json
 ```
 
 Events outlive task rows and are pruned by their own retention policy; capacity rejections raise `EventStoreFullError` instead of silently dropping events, and dead letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See

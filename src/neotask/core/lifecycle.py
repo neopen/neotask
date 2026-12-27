@@ -1628,7 +1628,11 @@ class TaskLifecycleManager:
 
         self._merge_cost(task, cost)
         await self._task_repo.save_fields(
-            task, ("estimated_cost", "cost_tracking")
+            task,
+            ("estimated_cost", "cost_tracking"),
+            events=self._event_drafts(
+                EventType.COST_REPORTED, task_id, dict(cost)
+            ),
         )
         if self._cache_enabled:
             self._cache_put(task_id, task)

@@ -1126,9 +1126,11 @@ class TestDurableEventsOrdering:
         assert [record.event_type for record in records] == [
             EventType.CREATED,
             EventType.STARTED,
+            EventType.COST_REPORTED,
             EventType.FAILED,
         ]
-        assert [record.sequence for record in records] == [1, 2, 3]
+        assert [record.sequence for record in records] == [1, 2, 3, 4]
+        assert records[2].data["estimated_cost"] == pytest.approx(0.75)
         failed_data = records[-1].data
         assert failed_data["error_info"]["code"] == (
             TaskErrorCode.BUDGET_EXCEEDED
@@ -1169,10 +1171,12 @@ class TestDurableEventsOrdering:
         assert [record.event_type for record in records] == [
             EventType.CREATED,
             EventType.STARTED,
+            EventType.COST_REPORTED,
             EventType.FAILED,
         ]
-        assert [record.sequence for record in records] == [1, 2, 3]
-        assert latest_sequence == 3
+        assert [record.sequence for record in records] == [1, 2, 3, 4]
+        assert latest_sequence == 4
+        assert records[2].data["tokens_in"] == 6
         failed_data = records[-1].data
         assert failed_data["error_info"]["code"] == (
             TaskErrorCode.BUDGET_EXCEEDED

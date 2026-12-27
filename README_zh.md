@@ -50,6 +50,7 @@
 - **共享上下文（Blackboard）** *(v1.1；v1.14 起三后端)* - 支持 Memory / SQLite / Redis 后端、scope 命名空间（task / group / session）、可选 TTL 与 `max_entries` LRU 淘汰
 - **Session 维度** *(v1.14)* - 任务可选 `session_id`（≤128 字符），支持按会话查询（`TaskQuery` / `list_tasks(session_id=...)`）与成本聚合（`get_cost_summary(session_id=...)`），可与 Blackboard `scope="session:<id>"` 联动
 - **Evals 写读链路** *(v1.14)* - `report_evaluation` 在任务上写入最新 `{score, labels, evaluator}`（终态可写），发布 `task.evaluation_reported`，并透传任务 JSON / 结果视图 / `explain_task`；`get_evaluation_summary` 聚合评估结果，不解释分数、不参与调度
+- **只读 Analytics / 本地质量报表** *(v1.14)* - `neotask analytics`（及 `neotask.contrib.analytics.build_quality_report`）只读消费持久化事件，按 `task_type` / `session` / `group` 聚合成功率、重试率与 token 成本，`--min-samples` 控制冷启动样本量下限；`task.cost_reported` 自 v1.14 起随持久化事件写入，保证重试与补报成本完整累计
 - **SQLite 组提交** *(v1.14，可选，默认关闭)* - 并发 SQLite 事务合并为更少的 BEGIN/COMMIT 提交（`sqlite_group_commit`）；批内失败时整批回滚并按序逐条重放
 - **人工介入** *(v1.3)* - 任务可等待外部信号唤醒，并释放 worker 槽位
 - **分组限流** *(v1.5)* - 按业务分组限制进程内并发与启动速率
@@ -597,6 +598,13 @@ with TaskPool(executor=my_executor, config=config) as pool:
 
 ```bash
 neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
+```
+
+基于同一份持久化事件生成只读本地质量报表（按 `task_type` / `session` / `group` 聚合成功率、重试率与 token 成本；终态样本量低于 `--min-samples` 的分组标记 `cold_start` 且不给出比率）：
+
+```bash
+neotask analytics --storage sqlite --sqlite-path tasks.db --min-samples 20
+neotask analytics --storage sqlite --sqlite-path tasks.db --json
 ```
 
 事件独立于任务行保留，并按自身保留策略清理；容量超限抛 `EventStoreFullError`而不是静默丢事件；死信可用 `pool.replay_dead_letter(event_id, consumer)` 重放。详见 [可靠持久化事件](https://task.helpenx.com/docs/v1.0/event-store/)。

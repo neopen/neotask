@@ -535,7 +535,8 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 信封其余字段与 8.1 一致；`task_id` 必填，沙箱级事件不进入该存储。
 - 持久化的生命周期事件为 `created` / `started` / `completed` / `failed` / `cancelled` /
   `retry` / `status_changed` / `waiting` / `signal_received` / `signal_reverted` /
-  `deleted`。`reclaimed`、`checkpointed`、`cost_reported` 与 `evaluation_reported`（v1.14）仅走 EventBus；
+  `deleted`，v1.14 起 `cost_reported` 也随成本字段写入同事务持久化（负载同 EventBus 增量，
+  用于只读质量报表按 token 成本聚合）。`reclaimed`、`checkpointed` 与 `evaluation_reported`（v1.14）仅走 EventBus；
   `progress` 由 `persist_progress` 显式开启。
 - 生命周期事件与对应的任务状态写入在**同一存储事务**内提交；事件写入失败（含容量拒绝）
   时状态迁移一起失败。启用后要求 `running_persist_delay == 0`。
@@ -689,6 +690,33 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
   终结并保留已累计成本。
 - 执行体内可用 `neotask.remaining_budget()` 查询只读预算快照（async / thread）；
   process 执行器通过 `pool.report_cost(task_id, ...)` 上报成本，同样触发预算判定。
+
+### 11.2 只读 Analytics / 本地质量报表（v1.14）
+
+- 入口：`neotask analytics [--storage sqlite|redis] [--sqlite-path PATH | --redis-url URL]
+  [--min-samples N] [--after N] [--json]`，以及
+  `neotask.contrib.analytics.build_quality_report(repository, *, min_samples=20,
+  after_sequence=None, batch_size=500)`；仅消费持久化事件，不写事件、不提交消费者位点、
+  不启动任务池、不改变调度（无第三方依赖，无需额外 extras）。
+- 消费的事件类型：`task.created`（提取 `task_type` / `session_id` / `task_group` 维度）、
+  `task.completed` / `task.failed` / `task.cancelled`（最新终态决定任务状态）、`task.retry`、
+  `task.cost_reported`。同一任务出现多次终态事件时以最后一次为准。
+- 成本口径：任务存在 `task.cost_reported` 事件时累加其增量（覆盖重试与终态后补报）；否则回退到
+  最新终态事件携带的成本（`task.completed` 的 `{result, cost}` 信封或 `task.failed` 的 `cost`）。
+- 窗口：`after_sequence=None` 自动从当前最旧保留事件前一位扫描，事件已清理时
+  `window.partial=true`；显式传入早于清理水位的游标抛 `EventCursorExpiredError`。
+  `window` 字段为 `{after_sequence, oldest_sequence, latest_sequence, events_scanned, partial}`。
+- 报表结构（`schema_version: 1`）：`{schema_version, min_samples, window, overall,
+  by_task_type, by_session, by_group}`；每个指标对象字段：
+  `task_count`、`completed_count`、`failed_count`、`cancelled_count`、`terminal_count`、
+  `sample_size`、`tasks_with_retry`、`retry_count`、`success_rate`、`retry_rate`、
+  `cold_start`、`tokens_in`、`tokens_out`、`total_tokens`、`api_calls`、`estimated_cost`、
+  `currency`。
+- 口径：`sample_size = terminal_count`（`completed + failed + cancelled`）；
+  `success_rate = completed / (completed + failed)`（分母为 0 时为 `null`）；
+  `retry_rate = tasks_with_retry / terminal_count`（分母为 0 时为 `null`）；
+  混用币种时 `currency="MIXED"`。终态样本量小于 `min_samples`（默认 `20`，必须 ≥1）的
+  分组标记 `cold_start=true` 且 `success_rate` / `retry_rate` 为 `null`，其余计数与成本照常输出。
 
 ---
 

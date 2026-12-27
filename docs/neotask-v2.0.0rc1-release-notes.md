@@ -46,7 +46,7 @@ NeoTask 2.0.0rc1 是 NeoTask 2.x 线的首个预发布版本，核心主题是**
 
 - `RegistryReporter` / `InstanceRegistry` 启动注册并周期上报心跳、静态能力（含 `sandbox_support`）、动态资源与状态；资源快照带采样时间与 TTL，注册失败退避重试且不影响本地执行。
 - `ExecutionReporter` / `ExecutionChannel` 完成三类主动上报：Lease 续期、Checkpoint 持久化上报、活动任务 Inventory（含 `PENDING / RUNNING / WAITING / PAUSED` 与窗口内终态）。
-- 任务级暂停/恢复：`TaskStatus.PAUSED`、`Task.pause()` / `resume_from_pause()`、`TaskPool.pause_async()` / `resume_async()`；恢复时注入最近检查点、回到 `PENDING` 并以内部高优先级重新入队。
+- 任务级暂停/恢复：`TaskStatus.PAUSED`、`Task.pause()` / `resume_from_pause()`、`TaskPool.pause_task_async()` / `resume_task_async()`；恢复时注入最近检查点、回到 `PENDING` 并以内部高优先级重新入队。
 - `PAUSED` 任务继续纳入 Lease 续期与 Inventory 上报，避免控制面在暂停期间将活动授权租约判为过期。
 
 ### 5. 可观测性与示例（C6）
@@ -108,8 +108,8 @@ pip install "neotask[full]==2.0.0rc1"
 
 ## 文档与示例
 
-- 升级指南：https://github.com/neopen/neotask/blob/releases/release_2.x/docs/neotask-v2.0-upgrade-guide.md
-- 执行契约第 12 节：https://github.com/neopen/neotask/blob/releases/release_2.x/docs/neotask-execution-contract.md
-- NeoFlow 联调说明：https://github.com/neopen/neotask/blob/releases/release_2.x/docs/neotask-v2.0-neoflow-integration.md
-- HelpenX 共享契约适配层：https://task.helpenx.com/docs/latest/helpenx-contract-adapter/
-- 示例 40/41：https://github.com/neopen/neotask/tree/releases/release_2.x/examples
+- 升级指南：https://task.helpenx.com/docs/v2.0/flow-upgrade-guide
+- 端口协议与错误码：https://task.helpenx.com/docs/v2.0/flow-ports-and-errors
+- NeoFlow 联调说明：https://task.helpenx.com/docs/v2.0/neoflow-integration
+- HelpenX 共享契约适配层：https://task.helpenx.com/docs/v2.0/helpenx-contract-adapter/
+- 示例 40/41 运行说明：https://task.helpenx.com/docs/v2.0/flow-upgrade-guide#verification

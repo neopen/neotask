@@ -52,20 +52,24 @@ def resolve_protocol(protocol: Optional[int] = None) -> int:
 
 
 def from_url(redis_url: str, *, protocol: Optional[int] = None, **kwargs: Any):
-    """基于 URL 创建 ``redis.asyncio.ConnectionPool``，默认使用 RESP2。
+    """基于 URL 创建 ``redis.asyncio.BlockingConnectionPool``，默认使用 RESP2。
+
+    使用阻塞式连接池：并发命令超过 ``max_connections`` 时等待空闲连接，
+    而不是在 redis-py 7.x 下立即抛 ``MaxConnectionsError``（5.x 下则是
+    ``ConnectionError``）。默认最长等待 20 秒，由连接池 ``timeout`` 控制。
 
     - 显式传入 ``protocol`` 时优先采用；否则读取环境变量，最终回退 RESP2。
     - 旧版 redis-py（<5.0）不支持 ``protocol`` 关键字参数，捕获 ``TypeError``
       后自动降级为不传该参数，避免在低版本依赖上直接报错。
     """
-    from redis.asyncio import ConnectionPool
+    from redis.asyncio import BlockingConnectionPool
 
     proto = resolve_protocol(protocol)
     try:
-        return ConnectionPool.from_url(redis_url, protocol=proto, **kwargs)
+        return BlockingConnectionPool.from_url(redis_url, protocol=proto, **kwargs)
     except TypeError:
         # redis-py < 5.0 不支持 protocol 关键字参数
-        return ConnectionPool.from_url(redis_url, **kwargs)
+        return BlockingConnectionPool.from_url(redis_url, **kwargs)
 
 
 # ========== 跨事件循环安全客户端 ==========
@@ -363,7 +367,7 @@ def create_client(redis_url: str, *, protocol: Optional[int] = None, **pool_kwar
     Args:
         redis_url: Redis 连接 URL。
         protocol: RESP 协议版本，缺省读取环境变量或 RESP2。
-        **pool_kwargs: 透传给 ``ConnectionPool.from_url``（如 ``max_connections``、
+        **pool_kwargs: 透传给 ``BlockingConnectionPool.from_url``（如 ``max_connections``、
             ``decode_responses``）。
 
     Returns:

@@ -26,9 +26,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. 检出 Release 对应的代码
+      # 1. 检出 Release 对应的代码（维护线发布必须按 tag 检出，而非默认分支）
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag }}
 
       # 2. 配置 Python 环境
       - name: Set up Python

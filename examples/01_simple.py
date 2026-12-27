@@ -37,8 +37,9 @@ async def main():
 
         # 一次性等待全部完成；失败的任务以 {"error": ...} 形式返回，不会抛出
         results = await pool.wait_all_async(task_ids, timeout=30)
-        for task_id, result in results.items():
-            print(f"任务 {task_id} 结果: {result}")
+        for task_id, view in zip(task_ids, results):
+            outcome = view["result"] if view and view["status"] == "success" else view
+            print(f"任务 {task_id} 结果: {outcome}")
 
         # 统计信息
         stats = await pool.get_stats_async()

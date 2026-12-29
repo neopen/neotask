@@ -18,6 +18,7 @@ import pytest
 
 from neotask import TaskPool, TaskPoolConfig, get_failure_recorder, report_failure
 from neotask.common.constants import EventType
+from neotask.common.error_codes import TaskErrorCode
 from neotask.core.failure import BusinessFailure
 from neotask.models.task import Task, TaskStatus
 from neotask.storage.redis import RedisTaskRepository
@@ -104,6 +105,27 @@ class TestReportFailureInExecutor:
             assert events, "task.failed 事件应已投递"
             assert events[-1].data["reason"] == "qa_failed"
             assert events[-1].timestamp > 0
+
+    def test_budget_business_failure_maps_to_budget_error_code(self):
+        """预算类业务失败使用 BUDGET_EXCEEDED 错误码且不进入自动重试"""
+        invocations = []
+
+        async def executor(data):
+            invocations.append(data)
+            assert report_failure("budget_exceeded", "tokens 10/10") is True
+            return {"stale": True}
+
+        config = TaskPoolConfig(max_retries=3, retry_delay=0.01)
+        with TaskPool(executor=executor, config=config) as pool:
+            task_id = pool.submit({"n": 1})
+            assert wait_until(pool, task_id) == "failed"
+            task = pool.get_task(task_id)
+
+        assert len(invocations) == 1
+        assert task["failure_reason"] == "budget_exceeded"
+        assert task["retry_count"] == 0
+        assert task["error_info"]["code"] == TaskErrorCode.BUDGET_EXCEEDED
+        assert task["error_info"]["retryable"] is False
 
     def test_business_failure_visible_in_result(self):
         """get_result 暴露 failure_reason，调用方无需读完整任务记录"""

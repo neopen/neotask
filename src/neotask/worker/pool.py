@@ -894,6 +894,12 @@ class WorkerPool:
         )
         failed = False
         try:
+            error_code = (
+                TaskErrorCode.BUDGET_EXCEEDED
+                if str(recorder.reason or "").strip().lower()
+                in {"budget_exceeded", "llm_budget_exceeded"}
+                else TaskErrorCode.BUSINESS_FAILURE
+            )
             failed = await self._lifecycle.fail_task(
                 task_id,
                 error_msg,
@@ -901,7 +907,7 @@ class WorkerPool:
                 cost=cost,
                 cost_applied=cost_applied,
                 error_info=build_error_info(
-                    TaskErrorCode.BUSINESS_FAILURE,
+                    error_code,
                     retryable=False,
                 ),
                 lock_fence=lock_fence,

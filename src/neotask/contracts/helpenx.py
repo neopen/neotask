@@ -773,6 +773,8 @@ class HelpenXContractAdapter:
         retry_delay: float | None = None,
         delay: float = 0.0,
         metadata: Mapping[str, Any] | None = None,
+        max_cost: float | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         """提交嵌入式任务（同步），缺失的平台元数据由底座统一合成。"""
         task = self._build_embedded_task(
@@ -803,6 +805,8 @@ class HelpenXContractAdapter:
             delay=delay,
             idempotency_key=idempotency_key,
             metadata=metadata,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
     async def submit_embedded_async(
@@ -831,6 +835,8 @@ class HelpenXContractAdapter:
         retry_delay: float | None = None,
         delay: float = 0.0,
         metadata: Mapping[str, Any] | None = None,
+        max_cost: float | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         """提交嵌入式任务（异步）。"""
         task = self._build_embedded_task(
@@ -861,6 +867,8 @@ class HelpenXContractAdapter:
             delay=delay,
             idempotency_key=idempotency_key,
             metadata=metadata,
+            max_cost=max_cost,
+            max_tokens=max_tokens,
         )
 
     def submit_task(self, task: Mapping[str, Any]) -> str:
@@ -1243,6 +1251,8 @@ class HelpenXContractAdapter:
         delay: float,
         idempotency_key: str | None,
         metadata: Mapping[str, Any] | None,
+        max_cost: float | None = None,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """构造 TaskPool 提交参数；仅传递调用方显式提供的可选字段。"""
         kwargs: dict[str, Any] = {
@@ -1265,6 +1275,18 @@ class HelpenXContractAdapter:
             if not isinstance(metadata, Mapping):
                 raise ValueError("metadata must be a mapping")
             kwargs["metadata"] = dict(metadata)
+        if max_cost is not None:
+            if isinstance(max_cost, bool) or not isinstance(max_cost, (int, float)):
+                raise ValueError("max_cost must be a number")
+            if not math.isfinite(float(max_cost)) or float(max_cost) < 0:
+                raise ValueError("max_cost must be a finite non-negative number")
+            kwargs["max_cost"] = float(max_cost)
+        if max_tokens is not None:
+            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
+                raise ValueError("max_tokens must be an integer")
+            if max_tokens < 0:
+                raise ValueError("max_tokens must be non-negative")
+            kwargs["max_tokens"] = max_tokens
         return kwargs
 
     def _submit_contract_task(
@@ -1278,6 +1300,8 @@ class HelpenXContractAdapter:
         delay: float = 0.0,
         idempotency_key: str | None = None,
         metadata: Mapping[str, Any] | None = None,
+        max_cost: float | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         data, _ = self._contract_to_native_data(task)
         try:
@@ -1292,6 +1316,8 @@ class HelpenXContractAdapter:
                     delay=delay,
                     idempotency_key=idempotency_key,
                     metadata=metadata,
+                    max_cost=max_cost,
+                    max_tokens=max_tokens,
                 ),
             )
         except TaskAlreadyExistsError:
@@ -1309,6 +1335,8 @@ class HelpenXContractAdapter:
         delay: float = 0.0,
         idempotency_key: str | None = None,
         metadata: Mapping[str, Any] | None = None,
+        max_cost: float | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         data, _ = self._contract_to_native_data(task)
         try:
@@ -1323,6 +1351,8 @@ class HelpenXContractAdapter:
                     delay=delay,
                     idempotency_key=idempotency_key,
                     metadata=metadata,
+                    max_cost=max_cost,
+                    max_tokens=max_tokens,
                 ),
             )
         except TaskAlreadyExistsError:

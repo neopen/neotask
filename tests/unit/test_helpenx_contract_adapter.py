@@ -107,6 +107,38 @@ def test_module_constants_and_exports():
     assert HELPENX_CONTRACT_VERSION == CONTRACT_VERSION
 
 
+async def test_submit_embedded_forwards_task_budget(pool):
+    """嵌入式提交透传任务级 max_tokens / max_cost 到原生任务预算字段。"""
+    adapter = HelpenXContractAdapter(pool)
+
+    task_id = adapter.submit_embedded(
+        "script.analysis",
+        {"script": "第一场 夜晚 街道"},
+        max_tokens=1234,
+        max_cost=0.5,
+    )
+
+    native = pool.get_task(task_id)
+    assert native is not None
+    assert native["max_tokens"] == 1234
+    assert native["max_cost"] == 0.5
+
+    async_id = await adapter.submit_embedded_async(
+        "script.analysis",
+        {"script": "第二场 清晨 客厅"},
+        max_tokens=2048,
+    )
+    native_async = pool.get_task(async_id)
+    assert native_async is not None
+    assert native_async["max_tokens"] == 2048
+    assert native_async["max_cost"] is None
+
+    with pytest.raises(ValueError, match="max_tokens"):
+        adapter.submit_embedded("script.analysis", {"script": "x"}, max_tokens=True)
+    with pytest.raises(ValueError, match="max_cost"):
+        adapter.submit_embedded("script.analysis", {"script": "x"}, max_cost=-1.0)
+
+
 async def test_submit_embedded_synthesizes_metadata_and_outputs(pool):
     """嵌入式任务生成完整合成元数据，并映射 State / Execution / Agent Result。"""
     adapter = HelpenXContractAdapter(pool, node_id="embedded-test-node")

@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/4/8 00:00
 """
 
+import hashlib
 import time
 from typing import (
     Any,
@@ -40,6 +41,7 @@ from neotask.models.idempotency import (
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
+    BUDGET_SCOPE_ID_MAX_LENGTH,
     normalize_checkpoint_rollback_reason,
     normalize_submission_fields,
     resolve_parent_trigger,
@@ -133,7 +135,11 @@ class TaskDispatcher:
         limit = self._session_budgets.get(session_id)
         if limit is None:
             return fields
-        fields["budget_scope_id"] = f"session:{session_id}"
+        scope_id = f"session:{session_id}"
+        if len(scope_id) > BUDGET_SCOPE_ID_MAX_LENGTH:
+            digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+            scope_id = f"session:{digest}"
+        fields["budget_scope_id"] = scope_id
         fields["budget_scope_max_cost"] = limit.max_cost
         fields["budget_scope_max_tokens"] = limit.max_tokens
         return fields

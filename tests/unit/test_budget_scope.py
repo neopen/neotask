@@ -873,6 +873,32 @@ class TestBudgetScopeSubmission:
         finally:
             pool.shutdown(graceful=False)
 
+    async def test_long_session_id_scope_fits_field_limit(self):
+        session_id = "s" * 128
+        config = TaskPoolConfig(
+            session_budgets={session_id: {"max_cost": 1.0}}
+        )
+        pool = TaskPool(executor=_noop, config=config)
+        pool.start()
+        pool.pause()
+        try:
+            first = await pool.submit_async({"n": 1}, session_id=session_id)
+            second = await pool.submit_async({"n": 2}, session_id=session_id)
+            task1 = await _get(pool, first)
+            task2 = await _get(pool, second)
+            assert task1.budget_scope_id.startswith("session:")
+            assert len(task1.budget_scope_id) <= 128
+            assert task1.budget_scope_id == task2.budget_scope_id
+            assert await pool.report_cost_async(
+                first, estimated_cost=0.6
+            ) is True
+            assert await pool.report_cost_async(
+                second, estimated_cost=0.5
+            ) is True
+            assert (await _get(pool, second)).status == TaskStatus.FAILED
+        finally:
+            pool.shutdown(graceful=False)
+
     async def test_session_budget_applies_to_many_chain_and_batch(self):
         config = TaskPoolConfig(session_budgets={"s1": {"max_cost": 2.0}})
         pool = TaskPool(executor=_noop, config=config)

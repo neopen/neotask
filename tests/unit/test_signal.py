@@ -314,6 +314,40 @@ class TestSignalMemory:
         finally:
             pool.shutdown()
 
+    async def test_sequential_waits_with_same_signal_name(self):
+        async def two_stage(data):
+            first = await wait_for_signal("approval")
+            second = await wait_for_signal("approval")
+            return {"first": first, "second": second}
+
+        pool = TaskPool(executor=two_stage, config=TaskPoolConfig.memory())
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert _wait_until(lambda: _status_of(pool, task_id) == "waiting")
+
+            assert pool.signal(task_id, "first-payload") is True
+            assert _wait_until(
+                lambda: (
+                    _status_of(pool, task_id) == "waiting"
+                    and _task_data(pool.get_task(task_id))[SIGNAL_DATA_KEY].get(
+                        "sequence"
+                    ) == 2
+                )
+            )
+            assert pool.signal(task_id, "second-payload") is True
+            assert pool.wait_for_result(task_id, timeout=10) == {
+                "first": "first-payload",
+                "second": "second-payload",
+            }
+            entry = _task_data(pool.get_task(task_id))[SIGNAL_DATA_KEY]
+            assert [item["payload"] for item in entry["history"]] == [
+                "first-payload",
+                "second-payload",
+            ]
+        finally:
+            pool.shutdown()
+
     async def test_signal_non_waiting_task_returns_false(self):
         async def quick(data):
             return "done"

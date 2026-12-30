@@ -1946,6 +1946,11 @@ class TaskLifecycleManager:
             "consumed": False,
             "timeout_at": timeout_at,
         }
+        previous_history = (
+            previous.get("history") if isinstance(previous, dict) else None
+        )
+        if isinstance(previous_history, list) and previous_history:
+            entry["history"] = copy.deepcopy(previous_history)
         for key, value in metadata.items():
             if value is not None:
                 entry[key] = value
@@ -2000,6 +2005,11 @@ class TaskLifecycleManager:
         if not entry or entry.get("signal") != signal or not entry.get("arrived"):
             return False
 
+        history = entry.get("history")
+        if not isinstance(history, list):
+            history = []
+        history.append({"signal": signal, "payload": entry.get("payload")})
+        entry["history"] = history
         entry["arrived"] = False
         entry["consumed"] = True
         entry["payload"] = None

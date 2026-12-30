@@ -102,6 +102,8 @@ class SignalWaiter:
         self._default_timeout = default_timeout
         self._loop = loop
         self._reload = reload
+        # 本次执行中每个等待键的调用序号；用于在重放时按序回放已消费结果
+        self._wait_occurrences: Dict[str, int] = {}
 
     def _effective_timeout(self, timeout: Optional[float]) -> Optional[float]:
         value = self._default_timeout if timeout is None else timeout
@@ -133,11 +135,16 @@ class SignalWaiter:
         waiting_reason: Optional[str] = None,
         prompt: Optional[str] = None,
     ) -> Any:
-        """等待信号；已到达则立即返回 payload，否则挂起并发起重放"""
+        """等待信号；已有历史 payload 或当前已到达信号时立即返回，否则挂起重放"""
         key = _validate_signal(signal)
         metadata = normalize_waiting_metadata(waiting_reason, prompt)
-        entry = _signal_entry(self._task.data)
+        occurrence = self._wait_occurrences.get(key, 0)
+        self._wait_occurrences[key] = occurrence + 1
 
+        entry = _signal_entry(self._task.data)
+        found, payload = _history_payload(entry, key, occurrence)
+        if found:
+            return payload
         if entry and _is_arrived(entry, key):
             payload = entry.get("payload")
             await self._consume(key)
@@ -145,6 +152,9 @@ class SignalWaiter:
 
         await self._reload_task()
         entry = _signal_entry(self._task.data)
+        found, payload = _history_payload(entry, key, occurrence)
+        if found:
+            return payload
         if entry and _is_arrived(entry, key):
             payload = entry.get("payload")
             await self._consume(key)
@@ -221,6 +231,27 @@ def _is_arrived(entry: Optional[Dict[str, Any]], signal: str) -> bool:
         and entry.get("arrived")
         and not entry.get("consumed")
     )
+
+
+def _history_payload(
+    entry: Optional[Dict[str, Any]],
+    signal: str,
+    occurrence: int,
+) -> tuple[bool, Any]:
+    """按等待键与调用序号查找已消费的历史 payload。"""
+    if not entry or occurrence < 0:
+        return False, None
+    history = entry.get("history")
+    if not isinstance(history, list):
+        return False, None
+    seen = 0
+    for item in history:
+        if not isinstance(item, dict) or item.get("signal") != signal:
+            continue
+        if seen == occurrence:
+            return True, item.get("payload")
+        seen += 1
+    return False, None
 
 
 def _validate_signal(signal: str) -> str:

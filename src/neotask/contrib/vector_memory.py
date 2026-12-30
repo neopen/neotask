@@ -386,6 +386,7 @@ class PgVectorMemoryStore(VectorMemoryStore):
         self._dimension = dimension
         self._table = table
         self._connection: Any = None
+        self._ready = False
         self._lock = asyncio.Lock()
 
     def _load_psycopg(self) -> Any:
@@ -413,11 +414,22 @@ class PgVectorMemoryStore(VectorMemoryStore):
             self._connection = await psycopg.AsyncConnection.connect(
                 self._dsn, autocommit=True
             )
+            self._ready = False
         return self._connection
+
+    async def _ensure_initialized(self) -> None:
+        if (
+            not self._ready
+            or self._connection is None
+            or getattr(self._connection, "closed", False)
+        ):
+            await self.ensure_ready()
 
     async def ensure_ready(self) -> None:
         async with self._lock:
             connection = await self._get_connection()
+            if self._ready:
+                return
             async with connection.cursor() as cursor:
                 await cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
                 await cursor.execute(
@@ -434,6 +446,7 @@ class PgVectorMemoryStore(VectorMemoryStore):
                     f"CREATE INDEX IF NOT EXISTS {self._table}_expires_idx "
                     f"ON {self._table} (expires_at)"
                 )
+            self._ready = True
 
     async def upsert(
         self,
@@ -471,6 +484,7 @@ class PgVectorMemoryStore(VectorMemoryStore):
             json.dumps(normalized_metadata, ensure_ascii=False),
             expires_at,
         )
+        await self._ensure_initialized()
         async with self._lock:
             connection = await self._get_connection()
             async with connection.cursor() as cursor:
@@ -503,6 +517,7 @@ class PgVectorMemoryStore(VectorMemoryStore):
             "ORDER BY embedding <=> %s::vector ASC, record_id ASC LIMIT %s"
         )
         params.extend([literal, normalized_top_k])
+        await self._ensure_initialized()
         async with self._lock:
             connection = await self._get_connection()
             async with connection.cursor() as cursor:
@@ -532,6 +547,7 @@ class PgVectorMemoryStore(VectorMemoryStore):
             f"DELETE FROM {self._table} WHERE scope = %s AND record_id = %s "
             "AND (expires_at IS NULL OR expires_at > %s)"
         )
+        await self._ensure_initialized()
         async with self._lock:
             connection = await self._get_connection()
             async with connection.cursor() as cursor:
@@ -546,6 +562,7 @@ class PgVectorMemoryStore(VectorMemoryStore):
             f"SELECT COUNT(*) FROM {self._table} WHERE scope = %s "
             "AND (expires_at IS NULL OR expires_at > %s)"
         )
+        await self._ensure_initialized()
         async with self._lock:
             connection = await self._get_connection()
             async with connection.cursor() as cursor:
@@ -556,6 +573,7 @@ class PgVectorMemoryStore(VectorMemoryStore):
     async def clear(self, *, scope: Optional[str] = None) -> int:
         normalized_scope = _normalize_scope(scope)
         sql = f"DELETE FROM {self._table} WHERE scope = %s"
+        await self._ensure_initialized()
         async with self._lock:
             connection = await self._get_connection()
             async with connection.cursor() as cursor:
@@ -571,3 +589,4 @@ class PgVectorMemoryStore(VectorMemoryStore):
                     if hasattr(result, "__await__"):
                         await result
                 self._connection = None
+            self._ready = False

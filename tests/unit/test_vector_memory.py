@@ -250,6 +250,31 @@ class TestPgVectorMemoryStoreSqlShape:
         await store.close()
         assert fake.closed is True
         assert store._connection is None
+        assert store._ready is False
+
+    async def test_first_operation_initializes_schema(self):
+        store = PgVectorMemoryStore(
+            "postgresql://localhost/db",
+            dimension=2,
+            table="vector_memory",
+        )
+        fake = _FakeConnection(rows=[])
+        store._connection = fake
+
+        await store.upsert("a", [1, 0], "alpha", scope="s1")
+        assert "CREATE EXTENSION IF NOT EXISTS vector" in fake.executed[0][0]
+        assert "CREATE TABLE IF NOT EXISTS vector_memory" in fake.executed[1][0]
+        assert "CREATE INDEX IF NOT EXISTS vector_memory_expires_idx" in (
+            fake.executed[2][0]
+        )
+        assert "INSERT INTO vector_memory" in fake.executed[3][0]
+
+        await store.search([1, 0], scope="s1")
+        sqls = [sql for sql, _ in fake.executed]
+        assert sum(
+            sql.startswith("CREATE EXTENSION") for sql in sqls
+        ) == 1
+        assert sqls[-1].startswith("SELECT")
 
     async def test_search_params_with_and_without_min_score(self):
         store = PgVectorMemoryStore(

@@ -1505,6 +1505,11 @@ class TaskPool:
                 )
             normalized.append(dict(step))
 
+        ttl_default = 3600
+        idempotency_ttl = (
+            self._config.idempotency_ttl
+            if idempotency_ttl is None else idempotency_ttl
+        )
         chain_scope_id = ""
         chain_scope_cost: Optional[float] = None
         chain_scope_tokens: Optional[int] = None
@@ -1517,28 +1522,11 @@ class TaskPool:
             )
             chain_scope_cost = limits["max_cost"]
             chain_scope_tokens = limits["max_tokens"]
-            if idempotency_key is not None:
-                chain_scope_id = (
-                    "chain:" + uuid.uuid5(
-                        uuid.NAMESPACE_URL,
-                        f"neotask-chain-budget:{idempotency_key}",
-                    ).hex
-                )
-            else:
-                chain_scope_id = f"chain:{uuid.uuid4().hex}"
-
-        ttl_default = 3600
-        idempotency_ttl = (
-            self._config.idempotency_ttl
-            if idempotency_ttl is None else idempotency_ttl
-        )
-        existing = None
-        if idempotency_key is not None:
-            existing = await self._lifecycle.get_idempotency_record(
-                idempotency_key
-            )
-            if existing is not None and existing.is_expired():
-                existing = None
+            # 幂等命中时 dispatch 返回既有任务，不会持久化新作用域；
+            # 幂等记录过期/清理后重新提交必须拥有独立作用域，避免继承旧链用量。
+            # 自动作用域 ID 不进入幂等摘要（链级上限仍参与摘要），否则并发
+            # 同键提交会因各自生成的作用域 ID 不同而误报幂等冲突。
+            chain_scope_id = f"chain:{uuid.uuid4().hex}"
 
         task_ids: List[str] = []
         previous = parent_task_id
@@ -1567,34 +1555,66 @@ class TaskPool:
             }
             if previous is not None:
                 kwargs["depends_on"] = previous
+            idempotency_outcome: Optional[Dict[str, bool]] = None
             if index == 0 and idempotency_key is not None:
                 kwargs["idempotency_key"] = idempotency_key
                 kwargs["idempotency_ttl"] = idempotency_ttl
+                idempotency_outcome = {}
+                kwargs["idempotency_outcome"] = idempotency_outcome
+                if chain_scope_id:
+                    kwargs["idempotency_ignore_budget_scope_id"] = True
             task_id = await self._dispatcher.dispatch(data=data, **kwargs)
             task_ids.append(task_id)
-            if index == 0 and existing is not None:
-                return await self._collect_chain(task_id)
+            if (
+                    index == 0
+                    and idempotency_outcome is not None
+                    and idempotency_outcome.get("duplicate")
+            ):
+                return await self._collect_chain(
+                    task_id, expected_count=len(normalized)
+                )
             previous = task_id
         return task_ids
 
-    async def _collect_chain(self, first_task_id: str) -> List[str]:
-        """沿父索引恢复已创建的链；每个父只跟随最早的依赖子任务。"""
-        task_ids = [first_task_id]
-        current = first_task_id
-        for _ in range(1000):
-            children = await self._task_repo.list_by_parent(
-                current, limit=100
-            )
-            chain = [
-                child for child in children
-                if child.parent_trigger == "success"
-            ]
-            if not chain:
-                break
-            chain.sort(key=lambda task: task.created_at)
-            current = chain[0].task_id
-            task_ids.append(current)
-        return task_ids
+    async def _collect_chain(
+            self,
+            first_task_id: str,
+            *,
+            expected_count: int = 0,
+            wait_timeout: float = 2.0,
+    ) -> List[str]:
+        """沿父索引恢复已创建的链；每个父只跟随最早的依赖子任务。
+
+        并发同键提交时，首段返回时原调用方可能仍在创建后续步骤，命中幂等
+        副本的调用方会短暂等待链补齐到请求的步骤数再返回。
+        """
+        deadline = (
+            time.monotonic() + wait_timeout
+            if expected_count > 1 else None
+        )
+        while True:
+            task_ids = [first_task_id]
+            current = first_task_id
+            for _ in range(1000):
+                children = await self._task_repo.list_by_parent(
+                    current, limit=100
+                )
+                chain = [
+                    child for child in children
+                    if child.parent_trigger == "success"
+                ]
+                if not chain:
+                    break
+                chain.sort(key=lambda task: task.created_at)
+                current = chain[0].task_id
+                task_ids.append(current)
+            if (
+                    deadline is None
+                    or len(task_ids) >= expected_count
+                    or time.monotonic() >= deadline
+            ):
+                return task_ids
+            await asyncio.sleep(0.01)
 
     def create_pending_task(
             self,

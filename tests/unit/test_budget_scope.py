@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/12/30
 """
 
+import asyncio
 import math
 from unittest.mock import AsyncMock
 
@@ -19,6 +20,7 @@ import pytest
 from neotask import (
     BudgetLimit,
     EngineConfig,
+    IdempotencyConflictError,
     InvalidTaskFieldError,
     SchedulerConfig,
     TaskEngine,
@@ -745,8 +747,81 @@ class TestBudgetScopeSubmission:
             first = await _get(pool, first_ids[0])
             assert first.budget_scope_id.startswith("chain:")
             assert len(first.budget_scope_id) <= 128
+
+            # 幂等记录清理后同 key 重新提交必须获得独立作用域
+            import time as _time
+
+            assert await pool.purge_idempotency_records_async(
+                _time.time() + 1
+            ) >= 1
+            assert await pool.report_cost_async(
+                first_ids[0], estimated_cost=0.7
+            )
+            new_ids = await pool.submit_chain_async(
+                steps,
+                idempotency_key="chain-key-1",
+                chain_max_cost=1.0,
+            )
+            assert new_ids != first_ids
+            new_first = await _get(pool, new_ids[0])
+            assert new_first.budget_scope_id != first.budget_scope_id
+            assert await pool.report_cost_async(
+                new_ids[0], estimated_cost=0.4
+            )
+            assert (await _get(pool, new_ids[0])).status == TaskStatus.PENDING
         finally:
             pool.shutdown(graceful=False)
+
+    async def test_concurrent_chain_idempotency_creates_single_chain(
+            self, tmp_path
+    ):
+        async def noop(data):
+            return data
+
+        db_path = str(tmp_path / "chain-race.db")
+        p1 = TaskPool(
+            executor=noop,
+            config=TaskPoolConfig.sqlite(db_path, node_id="n1"),
+        )
+        p2 = TaskPool(
+            executor=noop,
+            config=TaskPoolConfig.sqlite(db_path, node_id="n2"),
+        )
+        p1.start()
+        p1.pause()
+        p2.start()
+        p2.pause()
+        try:
+            steps = [
+                {"data": {"step": 1}},
+                {"data": {"step": 2}},
+                {"data": {"step": 3}},
+            ]
+            first, second = await asyncio.gather(
+                p1.submit_chain_async(
+                    steps,
+                    idempotency_key="chain-race",
+                    chain_max_cost=1.0,
+                ),
+                p2.submit_chain_async(
+                    steps,
+                    idempotency_key="chain-race",
+                    chain_max_cost=1.0,
+                ),
+            )
+            assert first == second
+            assert len(first) == 3
+            children = await p1._task_repo.list_by_parent(first[0], limit=100)
+            assert len(children) == 1
+            with pytest.raises(IdempotencyConflictError):
+                await p2.submit_chain_async(
+                    steps,
+                    idempotency_key="chain-race",
+                    chain_max_cost=2.0,
+                )
+        finally:
+            p1.shutdown(graceful=False)
+            p2.shutdown(graceful=False)
 
     async def test_parent_budget_anchor_and_child_inheritance(self):
         pool = TaskPool(executor=_noop, config=TaskPoolConfig())

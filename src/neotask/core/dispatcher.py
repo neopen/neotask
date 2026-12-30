@@ -203,6 +203,8 @@ class TaskDispatcher:
         budget_scope_id: Optional[str] = None,
         budget_scope_max_cost: Optional[float] = None,
         budget_scope_max_tokens: Optional[int] = None,
+        idempotency_ignore_budget_scope_id: bool = False,
+        idempotency_outcome: Optional[Dict[str, bool]] = None,
     ) -> str:
         """分发任务
 
@@ -294,6 +296,8 @@ class TaskDispatcher:
                 idempotency_key=idempotency_key,
                 idempotency_ttl=idempotency_ttl,
                 blocked=blocked,
+                ignore_budget_scope_id=idempotency_ignore_budget_scope_id,
+                outcome=idempotency_outcome,
             )
 
         # 父任务未终态：先落库为 PENDING 但不入队，等父成功后再释放。
@@ -435,6 +439,8 @@ class TaskDispatcher:
         idempotency_key: str,
         idempotency_ttl: int,
         blocked: bool = False,
+        ignore_budget_scope_id: bool = False,
+        outcome: Optional[Dict[str, bool]] = None,
     ) -> str:
         """幂等提交：创建 + 入队 + 记录在同一存储操作内完成。"""
         if self._queue.is_disabled:
@@ -464,7 +470,9 @@ class TaskDispatcher:
             retry_max_delay=fields["retry_max_delay"],
             max_cost=fields["max_cost"],
             max_tokens=fields["max_tokens"],
-            budget_scope_id=fields["budget_scope_id"],
+            budget_scope_id=(
+                None if ignore_budget_scope_id else fields["budget_scope_id"]
+            ),
             budget_scope_max_cost=fields["budget_scope_max_cost"],
             budget_scope_max_tokens=fields["budget_scope_max_tokens"],
         ))
@@ -506,8 +514,11 @@ class TaskDispatcher:
                 idempotency_key=idempotency_key,
                 request_digest=digest,
                 expires_at=expires_at,
+                outcome=outcome,
             )
         if result.duplicate:
+            if outcome is not None:
+                outcome["duplicate"] = True
             if is_debug_enabled():
                 debug(
                     f"Idempotent submit hit duplicate key={idempotency_key}, "
@@ -528,6 +539,8 @@ class TaskDispatcher:
             raise QueueFullError(self._queue.max_size)
 
         self._queue.notify_tasks_available()
+        if outcome is not None:
+            outcome["duplicate"] = False
         return task.task_id
 
     async def _dispatch_idempotent_fallback(
@@ -539,6 +552,7 @@ class TaskDispatcher:
         idempotency_key: str,
         request_digest: str,
         expires_at: float,
+        outcome: Optional[Dict[str, bool]] = None,
     ) -> str:
         """非原子后端的幂等回退：查记录 → 正常创建入队 → 补写记录。
 
@@ -549,6 +563,8 @@ class TaskDispatcher:
         record = await self._lifecycle.get_idempotency_record(idempotency_key)
         if record is not None and not record.is_expired(now):
             if record.request_digest == request_digest:
+                if outcome is not None:
+                    outcome["duplicate"] = True
                 return record.task_id
             raise IdempotencyConflictError(
                 idempotency_key,
@@ -651,6 +667,8 @@ class TaskDispatcher:
             )
 
         self._queue.notify_tasks_available()
+        if outcome is not None:
+            outcome["duplicate"] = False
         return created.task_id
 
     async def dispatch_batch(

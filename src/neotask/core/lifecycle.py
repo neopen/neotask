@@ -46,6 +46,8 @@ from neotask.common.exceptions import TaskAlreadyExistsError, TaskNotFoundError
 from neotask.common.logger import debug, info, is_debug_enabled, warning
 from neotask.core.budget import (
     budget_exceeded_message,
+    budget_scope_exceeded_message,
+    build_budget_snapshot,
     build_task_budget_snapshot,
 )
 from neotask.core.checkpoint import CHECKPOINT_DATA_KEY, CHECKPOINT_ROLLBACK_KEY
@@ -210,6 +212,9 @@ class TaskLifecycleManager:
             executor_options: Optional[Dict[str, Any]] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            budget_scope_id: str = "",
+            budget_scope_max_cost: Optional[float] = None,
+            budget_scope_max_tokens: Optional[int] = None,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -243,6 +248,9 @@ class TaskLifecycleManager:
             executor_options=dict(executor_options) if executor_options else None,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            budget_scope_id=budget_scope_id,
+            budget_scope_max_cost=budget_scope_max_cost,
+            budget_scope_max_tokens=budget_scope_max_tokens,
         )
 
         if not await self._task_repo.save_if_absent(
@@ -286,6 +294,9 @@ class TaskLifecycleManager:
             executor_options: Optional[Dict[str, Any]] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            budget_scope_id: str = "",
+            budget_scope_max_cost: Optional[float] = None,
+            budget_scope_max_tokens: Optional[int] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -323,6 +334,9 @@ class TaskLifecycleManager:
             executor_options=dict(executor_options) if executor_options else None,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            budget_scope_id=budget_scope_id,
+            budget_scope_max_cost=budget_scope_max_cost,
+            budget_scope_max_tokens=budget_scope_max_tokens,
         )
 
         created_data = task.to_dict()
@@ -465,6 +479,9 @@ class TaskLifecycleManager:
             executor_options: Optional[Dict[str, Any]] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            budget_scope_id: str = "",
+            budget_scope_max_cost: Optional[float] = None,
+            budget_scope_max_tokens: Optional[int] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -508,6 +525,9 @@ class TaskLifecycleManager:
                 executor_options=dict(executor_options) if executor_options else None,
                 max_cost=max_cost,
                 max_tokens=max_tokens,
+                budget_scope_id=budget_scope_id,
+                budget_scope_max_cost=budget_scope_max_cost,
+                budget_scope_max_tokens=budget_scope_max_tokens,
             ))
         return tasks
 
@@ -1617,6 +1637,33 @@ class TaskLifecycleManager:
                 detail["currency"] = "MIXED"
         task.cost_tracking = detail
 
+    async def ensure_budget_scope_anchor(self, task: Task) -> bool:
+        """把带任务级预算上限的父任务升级为预算作用域锚点。
+
+        父任务首次派生子任务时调用：锚点自身仍保留原任务级上限，同时把
+        作用域 ID 设为自身 task_id，并把原上限复制为域上限；子任务继承后，
+        父任务与全部子任务（按 ``budget_scope_id == parent.task_id``）共享
+        同一份汇总预算。已是作用域任务或无预算上限时不做任何写入。
+        """
+        if task.budget_scope_id or (
+            task.max_cost is None and task.max_tokens is None
+        ):
+            return False
+        task.budget_scope_id = task.task_id
+        task.budget_scope_max_cost = task.max_cost
+        task.budget_scope_max_tokens = task.max_tokens
+        saved = await self._task_repo.save_fields(
+            task,
+            (
+                "budget_scope_id",
+                "budget_scope_max_cost",
+                "budget_scope_max_tokens",
+            ),
+        )
+        if saved and self._cache_enabled:
+            self._cache_put(task.task_id, task)
+        return bool(saved)
+
     async def apply_cost(
             self,
             task_id: str,
@@ -1669,6 +1716,40 @@ class TaskLifecycleManager:
                     ),
                     lock_fence=lock_fence,
                 )
+            elif task.budget_scope_id and (
+                task.budget_scope_max_cost is not None
+                or task.budget_scope_max_tokens is not None
+            ):
+                scope_summary = await self._task_repo.budget_scope_cost_summary(
+                    task.budget_scope_id
+                )
+                scope_snapshot = build_budget_snapshot(
+                    estimated_cost=float(
+                        scope_summary.get("estimated_cost") or 0.0
+                    ),
+                    tokens_in=int(scope_summary.get("tokens_in") or 0),
+                    tokens_out=int(scope_summary.get("tokens_out") or 0),
+                    max_cost=task.budget_scope_max_cost,
+                    max_tokens=task.budget_scope_max_tokens,
+                )
+                if scope_snapshot["exceeded"]:
+                    await self.fail_task(
+                        task_id,
+                        budget_scope_exceeded_message(
+                            task.budget_scope_id, scope_snapshot
+                        ),
+                        allow_pending=True,
+                        allow_waiting=True,
+                        failure_reason="budget_exceeded",
+                        cost=cost,
+                        cost_applied=True,
+                        snapshot=task,
+                        error_info=build_error_info(
+                            TaskErrorCode.BUDGET_EXCEEDED,
+                            retryable=False,
+                        ),
+                        lock_fence=lock_fence,
+                    )
         return True
 
     async def apply_evaluation(

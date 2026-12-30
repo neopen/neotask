@@ -108,6 +108,12 @@ def build_task_explanation(
             "agent_id": task.agent_id or None,
             "agent_version": task.agent_version or None,
         }
+    if task.budget_scope_id:
+        result["budget_scope"] = {
+            "id": task.budget_scope_id,
+            "max_cost": task.budget_scope_max_cost,
+            "max_tokens": task.budget_scope_max_tokens,
+        }
     return result
 
 

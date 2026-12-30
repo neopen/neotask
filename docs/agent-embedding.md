@@ -126,6 +126,15 @@ with TaskPool(call_model, TaskPoolConfig.memory()) as pool:
 - `explain_task` 仅在配置任一预算上限时附加可选 `budget` 段，`schema_version` 仍为 `1`；
   `BUDGET_EXCEEDED` 提供确定性建议；结果视图不新增预算字段。SQLite 老库自动补列，
   Memory / Redis 无需迁移。
+- 预算作用域（v1.14 P2）：链级通过 `submit_chain(..., chain_max_cost=..., chain_max_tokens=...)`
+  为全部步骤创建共享作用域；父任务带 `max_cost` / `max_tokens` 时，首次派生子任务起父任务成为
+  预算锚点（`budget_scope_id=parent.task_id`），父任务与后代汇总受同一上限约束；配置
+  `session_budgets`（`BudgetLimit` 或映射）后，匹配 `session_id` 的任务自动加入
+  `session:<session_id>` 作用域。作用域内全部任务（含终态任务与锚点）的累计成本 / Token
+  严格超过作用域上限时，上报该成本的任务以 `FAILED` + `BUDGET_EXCEEDED` /
+  `failure_reason="budget_exceeded"` 失败（错误文本 `Budget scope <id> exceeded: ...`），
+  仍保留成本、不重试、不进死信；任务级上限优先判定，`explain_task` 在配置作用域时附加
+  可选 `budget_scope` 段，`remaining_budget()` 仍只反映任务级预算。
 
 ### 重试分类（v1.13 C3）
 
@@ -487,6 +496,12 @@ with pool.as_completed(task_ids, timeout=60) as stream:
 - 组合观测：`get_cost_summary(task_ids)` 聚合用量与费用，`explain_task(task_id)` 在配置预算时
   附带可选 `budget` 段与确定性越界建议。越界后 handler 若继续返回，完成写入会被终态守卫拒绝
   （日志中的 `Cannot complete task ... already in terminal state` 为预期竞态日志）。
+- 链级 / Session / 父子预算（v1.14 P2）：`pool.submit_chain(steps, chain_max_cost=1.0,
+  chain_max_tokens=50_000)` 为链上所有步骤共享汇总上限（步骤内 `max_cost` / `max_tokens`
+  仍是单步上限）；带预算的父任务首次派生子任务时自动成为预算锚点，父子汇总受父上限约束；
+  `TaskPoolConfig(session_budgets={"chat-7": {"max_cost": 1.0}})` 让同会话任务自动共享
+  `session:chat-7` 作用域。作用域汇总超限时仅当前上报成本的任务以 `BUDGET_EXCEEDED` 失败，
+  其他成员不会自动回滚；预算是协作式且汇总判定基于已持久化成本，高并发下为尽力约束。
 - 示例见 `examples/38_budget_guard.py`（SQLite 持久化、成本/Token 越界与预算内成功对比）。
 
 ### 15.3 重试分类：429/5xx、策略拒绝与校验失败分开
@@ -644,7 +659,8 @@ python examples/40_verify_reflect_recipe.py
   拒绝；两轮质量拒绝各触发一次 `rollback_checkpoint`（`task.retry` 携带
   `checkpoint_version` / `rollback_reason`）；第三轮通过，生产者 checkpoint 历史保留
   `[1, 2, 3]` 且 `v2` / `v3` 分别带上一轮反馈。
-- 预算与上限：验证子任务步骤可传 `max_cost` / `max_tokens`，链级预算继承仍属 P2；`max_rounds`
+- 预算与上限：验证子任务步骤可传 `max_cost` / `max_tokens`，链级汇总上限可用
+  `submit_chain(..., chain_max_cost=..., chain_max_tokens=...)`（v1.14 P2）；`max_rounds`
   由宿主控制，耗尽返回 `accepted=False`，不无限循环；生产任务成本不因回退清零。
 - 边界：`@with_verifier` 只是宿主侧组合示例，不进入核心 API；verify 提示词、rubric 与反思
   策略属于智能体/宿主；跨任务并发编排与多父 fan-in 仍归 2.0 / NeoFlow。

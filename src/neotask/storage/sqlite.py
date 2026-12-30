@@ -72,6 +72,7 @@ _TASK_COLUMNS = {
     "queue_wait_ms", "duration_ms",
     "restore_pending", "task_group", "task_type", "batch_id", "session_id",
     "agent_id", "agent_version",
+    "budget_scope_id", "budget_scope_max_cost", "budget_scope_max_tokens",
     "tags", "metadata", "max_retries", "retry_delay", "retry_backoff",
     "retry_max_delay", "error_info", "lock_fence", "executor_options",
 }
@@ -86,9 +87,10 @@ _TASK_INSERT_COLUMNS_SQL = (
     "session_id, tags, metadata, max_retries, retry_delay, error_info, "
     "lock_fence, executor_options, progress_step, progress_total_steps, "
     "parent_trigger, retry_backoff, retry_max_delay, max_cost, max_tokens, "
-    "evaluation, agent_id, agent_version"
+    "evaluation, agent_id, agent_version, "
+    "budget_scope_id, budget_scope_max_cost, budget_scope_max_tokens"
 )
-_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(44))
+_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(47))
 _TASK_INSERT_SQL = (
     "INSERT OR IGNORE INTO tasks (" + _TASK_INSERT_COLUMNS_SQL + ") "
     "VALUES (" + _TASK_INSERT_VALUES_SQL + ")"
@@ -143,6 +145,10 @@ _NEW_TASK_COLUMNS = (
     # v1.14 P2：智能体身份元数据（可索引）；旧行按 "" 读取
     ("agent_id", "TEXT NOT NULL DEFAULT ''"),
     ("agent_version", "TEXT NOT NULL DEFAULT ''"),
+    # v1.14 P2：预算作用域（链级/父子/会话汇总）；旧行按未加入作用域处理
+    ("budget_scope_id", "TEXT NOT NULL DEFAULT ''"),
+    ("budget_scope_max_cost", "REAL"),
+    ("budget_scope_max_tokens", "INTEGER"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -435,6 +441,9 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "session_id": row.get("session_id"),
         "agent_id": row.get("agent_id"),
         "agent_version": row.get("agent_version"),
+        "budget_scope_id": row.get("budget_scope_id"),
+        "budget_scope_max_cost": row.get("budget_scope_max_cost"),
+        "budget_scope_max_tokens": row.get("budget_scope_max_tokens"),
         "tags": row.get("tags"),
         "metadata": row.get("metadata"),
         "max_retries": row.get("max_retries"),
@@ -642,6 +651,8 @@ class SQLiteTaskRepository(TaskRepository):
             "CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_agent ON tasks(agent_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_agent_version ON tasks(agent_version)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_budget_scope "
+            "ON tasks(budget_scope_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(task_group)",
         )
         for statement in statements:
@@ -826,6 +837,9 @@ class SQLiteTaskRepository(TaskRepository):
             ),
             getattr(task, 'agent_id', '') or "",
             getattr(task, 'agent_version', '') or "",
+            getattr(task, 'budget_scope_id', '') or "",
+            getattr(task, 'budget_scope_max_cost', None),
+            getattr(task, 'budget_scope_max_tokens', None),
         )
 
     @staticmethod
@@ -1780,6 +1794,55 @@ class SQLiteTaskRepository(TaskRepository):
             _row_to_task(dict(zip(columns, row)))
             for row in rows
         ]
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """预算作用域聚合：作用域成员 + 以自身 ID 为作用域的锚点任务。"""
+        await self._ensure_init()
+        if not scope_id:
+            return new_cost_summary()
+        conn: Any = self._conn
+        where = "WHERE budget_scope_id = ? OR task_id = ?"
+        params: Tuple[Any, ...] = (scope_id, scope_id)
+        cursor = await conn.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(estimated_cost), 0), "
+            "SUM(CASE WHEN estimated_cost <> 0 "
+            "OR (cost_tracking IS NOT NULL AND cost_tracking <> '') "
+            "THEN 1 ELSE 0 END) "
+            f"FROM tasks {where}",
+            params,
+        )
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+
+        summary = new_cost_summary()
+        if row:
+            summary["task_count"] = int(row[0] or 0)
+            summary["tasks_with_cost"] = int(row[2] or 0)
+            summary["estimated_cost"] = float(row[1] or 0.0)
+
+        cursor = await conn.execute(
+            "SELECT cost_tracking FROM tasks "
+            f"{where} AND cost_tracking IS NOT NULL AND cost_tracking <> ''",
+            params,
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        for (raw,) in rows:
+            try:
+                detail = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(detail, dict):
+                merge_cost_detail(summary, detail)
+        return summary
 
     async def cost_summary(
             self,

@@ -61,7 +61,9 @@ from neotask.storage.base import (
     CheckpointRepository,
     QueueRepository,
     TaskRepository,
+    new_cost_summary,
     normalize_blackboard_scope,
+    record_task_cost,
     validate_blackboard_key,
     validate_blackboard_max_entries,
     waiting_timeout_at,
@@ -150,6 +152,7 @@ def _query_index_pairs(task_dict: Dict[str, Any]) -> List[str]:
     add("session", task_dict.get("session_id"), allow_empty=True)
     add("agent", task_dict.get("agent_id"), allow_empty=True)
     add("agent_version", task_dict.get("agent_version"), allow_empty=True)
+    add("budget_scope", task_dict.get("budget_scope_id"))
     add("group", task_dict.get("task_group"))
     for tag in task_dict.get("tags") or ():
         add("tag", tag)
@@ -1506,6 +1509,29 @@ class RedisTaskRepository(TaskRepository):
         ]
         await self._index_task_dicts([task.to_dict() for task in created])
         return [task.task_id for task in created]
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """预算作用域聚合：作用域索引集合 + 可能的锚点任务 ID。"""
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        client = await self._get_client()
+        members = await client.smembers(
+            _query_index_key("budget_scope", scope_id)
+        )
+        task_ids = {str(member) for member in members}
+        task_ids.add(scope_id)
+        tasks = await self.get_many(sorted(task_ids))
+        for task in tasks:
+            if task is None:
+                continue
+            if task.budget_scope_id != scope_id and task.task_id != scope_id:
+                continue
+            record_task_cost(summary, task)
+        return summary
 
     async def get_many(self, task_ids: Sequence[str]) -> List[Optional[Task]]:
         """批量读取任务（``MGET`` 分块），返回列表与输入等长。"""

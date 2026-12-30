@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
@@ -71,6 +72,7 @@ from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
+    normalize_budget_fields,
     normalize_submission_fields,
     resolve_group_alias,
     resolve_parent_trigger,
@@ -338,7 +340,8 @@ class TaskPool:
         self._dispatcher = TaskDispatcher(
             lifecycle_manager=self._lifecycle,
             queue_scheduler=self._queue_scheduler,
-            node_id=self._config.node_id
+            node_id=self._config.node_id,
+            session_budgets=self._config.session_budgets,
         )
         self._dependency_manager = DependencyManager(
             lifecycle_manager=self._lifecycle,
@@ -1419,6 +1422,8 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            chain_max_cost: Optional[float] = None,
+            chain_max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
             agent_id: Optional[str] = None,
             agent_version: Optional[str] = None,
@@ -1428,7 +1433,9 @@ class TaskPool:
         首段可选依赖 ``parent_task_id``，后续段依赖前一段；每段独立重试。
         ``inject_parent_result=True`` 时，父结果写入子任务
         ``data["__parent_result__"]``。幂等键只作用于首段；命中时沿已有
-        父子链返回 task_id 列表。
+        父子链返回 task_id 列表。``chain_max_cost`` / ``chain_max_tokens``
+        为整条链创建共享预算作用域的汇总上限，与步骤级 ``max_cost`` /
+        ``max_tokens`` 独立生效。
         """
         resolved_group = resolve_group_alias(group, rate_limit_key)
         self._check_group(resolved_group)
@@ -1443,6 +1450,8 @@ class TaskPool:
                 group=resolved_group,
                 max_cost=max_cost,
                 max_tokens=max_tokens,
+                chain_max_cost=chain_max_cost,
+                chain_max_tokens=chain_max_tokens,
                 session_id=session_id,
                 agent_id=agent_id,
                 agent_version=agent_version,
@@ -1461,6 +1470,8 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            chain_max_cost: Optional[float] = None,
+            chain_max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
             agent_id: Optional[str] = None,
             agent_version: Optional[str] = None,
@@ -1493,6 +1504,28 @@ class TaskPool:
                 )
             normalized.append(dict(step))
 
+        chain_scope_id = ""
+        chain_scope_cost: Optional[float] = None
+        chain_scope_tokens: Optional[int] = None
+        if chain_max_cost is not None or chain_max_tokens is not None:
+            limits = normalize_budget_fields(
+                chain_max_cost,
+                chain_max_tokens,
+                cost_field="chain_max_cost",
+                tokens_field="chain_max_tokens",
+            )
+            chain_scope_cost = limits["max_cost"]
+            chain_scope_tokens = limits["max_tokens"]
+            if idempotency_key is not None:
+                chain_scope_id = (
+                    "chain:" + uuid.uuid5(
+                        uuid.NAMESPACE_URL,
+                        f"neotask-chain-budget:{idempotency_key}",
+                    ).hex
+                )
+            else:
+                chain_scope_id = f"chain:{uuid.uuid4().hex}"
+
         ttl_default = 3600
         idempotency_ttl = (
             self._config.idempotency_ttl
@@ -1523,6 +1556,9 @@ class TaskPool:
                 "executor_options": step.get("executor_options"),
                 "max_cost": step.get("max_cost", max_cost),
                 "max_tokens": step.get("max_tokens", max_tokens),
+                "budget_scope_id": chain_scope_id or None,
+                "budget_scope_max_cost": chain_scope_cost,
+                "budget_scope_max_tokens": chain_scope_tokens,
                 "session_id": step.get("session_id", session_id),
                 "agent_id": step.get("agent_id", agent_id),
                 "agent_version": step.get("agent_version", agent_version),
@@ -1659,6 +1695,9 @@ class TaskPool:
             retry_policy=retry_policy,
             max_cost=max_cost,
             max_tokens=max_tokens,
+        )
+        fields = await self._dispatcher.resolve_budget_scope(
+            fields, parent_task_id
         )
         task = await self._lifecycle.create_task(
             data=data,

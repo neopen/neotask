@@ -66,6 +66,9 @@ def build_submit_payload(
     retry_max_delay: Optional[float] = None,
     max_cost: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    budget_scope_id: Optional[str] = None,
+    budget_scope_max_cost: Optional[float] = None,
+    budget_scope_max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """幂等摘要的规范载荷（契约第 4.1 节）。
 
@@ -107,6 +110,12 @@ def build_submit_payload(
         payload["agent_id"] = agent_id
     if agent_version:
         payload["agent_version"] = agent_version
+    if budget_scope_id:
+        payload["budget_scope_id"] = budget_scope_id
+    if budget_scope_max_cost is not None:
+        payload["budget_scope_max_cost"] = float(budget_scope_max_cost)
+    if budget_scope_max_tokens is not None:
+        payload["budget_scope_max_tokens"] = int(budget_scope_max_tokens)
     return payload
 
 

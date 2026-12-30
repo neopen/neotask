@@ -104,6 +104,17 @@ def budget_exceeded_message(snapshot: Mapping[str, Any]) -> str:
     return f"Budget exceeded: {detail}" if detail else "Budget exceeded"
 
 
+def budget_scope_exceeded_message(
+    scope_id: str,
+    snapshot: Mapping[str, Any],
+) -> str:
+    """生成预算作用域超限说明；保留任务级错误文本中的当前值与上限。"""
+    base = budget_exceeded_message(snapshot)
+    prefix = "Budget exceeded: "
+    detail = base[len(prefix):] if base.startswith(prefix) else base
+    return f"Budget scope {scope_id} exceeded: {detail}"
+
+
 def set_budget_provider(
     provider: Callable[[], Mapping[str, Any]],
 ) -> contextvars.Token:

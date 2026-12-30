@@ -679,6 +679,34 @@ class TaskRepository(ABC):
                 offset += len(tasks)
         return summary
 
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """聚合预算作用域内的成本与 Token 用量。
+
+        作用域成员为 ``budget_scope_id == scope_id`` 的任务；若存在
+        ``task_id == scope_id`` 的锚点任务（父任务以自身 ID 作为作用域），
+        锚点自身也计入汇总（不要求它携带 ``budget_scope_id``）。
+        """
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        for status in TaskStatus:
+            offset = 0
+            while True:
+                tasks = await self.list_by_status(status, limit=1000, offset=offset)
+                for task in tasks:
+                    if (
+                        task.budget_scope_id == scope_id
+                        or task.task_id == scope_id
+                    ):
+                        record_task_cost(summary, task)
+                if len(tasks) < 1000:
+                    break
+                offset += len(tasks)
+        return summary
+
     async def evaluation_summary(
             self,
             task_ids: Optional[List[str]] = None,

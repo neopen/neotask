@@ -40,6 +40,7 @@ _NEW_COLUMNS = {
     "session_id", "evaluation",
     # v1.14 P2
     "agent_id", "agent_version",
+    "budget_scope_id", "budget_scope_max_cost", "budget_scope_max_tokens",
 }
 
 

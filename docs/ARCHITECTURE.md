@@ -275,7 +275,16 @@ SQLite 老库启动时自动 `ALTER TABLE ADD COLUMN`。`core/lifecycle.py:apply
 避免重复累加；进程执行器通过 `pool.report_cost` 走同一路径。`core/budget.py` 提供只读快照
 构造与 `remaining_budget()`（通过 ContextVar provider 绑定 worker 执行上下文，async / thread
 可见，process 不可见，无预算或上下文外返回 `None`）；`core/explain.py` 仅在配置预算时附加
-可选 `budget` 段（`schema_version` 仍为 1）。契约见 §7.7。
+可选 `budget` 段（`schema_version` 仍为 1）。v1.14 P2 预算作用域：`models/task.py` 新增
+`budget_scope_id` / `budget_scope_max_cost` / `budget_scope_max_tokens`（SQLite 自动补列并建
+`idx_tasks_budget_scope`，Redis 维护 `budget_scope` 索引）；`TaskDispatcher.resolve_budget_scope`
+按“链级显式作用域 > 父任务作用域 / 预算锚点 > 会话 `session_budgets` 配置”解析，父任务带
+任务级上限时经 `lifecycle.ensure_budget_scope_anchor` 升级为锚点；`apply_cost` 在任务级上限
+之后按作用域汇总（含锚点与终态成员）严格大于判定，越界任务以 `BUDGET_EXCEEDED` /
+`failure_reason="budget_exceeded"` 终结；`TaskDispatcher._session_budgets` 来自
+`TaskPoolConfig` / `SchedulerConfig` / `EngineConfig.session_budgets`（`BudgetLimit`），
+`TaskPool.create_pending_task_async` 同样解析作用域；`core/explain.py` 追加可选
+`budget_scope` 段。契约见 §7.7。
 
 重试分类（v1.13 C3）：`common/exceptions.py` 新增 `NonRetryableError`（`code="NON_RETRYABLE_ERROR"`，
 顶层导出），Worker 在 `except Exception` 之前经 `_fail_non_retryable` 捕获：先经 `_persist_cost`
@@ -495,6 +504,8 @@ result = pool.wait_for_result(task_id)
 | `submit_async(...)`                                         | 异步提交任务               |
 | `submit_batch(tasks, priority=2, partial_on_error=False)`   | 批量提交任务（默认全有或全无，失败抛 `BatchSubmitError`） |
 | `submit(..., max_cost=0.25, max_tokens=10_000)`             | 任务级成本 / Token 预算上限（v1.13 C2；`submit_many` / `submit_batch` 条目 / `submit_chain` / `create_pending_task` 同样支持；越界以 `BUDGET_EXCEEDED` 非重试终结） |
+| `submit_chain(steps, chain_max_cost=1.0, chain_max_tokens=50_000)` | v1.14 P2 链级汇总预算（全部步骤共享作用域；`submit_chain_async` / 调度器同样支持；步骤级 `max_cost` / `max_tokens` 不变） |
+| `TaskPoolConfig(session_budgets={"s1": {"max_cost": 1.0}})` | v1.14 P2 Session 级预算（`SchedulerConfig` / `EngineConfig` 同名配置；`BudgetLimit` 或字典；匹配 `session_id` 的任务自动加入 `session:<session_id>` 作用域） |
 | `wait_for_result(task_id, timeout=300)`                     | 同步等待任务完成           |
 | `wait_for_result_async(task_id, timeout)`                   | 异步等待任务完成           |
 | `wait_all(task_ids, timeout)`                               | 等待所有任务完成           |
@@ -537,7 +548,7 @@ result = pool.wait_for_result(task_id)
 | 方法                                                         | 说明                |
 | :----------------------------------------------------------- | :------------------ |
 | `submit_delayed(data, delay_seconds, task_id=None, priority=2)` | 延时执行任务        |
-| `submit_delayed / submit_at / submit / submit_many / submit_chain` | 接受 `max_cost` / `max_tokens` 预算字段（v1.13 C2） |
+| `submit_delayed / submit_at / submit / submit_many / submit_chain` | 接受 `max_cost` / `max_tokens` 预算字段（v1.13 C2）；`submit_chain` 还接受 `chain_max_cost` / `chain_max_tokens`（v1.14 P2） |
 | `submit_at(data, execute_at, task_id=None, priority=2)`      | 指定时间点执行      |
 | `submit_interval(data, interval_seconds, task_id=None, priority=2, run_immediately=True, max_runs=None, name="", missed_policy=None)` | 固定间隔周期执行    |
 | `submit_cron(data, cron_expr, task_id=None, priority=2, max_runs=None, name="", missed_policy=None)` | Cron 表达式周期执行 |
@@ -804,7 +815,7 @@ timeline
 | 人工介入（WAITING 状态 / 信号唤醒） | ✅ 已交付（v1.3） | `core/signal.py`、`core/lifecycle.py` |
 | 稳定列表分页 / Prometheus 导出 / 单节点操作台 | ✅ 已交付（v1.4） | `storage/`、`contrib/prometheus.py`、`web/server.py` |
 | 流式结果回收 `iter_results_async` / `as_completed` | ✅ 已交付（v1.13 C1） | `core/wait.py`、`api/task_pool.py`、`api/task_scheduler.py`、`core/engine.py` |
-| 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`worker/pool.py`、`core/explain.py` |
+| 预算护栏 `max_cost` / `max_tokens` / `BUDGET_EXCEEDED` / `remaining_budget()` | ✅ 已交付（v1.13 C2）；✅ 链级 / Session 预算作用域（v1.14 P2，待发版） | `models/task.py`、`models/task_fields.py`、`core/budget.py`、`core/lifecycle.py`、`core/dispatcher.py`、`worker/pool.py`、`core/explain.py`、`storage/` |
 | 重试分类 `NonRetryableError` / `report_failure(..., retryable=True)` | ✅ 已交付（v1.13 C3） | `common/exceptions.py`、`core/failure.py`、`worker/pool.py`、`core/explain.py`、`contracts/helpenx.py` |
 | 智能体实践文档 / 示例 37–39 | ✅ 已交付（v1.13 C4，不改核心） | `docs/agent-embedding.md`、`examples/37_streaming_results.py`、`38_budget_guard.py`、`39_retry_classification.py` |
 | NeoFlow 执行面接入 | 🚧 计划中（v2.0） | - |

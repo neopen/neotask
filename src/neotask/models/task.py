@@ -184,6 +184,10 @@ class Task:
     max_cost: Optional[float] = None
     #: v1.13 预算护栏：累计 token 上限（tokens_in + tokens_out 严格大于触发）
     max_tokens: Optional[int] = None
+    #: v1.14 P2 预算作用域：同域任务汇总成本/Token 受域上限约束；空串表示未加入
+    budget_scope_id: str = ""
+    budget_scope_max_cost: Optional[float] = None
+    budget_scope_max_tokens: Optional[int] = None
     #: 排队等待时长（毫秒）= started_at - created_at
     queue_wait_ms: Optional[float] = None
     #: 执行时长（毫秒）= completed_at - started_at
@@ -236,6 +240,9 @@ class Task:
             "evaluation": dict(self.evaluation) if self.evaluation else None,
             "max_cost": self.max_cost,
             "max_tokens": self.max_tokens,
+            "budget_scope_id": self.budget_scope_id or "",
+            "budget_scope_max_cost": self.budget_scope_max_cost,
+            "budget_scope_max_tokens": self.budget_scope_max_tokens,
             "queue_wait_ms": self.queue_wait_ms,
             "duration_ms": self.duration_ms,
             "restore_pending": self.restore_pending,
@@ -375,6 +382,13 @@ class Task:
             evaluation=_parse_json_field(data.get("evaluation"), dict),
             max_cost=parse_optional_float(data.get("max_cost")),
             max_tokens=parse_optional_int(data.get("max_tokens")),
+            budget_scope_id=data.get("budget_scope_id") or "",
+            budget_scope_max_cost=parse_optional_float(
+                data.get("budget_scope_max_cost")
+            ),
+            budget_scope_max_tokens=parse_optional_int(
+                data.get("budget_scope_max_tokens")
+            ),
             queue_wait_ms=(
                 float(data["queue_wait_ms"])
                 if data.get("queue_wait_ms") is not None else None

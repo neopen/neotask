@@ -342,6 +342,76 @@ def coerce_group_limits(
 
 
 @dataclass
+class BudgetLimit:
+    """Session 级预算上限（v1.14 P2）。
+
+    配置在 ``TaskPoolConfig.session_budgets`` / ``SchedulerConfig.session_budgets`` /
+    ``EngineConfig.session_budgets``，键为 ``session_id``；该会话下的任务提交时
+    自动加入对应预算作用域并按会话汇总约束。至少配置一个非 None 上限。
+    """
+
+    max_cost: Optional[float] = None
+    max_tokens: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.max_cost is None and self.max_tokens is None:
+            raise ValueError("budget limit requires max_cost or max_tokens")
+        if self.max_cost is not None:
+            if isinstance(self.max_cost, bool) or not isinstance(
+                self.max_cost, (int, float)
+            ):
+                raise ValueError("max_cost must be a number")
+            cost = float(self.max_cost)
+            if not math.isfinite(cost) or cost < 0:
+                raise ValueError("max_cost must be finite and >= 0")
+            object.__setattr__(self, "max_cost", cost)
+        if self.max_tokens is not None:
+            if isinstance(self.max_tokens, bool) or not isinstance(
+                self.max_tokens, int
+            ):
+                raise ValueError("max_tokens must be an integer")
+            if self.max_tokens < 0:
+                raise ValueError("max_tokens must be >= 0")
+
+
+def coerce_budget_limit(value: Any) -> BudgetLimit:
+    """把 ``BudgetLimit`` 或同名字典归一化为 ``BudgetLimit``。"""
+    if isinstance(value, BudgetLimit):
+        return value
+    if isinstance(value, Mapping):
+        unknown = sorted(set(value) - {"max_cost", "max_tokens"})
+        if unknown:
+            raise ValueError(f"unsupported budget limit keys: {unknown}")
+        try:
+            return BudgetLimit(**value)
+        except TypeError as exc:
+            raise TypeError(f"Invalid budget limit: {value!r}") from exc
+    raise TypeError(
+        f"budget limit must be BudgetLimit or mapping, got {type(value)!r}"
+    )
+
+
+def coerce_session_budgets(
+        value: Optional[Mapping[str, Any]],
+) -> Dict[str, BudgetLimit]:
+    """归一化会话预算映射；拒绝空/超长 session_id 与未知字段。"""
+    if not value:
+        return {}
+    limits: Dict[str, BudgetLimit] = {}
+    for session_id, spec in value.items():
+        if (
+            not isinstance(session_id, str)
+            or not session_id.strip()
+            or len(session_id) > 128
+        ):
+            raise ValueError(
+                "session budget key must be a non-empty string of at most 128 characters"
+            )
+        limits[session_id] = coerce_budget_limit(spec)
+    return limits
+
+
+@dataclass
 class EventStoreConfig:
     """持久化事件配置（v1.6，默认关闭）。
 
@@ -517,6 +587,9 @@ class TaskPoolConfig:
     # 共享上下文（Blackboard，v1.14）：全局条目上限；None 表示不限制。
     # 达到上限时按最近访问时间淘汰最久未使用的键（跨全部 scope 生效）。
     blackboard_max_entries: Optional[int] = None
+    #: v1.14 P2 Session 级预算：session_id -> BudgetLimit/字典；匹配会话的任务自动
+    #: 加入预算作用域并按会话汇总执行 max_cost/max_tokens 上限
+    session_budgets: Dict[str, BudgetLimit] = field(default_factory=dict)
 
     # 预取配置
     enable_prefetch: bool = True
@@ -567,6 +640,7 @@ class TaskPoolConfig:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
         self.event_store = coerce_event_store(self.event_store)
+        self.session_budgets = coerce_session_budgets(self.session_budgets)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
@@ -761,6 +835,8 @@ class SchedulerConfig:
 
     # 共享上下文（Blackboard，v1.14）：全局条目上限；None 表示不限制
     blackboard_max_entries: Optional[int] = None
+    #: v1.14 P2 Session 级预算：session_id -> BudgetLimit/字典
+    session_budgets: Dict[str, BudgetLimit] = field(default_factory=dict)
 
     # 持久化配置
     # 默认开启：sqlite/redis 下周期任务会跨重启恢复；memory 模式下仍只存在内存中，
@@ -786,6 +862,7 @@ class SchedulerConfig:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
         self.event_store = coerce_event_store(self.event_store)
+        self.session_budgets = coerce_session_budgets(self.session_budgets)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:

@@ -24,6 +24,7 @@ BATCH_ID_MAX_LENGTH = 128
 SESSION_ID_MAX_LENGTH = 128
 AGENT_ID_MAX_LENGTH = 256
 AGENT_VERSION_MAX_LENGTH = 128
+BUDGET_SCOPE_ID_MAX_LENGTH = 128
 TAG_MAX_LENGTH = 64
 TAGS_MAX_COUNT = 16
 METADATA_MAX_BYTES = 16 * 1024
@@ -183,24 +184,56 @@ def normalize_retry_policy(
 def normalize_budget_fields(
     max_cost: Optional[float],
     max_tokens: Optional[int],
+    *,
+    cost_field: str = "max_cost",
+    tokens_field: str = "max_tokens",
 ) -> Dict[str, Any]:
     """校验预算上限：非负、有限；布尔值拒绝。None 表示不限。"""
     normalized_cost: Optional[float] = max_cost
     if max_cost is not None:
         if isinstance(max_cost, bool) or not isinstance(max_cost, (int, float)):
-            raise InvalidTaskFieldError("max_cost", "must be a number")
+            raise InvalidTaskFieldError(cost_field, "must be a number")
         normalized_cost = float(max_cost)
         if not math.isfinite(normalized_cost):
-            raise InvalidTaskFieldError("max_cost", "must be finite")
+            raise InvalidTaskFieldError(cost_field, "must be finite")
         if normalized_cost < 0:
-            raise InvalidTaskFieldError("max_cost", "must be >= 0")
+            raise InvalidTaskFieldError(cost_field, "must be >= 0")
     normalized_tokens: Optional[int] = max_tokens
     if max_tokens is not None:
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
-            raise InvalidTaskFieldError("max_tokens", "must be an integer")
+            raise InvalidTaskFieldError(tokens_field, "must be an integer")
         if max_tokens < 0:
-            raise InvalidTaskFieldError("max_tokens", "must be >= 0")
+            raise InvalidTaskFieldError(tokens_field, "must be >= 0")
     return {"max_cost": normalized_cost, "max_tokens": normalized_tokens}
+
+
+def normalize_budget_scope_fields(
+    budget_scope_id: Optional[str],
+    budget_scope_max_cost: Optional[float],
+    budget_scope_max_tokens: Optional[int],
+) -> Dict[str, Any]:
+    """校验预算作用域字段；设置域上限时必须同时提供非空 ``budget_scope_id``。"""
+    scope_id = _normalize_text(
+        "budget_scope_id", budget_scope_id, BUDGET_SCOPE_ID_MAX_LENGTH
+    )
+    limits = normalize_budget_fields(
+        budget_scope_max_cost,
+        budget_scope_max_tokens,
+        cost_field="budget_scope_max_cost",
+        tokens_field="budget_scope_max_tokens",
+    )
+    if not scope_id and (
+        limits["max_cost"] is not None or limits["max_tokens"] is not None
+    ):
+        raise InvalidTaskFieldError(
+            "budget_scope_id",
+            "is required when budget scope limits are set",
+        )
+    return {
+        "budget_scope_id": scope_id,
+        "budget_scope_max_cost": limits["max_cost"],
+        "budget_scope_max_tokens": limits["max_tokens"],
+    }
 
 
 def _coerce_retry_policy(retry_policy: Any) -> Optional[RetryPolicy]:
@@ -263,10 +296,16 @@ def normalize_submission_fields(
     retry_policy: Optional[Any] = None,
     max_cost: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    budget_scope_id: Optional[str] = None,
+    budget_scope_max_cost: Optional[float] = None,
+    budget_scope_max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """一次性归一化 v1.7 / v1.8 / v1.11 / v1.13 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
+    """一次性归一化 v1.7 / v1.8 / v1.11 / v1.13 / v1.14 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
     normalized_retries, normalized_delay = normalize_retry_policy(max_retries, retry_delay)
     budget = normalize_budget_fields(max_cost, max_tokens)
+    scope = normalize_budget_scope_fields(
+        budget_scope_id, budget_scope_max_cost, budget_scope_max_tokens
+    )
     policy = _coerce_retry_policy(retry_policy)
     retry_backoff = ""
     retry_max_delay = None
@@ -312,6 +351,9 @@ def normalize_submission_fields(
         "executor_options": normalize_executor_options(executor_options),
         "max_cost": budget["max_cost"],
         "max_tokens": budget["max_tokens"],
+        "budget_scope_id": scope["budget_scope_id"],
+        "budget_scope_max_cost": scope["budget_scope_max_cost"],
+        "budget_scope_max_tokens": scope["budget_scope_max_tokens"],
     }
 
 

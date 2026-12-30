@@ -124,6 +124,7 @@ from neotask.lock.memory import MemoryLock
 from neotask.lock.redis import RedisLock
 from neotask.lock.watchdog import WatchDog
 from neotask.models.config import (
+    BudgetLimit,
     EventStoreConfig,
     ExecutorConfig,
     GroupLimit,
@@ -353,6 +354,7 @@ __all__ = [
     "QueueConfig",
     "ExecutorConfig",
     "GroupLimit",
+    "BudgetLimit",
     "EventStoreConfig",
 
     # 异常

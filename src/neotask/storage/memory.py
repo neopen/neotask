@@ -525,6 +525,23 @@ class MemoryTaskRepository(TaskRepository):
             )
         return children[offset:offset + limit]
 
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """内存后端直接遍历字典聚合，避免分状态分页读取。"""
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        with self._lock:
+            for task in self._tasks.values():
+                if (
+                    task.budget_scope_id == scope_id
+                    or task.task_id == scope_id
+                ):
+                    record_task_cost(summary, task)
+        return summary
+
     async def cost_summary(
             self, task_ids=None, *, session_id: Optional[str] = None
     ) -> Dict:

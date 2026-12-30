@@ -65,6 +65,7 @@
 - **Agent Identity Metadata** *(v1.14 P2)* - Optional `agent_id` (up to 256 chars) / `agent_version` (up to 128 chars) on tasks with identity queries (`TaskQuery` / `list_tasks(agent_id=..., agent_version=...)`), aligned with Shared Contracts `agent` fields; no capability matching
 - **MCP Tool Adapter** *(v1.14 P2, optional `neotask[mcp]`)* - `neotask.contrib.mcp.McpToolExecutor` wraps MCP tool calls as schedulable, retryable tasks with progress reporting; `isError` becomes business failure `mcp_tool_error` (optionally retryable); no tool schema in core
 - **Vector Memory** *(v1.14 P2, optional `neotask[vector-pg]`)* - `neotask.contrib.vector_memory` provides the `VectorMemoryStore` port, an in-process `InMemoryVectorStore`, and a Postgres/pgvector `PgVectorMemoryStore`; cosine search, scope isolation, TTL and dimension checks without an embedding-model dependency
+- **Budget Scope Inheritance** *(v1.14 P2)* - chain-level `chain_max_cost` / `chain_max_tokens` on `submit_chain`, parent budget anchoring for parent-child tasks, and session budgets via `TaskPoolConfig` / `SchedulerConfig` / `EngineConfig.session_budgets`; aggregate usage above a scope cap fails the reporting task with `BUDGET_EXCEEDED`
 - **Evals Write/Read Path** *(v1.14)* - `report_evaluation` stores a latest-wins `{score, labels, evaluator}` object on a task (terminal tasks allowed), emits `task.evaluation_reported`, exposes it in task JSON / result views / `explain_task`, and aggregates with `get_evaluation_summary`; scores are not interpreted and never affect scheduling
 - **Read-only Analytics** *(v1.14)* - `neotask analytics` (and `neotask.contrib.analytics.build_quality_report`) consumes durable events read-only and aggregates success rate, retry rate and token cost by `task_type` / `session` / `group` with a `--min-samples` cold-start threshold; `task.cost_reported` is now persisted with durable events for accurate retry/late cost totals
 - **SQLite Group Commit** *(v1.14, opt-in)* - Batches concurrent SQLite transactions into fewer `BEGIN/COMMIT` cycles (`sqlite_group_commit`, default off); failures roll back the batch and replay item-by-item in order
@@ -711,8 +712,10 @@ How the numbers are measured:
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 retry policy (conflicts with explicit `max_retries`/`retry_delay` raise) |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
 | `pool.submit(..., max_cost=0.25, max_tokens=10_000)`         | Per-task cost / token budget caps (v1.13 C2; also accepted by `submit_many`, `submit_batch` entries, `submit_chain` and `create_pending_task`; exceeding fails with `BUDGET_EXCEEDED` without retries) |
+| `pool.submit_chain(steps, chain_max_cost=1.0, chain_max_tokens=50_000)` | v1.14 P2 chain-level aggregate budget caps shared by every step (`submit_chain_async` / scheduler supported); per-step `max_cost` / `max_tokens` remain independent |
+| `TaskPoolConfig(session_budgets={"chat-7": {"max_cost": 1.0, "max_tokens": 50_000}})` | v1.14 P2 session budget: tasks submitted with matching `session_id` automatically join scope `session:<session_id>` and share the aggregate cap; also on `SchedulerConfig` / `EngineConfig` (`BudgetLimit` accepted) |
 | `neotask.remaining_budget()`                                 | Read-only budget snapshot inside a handler (v1.13 C2; async / thread; returns `None` without a budget cap or outside execution context) |
-| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; optional `budget` when a cap is configured, optional `evaluation` when evaluated (v1.14), and optional `agent` when identity metadata is set (v1.14 P2)) |
+| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; optional `budget` when a cap is configured, optional `budget_scope` when a budget scope is attached (v1.14 P2), optional `evaluation` when evaluated (v1.14), and optional `agent` when identity metadata is set (v1.14 P2)) |
 | `pool.update_priority(task_id, priority)`                    | v1.11 change a `PENDING` task's user priority (0–3; best-effort queue reorder) |
 | `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / session (v1.14) / agent identity (v1.14 P2) / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
@@ -784,6 +787,17 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   cooperative and does not interrupt in-flight calls; use
   `neotask.remaining_budget()` inside async / thread handlers (process
   executors report through `pool.report_cost`).
+- **Budget scope inheritance (v1.14 P2)**: `submit_chain(..., chain_max_cost=...,
+  chain_max_tokens=...)` creates one scope shared by all steps; a parent with
+  `max_cost` / `max_tokens` becomes a budget anchor on first child submission so
+  parent and descendants are summed against the same cap; matching `session_id`
+  tasks join the configured `session_budgets` scope (`BudgetLimit` or mapping).
+  When the aggregate of all tasks in the scope (including terminal ones and the
+  anchor) strictly exceeds the scope cap, the reporting task fails with
+  `FAILED` + `BUDGET_EXCEEDED` / `failure_reason="budget_exceeded"` and error
+  text `Budget scope <id> exceeded: ...`; task-level caps still apply first.
+  `explain_task` adds an optional `budget_scope` section when scoped;
+  `remaining_budget()` remains the task-level snapshot.
 - **Business failure vs exception**: a task that fails because the *business*
   said so (review rejected, risk score too low) should report a reason instead
   of raising, so it doesn't burn the retry budget. Call

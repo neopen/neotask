@@ -55,6 +55,7 @@ from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.models.config import (
+    BudgetLimit,
     EventStoreConfig,
     GroupLimit,
     StorageType,
@@ -62,6 +63,7 @@ from neotask.models.config import (
     coerce_event_store,
     coerce_group_limit,
     coerce_group_limits,
+    coerce_session_budgets,
 )
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
@@ -150,6 +152,9 @@ class EngineConfig:
     # 锁配置
     lock_type: str = "memory"
 
+    #: v1.14 P2 Session 级预算：session_id -> BudgetLimit/字典
+    session_budgets: Dict[str, BudgetLimit] = field(default_factory=dict)
+
     # 监控配置
     enable_metrics: bool = True
     metrics_interval: int = 60
@@ -170,6 +175,7 @@ class EngineConfig:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
         self.event_store = coerce_event_store(self.event_store)
+        self.session_budgets = coerce_session_budgets(self.session_budgets)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
@@ -322,7 +328,8 @@ class TaskEngine:
         # 6. 初始化分发器
         self._dispatcher = TaskDispatcher(
             lifecycle_manager=self._lifecycle_manager,
-            queue_scheduler=self._queue_scheduler
+            queue_scheduler=self._queue_scheduler,
+            session_budgets=self.config.session_budgets,
         )
         self._dependency_manager = DependencyManager(
             lifecycle_manager=self._lifecycle_manager,

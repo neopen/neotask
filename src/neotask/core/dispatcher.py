@@ -31,6 +31,7 @@ from neotask.common.exceptions import (
 )
 from neotask.common.logger import debug, is_debug_enabled, warning
 from neotask.core.lifecycle import TaskLifecycleManager
+from neotask.models.config import BudgetLimit, coerce_session_budgets
 from neotask.models.idempotency import (
     IdempotencyRecord,
     build_request_digest,
@@ -64,11 +65,78 @@ class TaskDispatcher:
         self,
         lifecycle_manager: TaskLifecycleManager,
         queue_scheduler: QueueScheduler,
-        node_id: str = "default"
+        node_id: str = "default",
+        session_budgets: Optional[Mapping[str, Any]] = None,
     ):
         self._lifecycle = lifecycle_manager
         self._queue = queue_scheduler
         self._node_id = node_id
+        self._session_budgets: Dict[str, BudgetLimit] = coerce_session_budgets(
+            session_budgets
+        )
+
+    async def resolve_budget_scope(
+        self,
+        fields: Dict[str, Any],
+        parent_task_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """为任务解析预算作用域并原地补齐字段。
+
+        优先级：显式作用域（链级预算）> 父任务作用域/父任务预算锚点 >
+        会话预算配置。父任务带任务级预算上限而尚无作用域时，先把父任务
+        升级为锚点，再让子任务继承同一作用域上限。
+        """
+        if fields.get("budget_scope_id"):
+            return fields
+        if parent_task_id:
+            parent = await self._lifecycle.get_task(
+                parent_task_id, refresh=True
+            )
+            if parent is not None:
+                if parent.budget_scope_id:
+                    fields["budget_scope_id"] = parent.budget_scope_id
+                    fields["budget_scope_max_cost"] = (
+                        parent.budget_scope_max_cost
+                    )
+                    fields["budget_scope_max_tokens"] = (
+                        parent.budget_scope_max_tokens
+                    )
+                    return fields
+                if (
+                    parent.max_cost is not None
+                    or parent.max_tokens is not None
+                ):
+                    anchored = await self._lifecycle.ensure_budget_scope_anchor(
+                        parent
+                    )
+                    if anchored:
+                        fields["budget_scope_id"] = parent.task_id
+                        fields["budget_scope_max_cost"] = (
+                            parent.budget_scope_max_cost
+                        )
+                        fields["budget_scope_max_tokens"] = (
+                            parent.budget_scope_max_tokens
+                        )
+                        return fields
+        return self.apply_session_budget_scope(fields)
+
+    def apply_session_budget_scope(
+        self,
+        fields: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """按会话预算配置为未加入作用域的任务补充会话级作用域字段。"""
+        if fields.get("budget_scope_id"):
+            return fields
+        session_id = fields.get("session_id") or ""
+        if not session_id:
+            return fields
+        limit = self._session_budgets.get(session_id)
+        if limit is None:
+            return fields
+        fields["budget_scope_id"] = f"session:{session_id}"
+        fields["budget_scope_max_cost"] = limit.max_cost
+        fields["budget_scope_max_tokens"] = limit.max_tokens
+        return fields
 
     async def resolve_dependency_block(
         self,
@@ -126,6 +194,9 @@ class TaskDispatcher:
         retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        budget_scope_id: Optional[str] = None,
+        budget_scope_max_cost: Optional[float] = None,
+        budget_scope_max_tokens: Optional[int] = None,
     ) -> str:
         """分发任务
 
@@ -180,12 +251,16 @@ class TaskDispatcher:
             retry_policy=retry_policy,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            budget_scope_id=budget_scope_id,
+            budget_scope_max_cost=budget_scope_max_cost,
+            budget_scope_max_tokens=budget_scope_max_tokens,
         )
         idempotency_key = validate_idempotency_key(idempotency_key)
 
         blocked = await self.resolve_dependency_block(
             parent_task_id, parent_trigger
         )
+        fields = await self.resolve_budget_scope(fields, parent_task_id)
         if blocked:
             # 延迟/断点续跑路径都会在父成功前直接入队，语义冲突
             if delay > 0:
@@ -383,6 +458,9 @@ class TaskDispatcher:
             retry_max_delay=fields["retry_max_delay"],
             max_cost=fields["max_cost"],
             max_tokens=fields["max_tokens"],
+            budget_scope_id=fields["budget_scope_id"],
+            budget_scope_max_cost=fields["budget_scope_max_cost"],
+            budget_scope_max_tokens=fields["budget_scope_max_tokens"],
         ))
         expires_at = time.time() + max(0, int(idempotency_ttl))
 
@@ -501,6 +579,9 @@ class TaskDispatcher:
                 ),
                 max_cost=task.max_cost,
                 max_tokens=task.max_tokens,
+                budget_scope_id=task.budget_scope_id,
+                budget_scope_max_cost=task.budget_scope_max_cost,
+                budget_scope_max_tokens=task.budget_scope_max_tokens,
             )
         else:
             created, queued = await self._lifecycle.create_task_and_enqueue(
@@ -531,6 +612,9 @@ class TaskDispatcher:
                 ),
                 max_cost=task.max_cost,
                 max_tokens=task.max_tokens,
+                budget_scope_id=task.budget_scope_id,
+                budget_scope_max_cost=task.budget_scope_max_cost,
+                budget_scope_max_tokens=task.budget_scope_max_tokens,
             )
             if not queued:
                 reason = (
@@ -608,10 +692,12 @@ class TaskDispatcher:
             agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """把批量条目归一化为构造参数；兼容原始 task.data 与结构化条目。"""
-        batch_fields = normalize_submission_fields(
-            session_id=session_id,
-            agent_id=agent_id, agent_version=agent_version,
-            max_cost=max_cost, max_tokens=max_tokens,
+        batch_fields = self.apply_session_budget_scope(
+            normalize_submission_fields(
+                session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
+                max_cost=max_cost, max_tokens=max_tokens,
+            )
         )
         specs: List[Dict[str, Any]] = []
         for item in items:
@@ -626,20 +712,22 @@ class TaskDispatcher:
                     "raw": item,
                 })
                 continue
-            fields = normalize_submission_fields(
-                task_type=entry.get("task_type"),
-                batch_id=entry.get("batch_id"),
-                session_id=entry.get("session_id", session_id),
-                agent_id=entry.get("agent_id", agent_id),
-                agent_version=entry.get("agent_version", agent_version),
-                tags=entry.get("tags"),
-                metadata=entry.get("metadata"),
-                max_retries=entry.get("max_retries"),
-                retry_delay=entry.get("retry_delay"),
-                retry_policy=entry.get("retry_policy"),
-                executor_options=entry.get("executor_options"),
-                max_cost=entry.get("max_cost", max_cost),
-                max_tokens=entry.get("max_tokens", max_tokens),
+            fields = self.apply_session_budget_scope(
+                normalize_submission_fields(
+                    task_type=entry.get("task_type"),
+                    batch_id=entry.get("batch_id"),
+                    session_id=entry.get("session_id", session_id),
+                    agent_id=entry.get("agent_id", agent_id),
+                    agent_version=entry.get("agent_version", agent_version),
+                    tags=entry.get("tags"),
+                    metadata=entry.get("metadata"),
+                    max_retries=entry.get("max_retries"),
+                    retry_delay=entry.get("retry_delay"),
+                    retry_policy=entry.get("retry_policy"),
+                    executor_options=entry.get("executor_options"),
+                    max_cost=entry.get("max_cost", max_cost),
+                    max_tokens=entry.get("max_tokens", max_tokens),
+                )
             )
             specs.append({
                 "data": data,

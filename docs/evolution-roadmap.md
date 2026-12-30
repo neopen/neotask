@@ -64,7 +64,7 @@
 | 向量记忆后端 | `neotask[vector-pg]` 等 extras；不进 core，与 `BlackboardPort` 同期定义端口（已实现，待发版：`contrib.vector_memory` 端口、内存后端、PG/pgvector 后端与测试） |
 | HITL 等待请求元数据 | 可选 `waiting_reason` / `prompt` 随任务/事件记录，供 1.x 操作台展示；deadline 复用 `waiting_timeout`，不含审批状态机（已实现，待发版：handler API、`__signal__` 与 `task.waiting`、操作台展示） |
 | Agent 身份元数据 | 可选 `agent_id` / `agent_version` 字段与查询维度，与 2.x flow 映射对齐；不做能力匹配（已实现，待发版：任务字段 / 三后端查询 / `list_tasks` / `explain_task` / 契约适配器映射） |
-| 链级 / Session 预算继承 | 现有 budget guard 为任务级；`submit_chain` / parent-child 下父预算汇总约束子任务，确认需求后立项 |
+| 链级 / Session 预算继承 | 现有 budget guard 为任务级；`submit_chain` / parent-child 下父预算汇总约束子任务（已实现，待发版：`chain_max_cost` / `chain_max_tokens`、父任务预算锚点继承、`session_budgets` 配置、三后端作用域聚合与 `explain_task` 可选 `budget_scope`） |
 | MCP 工具适配 | extras `neotask[mcp]`，把 MCP tool 包装为可调度、可重试、有进度上报的 neotask 任务；不进 core（规则 7：不内置 tool schema）（已实现，待发版：`contrib.mcp` 执行器与提交助手、进度/错误重试映射、测试） |
 
 ---

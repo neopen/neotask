@@ -6,6 +6,19 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.15.0](https://github.com/neopen/neotask/compare/v1.14.0...v1.15.0) (2026-12-30)
+
+
+### Features (新功能)
+
+* **contracts:** 嵌入式提交支持透传任务预算 ([5d3ca86](https://github.com/neopen/neotask/commit/5d3ca869b3edd676c70c7f365a198a9b330a4507))
+
+
+### Bug Fixes (问题修复)
+
+* **stream:** 同步流关闭改为在事件循环直接 aclose ([f544771](https://github.com/neopen/neotask/commit/f54477174af55b36569d94462b2b500623971e7c))
+* **worker:** 预算类业务失败映射为 BUDGET_EXCEEDED ([1f571a1](https://github.com/neopen/neotask/commit/1f571a1d536561bfcef24c4b28adae7c9791dedc))
+
 ## [1.14.0](https://github.com/neopen/neotask/compare/v1.13.0...v1.14.0) (2026-12-27)
 
 

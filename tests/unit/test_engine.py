@@ -104,6 +104,24 @@ class TestTaskEngineCheckpointRepo:
         assert repo.closed is True
 
 
+class TestTaskEngineContextManager:
+    async def test_async_with_starts_and_stops_engine(self):
+        async def work(data):
+            return {"ok": data["x"]}
+
+        engine = TaskEngine(EngineConfig(
+            executor_func=work,
+            enable_metrics=False,
+            enable_checkpoint=False,
+        ))
+        async with engine as entered:
+            assert entered is engine
+            assert engine.is_running is True
+            task_id = await engine.submit({"x": 1})
+            assert await engine.wait(task_id, timeout=10) == {"ok": 1}
+        assert engine.is_running is False
+
+
 class TestTaskEngineStop:
     async def test_cancelled_stop_can_be_retried_until_cleanup_finishes(self):
         shutdown_started = asyncio.Event()

@@ -209,12 +209,12 @@ class TaskEngine:
     设计模式：Builder Pattern - 支持链式配置
 
     使用示例：
-        >>> engine = TaskEngine()
-        >>> engine.configure(EngineConfig(storage_type=StorageType.REDIS, redis_url="redis://..."))
-        >>> await engine.start()
-        >>> task_id = await engine.submit({"data": "value"})
-        >>> result = await engine.wait(task_id)
-        >>> await engine.stop()
+        >>> engine = TaskEngine(
+        ...     EngineConfig(storage_type=StorageType.REDIS, redis_url="redis://...")
+        ... )
+        >>> async with engine:
+        ...     task_id = await engine.submit({"data": "value"})
+        ...     result = await engine.wait(task_id)
     """
 
     def __init__(
@@ -501,6 +501,15 @@ class TaskEngine:
                     self._stop(graceful=graceful, timeout=timeout)
                 )
             await run_uninterruptibly(self._stop_task)
+
+    async def __aenter__(self) -> "TaskEngine":
+        """异步上下文管理器入口：启动引擎并返回自身。"""
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        """异步上下文管理器出口：停止引擎并等待清理完成。"""
+        await self.stop()
 
     async def _stop(self, graceful: bool, timeout: float) -> None:
         self._running = False

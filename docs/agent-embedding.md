@@ -19,6 +19,8 @@ v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限�
 pip install neotask              # 核心 SDK
 pip install "neotask[ui]"        # FastAPI / Web 操作台示例
 pip install "neotask[redis]"     # Redis 队列/锁/多进程
+pip install "neotask[mcp]"       # 可选：MCP 工具适配（contrib.mcp）
+pip install "neotask[vector-pg]"  # 可选：向量记忆 Postgres/pgvector 后端
 ```
 
 完整示例：
@@ -651,3 +653,58 @@ python examples/40_verify_reflect_recipe.py
 
 > 对齐 v1.13 C4：示例同样只使用公开 API、在 `main()` 内自断言，并由
 > `tests/unit/test_agent_practice_examples.py` 自动实跑；不新增核心字段、事件或错误码。
+
+## 17. MCP 工具适配（v1.14 P2，可选 contrib，不新增核心 API）
+
+`neotask.contrib.mcp` 把 MCP tool 调用包装为可调度、可重试、带进度上报的 NeoTask 任务。
+适配层不内置 tool schema、不发现工具、不托管 MCP Server；`session` 只需实现异步
+`call_tool(name, arguments=None, ...)`（官方 `mcp.ClientSession` 可直接使用）。
+
+```python
+from neotask import TaskPool, TaskPoolConfig
+from neotask.contrib.mcp import McpToolExecutor, submit_mcp_tool
+
+executor = McpToolExecutor(session)  # session: mcp.ClientSession 或兼容对象
+pool = TaskPool(executor=executor, config=TaskPoolConfig.memory())
+pool.start()
+task_id = submit_mcp_tool(
+    pool, "search", {"q": "helpenx"},
+    session_id="s1", agent_id="writer", agent_version="1.0.0",
+)
+result = pool.wait_for_result(task_id)
+# result == {"is_error": False, "content": [...], "structured_content": ...}
+```
+
+- 调度与重试：`submit_mcp_tool[_async]` 默认 `task_type="mcp.tool"`，其余参数透传
+  `pool.submit[_async]`；调用异常按 `max_retries` / 退避策略重试。`CallToolResult.isError=true`
+  记为业务失败 `mcp_tool_error`，默认不重试；`McpToolExecutor(session, tool_error_retryable=True)`
+  可让它进入自动重试链路。畸形 `__mcp__` data 抛不可重试的 `McpToolPayloadError`。
+- 进度：MCP `progress_callback(progress, total, message)` 转为 `task.progress`（有 `total` 时
+  归一化到 0..1）；旧客户端不接受 `progress_callback` 参数时自动跳过，不报错。
+- 结果：统一返回 `{is_error, content, structured_content}`，SDK 对象（如 `TextContent`）
+  转为可 JSON 序列化结构，便于任务结果视图与 Web 操作台查看。
+- 边界：仅用于异步执行器（`McpToolExecutor` 是 `TaskExecutor`，不要配 thread/process）；
+  `__mcp__` 是适配层任务数据保留键；认证、重连、工具目录与审批属于宿主 / NeoFlow。
+
+## 18. 向量记忆（v1.14 P2，可选 contrib，不新增核心 API）
+
+`neotask.contrib.vector_memory` 提供 `VectorMemoryStore` 端口、无额外依赖的
+`InMemoryVectorStore` 与 Postgres/pgvector 后端 `PgVectorMemoryStore`；调用方自行
+生成 embedding，存储层不做模型调用，也不进入核心任务线协议。
+
+```python
+from neotask.contrib.vector_memory import InMemoryVectorStore
+
+store = InMemoryVectorStore()
+await store.upsert("note-1", [0.1, 0.9], "会议纪要", {"owner": "writer"}, scope="session:s1", ttl=3600)
+matches = await store.search([0.1, 0.9], top_k=3, scope="session:s1", min_score=0.5)
+# matches == [{"id": "note-1", "score": 1.0, "text": "会议纪要", "metadata": {...}}]
+```
+
+- Postgres：`PgVectorMemoryStore(dsn, dimension=1536, table="neotask_vector_memory")`，
+  需要 `pip install "neotask[vector-pg]"` 与目标库 pgvector 扩展；首次 `ensure_ready()`
+  惰性建扩展/表，vector 列维度固定，`metadata` 为 JSONB，`scope=None` 对应 `""`。
+- 隔离与过期：不同 `scope` 完全隔离（`None` 不跨 scope）；TTL 到期记录在搜索/计数/删除时
+  惰性忽略；同一 store 维度固定；空/非有限/全零向量与不可 JSON 序列化 metadata 抛 `ValueError`。
+- 边界：`InMemoryVectorStore` 仅进程内有效；跨进程共享与重启持久化使用 PG 后端或注入自定义
+  `VectorMemoryStore`；embedding 模型、切块策略、记忆摘要与召回后 prompt 组装属于宿主 / 智能体。

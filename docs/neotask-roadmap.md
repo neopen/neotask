@@ -1021,7 +1021,7 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 - **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。（已实现：`docs/agent-embedding.md` §16 + `examples/40_verify_reflect_recipe.py`，组合 `submit_chain`、checkpoint 历史与 `rollback_checkpoint(reason=...)`、`NonRetryableError` 质量拒绝与 `report_failure(retryable=True)` 验证临时故障；示例断言纳入 `test_agent_practice_examples.py`，随 v1.14.0 发布）
 - **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。（已实现：`load_checkpoint(version=...)`（Pool/Scheduler/执行器上下文）、`list_checkpoints()` 升序摘要、`rollback_checkpoint(version, reason, delay)` 截断高版本并带原因回退重跑，`task.retry` 可选携带回退字段；三后端 `list_records` / `truncate` 与 SQLite 重启持久化覆盖；新增 11 项单测通过，随 v1.14.0 发布）
 
-**P2（按需）**：向量记忆 extras（`neotask[vector-pg]`）、链级 / Session 预算继承、MCP 适配 extras（`neotask[mcp]`，另议）。已实现待发版：HITL 等待元数据（`waiting_reason` / `prompt`，含 `__signal__` / 事件 / 操作台展示）、agent 身份元数据（`agent_id` / `agent_version`，字段 / 三后端查询与迁移 / `list_tasks` / `explain_task` / 契约适配器映射）。
+**P2（按需）**：链级 / Session 预算继承。已实现待发版：HITL 等待元数据（`waiting_reason` / `prompt`，含 `__signal__` / 事件 / 操作台展示）、agent 身份元数据（`agent_id` / `agent_version`，字段 / 三后端查询与迁移 / `list_tasks` / `explain_task` / 契约适配器映射）、MCP 工具适配（`neotask[mcp]`，`contrib.mcp` 执行器 / 进度 / 重试映射）、向量记忆 extras（`neotask[vector-pg]`，`contrib.vector_memory` 端口 / 内存后端 / PG 后端）。
 
 **非目标**：DAG / 多父 fan-in、跨进程共享限流、全局配额、任务级 `PAUSED`、`neotask.flow` 跨面能力、沙箱运行时进 core、领域 rubric / verify 规则。
 

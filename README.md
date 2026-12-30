@@ -63,6 +63,8 @@
 - **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
 - **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
 - **Agent Identity Metadata** *(v1.14 P2)* - Optional `agent_id` (up to 256 chars) / `agent_version` (up to 128 chars) on tasks with identity queries (`TaskQuery` / `list_tasks(agent_id=..., agent_version=...)`), aligned with Shared Contracts `agent` fields; no capability matching
+- **MCP Tool Adapter** *(v1.14 P2, optional `neotask[mcp]`)* - `neotask.contrib.mcp.McpToolExecutor` wraps MCP tool calls as schedulable, retryable tasks with progress reporting; `isError` becomes business failure `mcp_tool_error` (optionally retryable); no tool schema in core
+- **Vector Memory** *(v1.14 P2, optional `neotask[vector-pg]`)* - `neotask.contrib.vector_memory` provides the `VectorMemoryStore` port, an in-process `InMemoryVectorStore`, and a Postgres/pgvector `PgVectorMemoryStore`; cosine search, scope isolation, TTL and dimension checks without an embedding-model dependency
 - **Evals Write/Read Path** *(v1.14)* - `report_evaluation` stores a latest-wins `{score, labels, evaluator}` object on a task (terminal tasks allowed), emits `task.evaluation_reported`, exposes it in task JSON / result views / `explain_task`, and aggregates with `get_evaluation_summary`; scores are not interpreted and never affect scheduling
 - **Read-only Analytics** *(v1.14)* - `neotask analytics` (and `neotask.contrib.analytics.build_quality_report`) consumes durable events read-only and aggregates success rate, retry rate and token cost by `task_type` / `session` / `group` with a `--min-samples` cold-start threshold; `task.cost_reported` is now persisted with durable events for accurate retry/late cost totals
 - **SQLite Group Commit** *(v1.14, opt-in)* - Batches concurrent SQLite transactions into fewer `BEGIN/COMMIT` cycles (`sqlite_group_commit`, default off); failures roll back the batch and replay item-by-item in order
@@ -703,6 +705,8 @@ How the numbers are measured:
 | `pool.signal(task_id, payload=None)`                         | Wake a `waiting` task and re-enqueue it (first come, first served) |
 | `pool.list_tasks(status=None, limit=100, offset=0, *, session_id=None, agent_id=None, agent_version=None)` | List tasks, optionally filtered by status (e.g. `"waiting"`) and/or `session_id` / agent identity (v1.14 adds session filter, v1.14 P2 adds `agent_id` / `agent_version`); unknown status names raise `ValueError` |
 | `pool.submit(..., task_type="etl", batch_id="b1", session_id="chat-7", agent_id="penshot", agent_version="1.2.0", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; `session_id` added in v1.14 (≤ 128 chars), `agent_id` (≤ 256) / `agent_version` (≤ 128) added in v1.14 P2; the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
+| `neotask.contrib.mcp.McpToolExecutor(session)` / `submit_mcp_tool(pool, "tool", {"q": "..."})` | v1.14 P2 optional MCP adapter: run MCP tool calls as tasks (`submit_mcp_tool_async` available; progress callbacks become `task.progress`; `isError` records `mcp_tool_error`, non-retryable by default, `tool_error_retryable=True` uses the retry chain) |
+| `neotask.contrib.vector_memory.InMemoryVectorStore()` / `PgVectorMemoryStore(dsn, dimension=1536)` | v1.14 P2 optional vector memory: `upsert` / `search` (cosine similarity returning `{id, score, text, metadata}`) / `delete` / `count` / `clear`; scope isolation, TTL, fixed dimension per store; PG backend connects lazily and requires the pgvector extension |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | Per-task retry overrides (fall back to global config when omitted) |
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 retry policy (conflicts with explicit `max_retries`/`retry_delay` raise) |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
@@ -873,6 +877,32 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   `agent_version` dimensions. Omitting both keeps the existing idempotency digest.
   Shared Contracts `agent` objects map into these fields; core performs no semver
   enforcement, capability matching or scheduling routing.
+- **MCP tool adapter (v1.14 P2, optional)**: `pip install "neotask[mcp]"` installs the
+  official SDK, while `McpToolExecutor(session)` only requires an async
+  `call_tool(name, arguments=None, ...)` method (no SDK version or tool schema coupling).
+  Use it as the TaskPool executor and submit via `submit_mcp_tool[_async](pool, tool_name,
+  arguments)`; tasks default to `task_type="mcp.tool"` and forward all other submit
+  options (`session_id`, `agent_id`, `max_retries`, `max_cost`, `idempotency_key`, ...).
+  MCP progress callbacks become `task.progress` (normalized to 0..1 when `total` is
+  present); `CallToolResult.isError=true` records business failure `mcp_tool_error`
+  (non-retryable by default, `tool_error_retryable=True` uses the retry chain), caller
+  exceptions follow `max_retries` / backoff, and malformed `__mcp__` payloads fail with
+  `NON_RETRYABLE_ERROR`. The adapter never discovers tools or hosts an MCP server;
+  `__mcp__` is an adapter-level task-data key.
+- **Vector memory (v1.14 P2, optional)**: `neotask.contrib.vector_memory` stays out
+  of the core task protocol and expects caller-provided embeddings.
+  `InMemoryVectorStore()` needs no extra dependency (single-process/test use) while
+  `PgVectorMemoryStore(dsn, dimension=N)` requires `pip install "neotask[vector-pg]"`
+  and the pgvector extension on the target database (extension/table creation is lazy).
+  `upsert(record_id, vector, text="", metadata=None, *, scope=None, ttl=None)`
+  overwrites the same key; `search(vector, top_k=5, *, scope=None, min_score=None)`
+  returns `{id, score, text, metadata}` ordered by cosine similarity descending (ties
+  by id ascending); `delete` / `count` / `clear` / `close` are also available.
+  `scope=None` is the default namespace `""` and different scopes are fully isolated;
+  dimension is fixed per store, invalid/empty/zero-norm vectors and non-JSON metadata
+  raise `ValueError`, and expired TTL entries are filtered lazily on read/count.
+  PG table names are allow-list validated, metadata is stored as JSONB, and the
+  default table is `neotask_vector_memory`.
 - **SQLite group commit (v1.14, opt-in, default off)**: set
   `sqlite_group_commit=True` on `StorageConfig.sqlite(...)`, `TaskPoolConfig`,
   `SchedulerConfig`, or `EngineConfig` to merge concurrent `run_transaction` calls on the same SQLite

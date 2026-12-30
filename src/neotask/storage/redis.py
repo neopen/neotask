@@ -20,6 +20,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -46,6 +47,7 @@ from neotask.common.exceptions import (
     TaskAlreadyExistsError,
     UnsupportedFeatureError,
 )
+from neotask.core.cost import round_cost
 from neotask.models.event import EventDraft
 from neotask.models.idempotency import (
     IdempotencyRecord,
@@ -61,9 +63,12 @@ from neotask.storage.base import (
     CheckpointRepository,
     QueueRepository,
     TaskRepository,
+    merge_cost_summary,
     new_cost_summary,
     normalize_blackboard_scope,
     record_task_cost,
+    task_budget_scope_keys,
+    task_matches_budget_scope,
     validate_blackboard_key,
     validate_blackboard_max_entries,
     waiting_timeout_at,
@@ -112,6 +117,37 @@ _QUERY_INDEX_READY_KEY = redis_key("tasks:index:ready")
 
 #: v1.7 幂等记录键前缀：<prefix><idempotency_key> → 记录 JSON
 _IDEMPOTENCY_PREFIX = redis_key("idempotency:")
+
+#: 已清理终态任务的预算作用域归档用量前缀：<prefix><scope_id> → 汇总 JSON
+_SCOPE_RETIRED_PREFIX = redis_key("budget_scope:retired:")
+
+_SCOPE_RETIRE_LUA = """
+local raw = redis.call('GET', KEYS[1])
+local cur = {}
+if raw then
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and type(decoded) == 'table' then
+        cur = decoded
+    end
+end
+cur['task_count'] = (tonumber(cur['task_count']) or 0) + tonumber(ARGV[1])
+cur['tasks_with_cost'] = (tonumber(cur['tasks_with_cost']) or 0) + tonumber(ARGV[2])
+cur['tokens_in'] = (tonumber(cur['tokens_in']) or 0) + tonumber(ARGV[3])
+cur['tokens_out'] = (tonumber(cur['tokens_out']) or 0) + tonumber(ARGV[4])
+cur['api_calls'] = (tonumber(cur['api_calls']) or 0) + tonumber(ARGV[5])
+cur['estimated_cost'] = (tonumber(cur['estimated_cost']) or 0) + tonumber(ARGV[6])
+local existing = cur['currency'] or ''
+local incoming = ARGV[7]
+if incoming ~= '' then
+    if existing == '' then
+        cur['currency'] = incoming
+    elseif existing ~= incoming then
+        cur['currency'] = 'MIXED'
+    end
+end
+redis.call('SET', KEYS[1], cjson.encode(cur))
+return 1
+"""
 
 
 def _query_index_key(dimension: str, value: str) -> str:
@@ -940,6 +976,7 @@ class RedisTaskRepository(TaskRepository):
         self._update_fields_script: Optional[Any] = None
         self._delete_script: Optional[Any] = None
         self._index_script: Optional[Any] = None
+        self._scope_retire_script: Optional[Any] = None
         self._submit_idempotent_script: Optional[Any] = None
         self._expiry_key = _TERMINAL_EXPIRY_KEY
         #: 事件版脚本缓存：key 为脚本名，避免每次写入都重新注册
@@ -1510,15 +1547,113 @@ class RedisTaskRepository(TaskRepository):
         await self._index_task_dicts([task.to_dict() for task in created])
         return [task.task_id for task in created]
 
+    def _scope_retired_key(self, scope_id: str) -> str:
+        return f"{_SCOPE_RETIRED_PREFIX}{scope_id}"
+
+    async def _retire_scope_snapshots(self, tasks: Sequence[Task]) -> None:
+        """把已删除任务的预算作用域用量累加到归档键。"""
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for task in tasks:
+            for scope_id in task_budget_scope_keys(task):
+                summary = grouped.setdefault(scope_id, new_cost_summary())
+                record_task_cost(summary, task)
+        if not grouped:
+            return
+        client = await self._get_client()
+        if self._scope_retire_script is None:
+            self._scope_retire_script = client.register_script(_SCOPE_RETIRE_LUA)
+        for scope_id, delta in grouped.items():
+            await self._scope_retire_script(
+                keys=[self._scope_retired_key(scope_id)],
+                args=[
+                    delta["task_count"],
+                    delta["tasks_with_cost"],
+                    delta["tokens_in"],
+                    delta["tokens_out"],
+                    delta["api_calls"],
+                    delta["estimated_cost"],
+                    delta["currency"],
+                ],
+            )
+
+    async def export_budget_scope_retired(
+            self,
+    ) -> Dict[str, Dict[str, Any]]:
+        client = await self._get_client()
+        result: Dict[str, Dict[str, Any]] = {}
+        cursor = 0
+        while True:
+            cursor, keys = await client.scan(
+                cursor=cursor,
+                match=f"{_SCOPE_RETIRED_PREFIX}*",
+                count=500,
+            )
+            if keys:
+                raws = await client.mget(list(keys))
+                for key, raw in zip(keys, raws):
+                    if not raw:
+                        continue
+                    try:
+                        payload = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    scope_id = str(key)[len(_SCOPE_RETIRED_PREFIX):]
+                    summary = new_cost_summary()
+                    merge_cost_summary(summary, payload)
+                    result[scope_id] = summary
+            if cursor == 0:
+                break
+        return result
+
+    async def import_budget_scope_retired(
+            self,
+            entries: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        if not entries:
+            return 0
+        client = await self._get_client()
+        pipe = client.pipeline(transaction=False)
+        for scope_id, payload in entries.items():
+            summary = new_cost_summary()
+            merge_cost_summary(summary, payload)
+            pipe.set(
+                self._scope_retired_key(str(scope_id)),
+                json.dumps(summary, ensure_ascii=False),
+            )
+        await pipe.execute()
+        return len(entries)
+
+    @staticmethod
+    def _parse_raw_tasks(raws: Sequence[Any]) -> List[Task]:
+        tasks: List[Task] = []
+        for raw in raws:
+            if not raw:
+                continue
+            try:
+                tasks.append(Task.from_dict(json.loads(raw)))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return tasks
+
     async def budget_scope_cost_summary(
             self,
             scope_id: str,
     ) -> Dict[str, Any]:
-        """预算作用域聚合：作用域索引集合 + 可能的锚点任务 ID。"""
+        """预算作用域聚合：归档台账 + 作用域索引集合 + 可能的锚点任务 ID。"""
         summary = new_cost_summary()
         if not scope_id:
             return summary
         client = await self._get_client()
+        retired_raw = await client.get(self._scope_retired_key(scope_id))
+        if retired_raw:
+            try:
+                retired = json.loads(retired_raw)
+            except (TypeError, ValueError):
+                retired = None
+            if isinstance(retired, dict):
+                merge_cost_summary(summary, retired)
         members = await client.smembers(
             _query_index_key("budget_scope", scope_id)
         )
@@ -1528,9 +1663,10 @@ class RedisTaskRepository(TaskRepository):
         for task in tasks:
             if task is None:
                 continue
-            if task.budget_scope_id != scope_id and task.task_id != scope_id:
+            if not task_matches_budget_scope(task, scope_id):
                 continue
             record_task_cost(summary, task)
+        summary["estimated_cost"] = round_cost(summary["estimated_cost"])
         return summary
 
     async def get_many(self, task_ids: Sequence[str]) -> List[Optional[Task]]:
@@ -1570,6 +1706,7 @@ class RedisTaskRepository(TaskRepository):
     ) -> bool:
         """原子删除任务实体与全部派生索引（1 次往返）"""
         client = await self._get_client()
+        raw = await client.get(self._task_key(task_id))
         await self._unindex_task_ids([task_id])
         keys = self._delete_keys(task_id)
         if events:
@@ -1582,10 +1719,14 @@ class RedisTaskRepository(TaskRepository):
                 args=[task_id, "", *event_args],
             )
             event_repo.check_append_result(outcome)
-            return int(outcome) == 1
-        script = self._get_delete_script(client)
-        outcome = await script(keys=keys, args=[task_id, ""])
-        return int(outcome) == 1
+            deleted = int(outcome) == 1
+        else:
+            script = self._get_delete_script(client)
+            outcome = await script(keys=keys, args=[task_id, ""])
+            deleted = int(outcome) == 1
+        if deleted and raw:
+            await self._retire_scope_snapshots(self._parse_raw_tasks([raw]))
+        return deleted
 
     async def delete_batch(self, task_ids: List[str]) -> int:
         """批量删除任务
@@ -1600,6 +1741,7 @@ class RedisTaskRepository(TaskRepository):
             return 0
 
         client = await self._get_client()
+        raws = await client.mget([self._task_key(task_id) for task_id in task_ids])
         await self._unindex_task_ids(task_ids)
         script = self._get_delete_script(client)
         pipe = client.pipeline()
@@ -1607,6 +1749,12 @@ class RedisTaskRepository(TaskRepository):
             script(keys=self._delete_keys(task_id), args=[task_id, ""], client=pipe)
 
         outcomes = await pipe.execute()
+        deleted_raws = [
+            raw for raw, outcome in zip(raws, outcomes) if int(outcome) == 1
+        ]
+        deleted_tasks = self._parse_raw_tasks(deleted_raws)
+        if deleted_tasks:
+            await self._retire_scope_snapshots(deleted_tasks)
         return sum(1 for outcome in outcomes if int(outcome) == 1)
 
     async def delete_expired_terminal(
@@ -1639,6 +1787,7 @@ class RedisTaskRepository(TaskRepository):
         if not candidates:
             return []
 
+        raws = await client.mget([self._task_key(task_id) for task_id in candidates])
         await self._unindex_task_ids(candidates)
         script = self._get_delete_script(client)
         pipe = client.pipeline()
@@ -1647,6 +1796,11 @@ class RedisTaskRepository(TaskRepository):
                    args=[task_id, _TERMINAL_STATUS_FILTER], client=pipe)
         outcomes = await pipe.execute()
 
+        deleted_tasks = self._parse_raw_tasks([
+            raw for raw, outcome in zip(raws, outcomes) if int(outcome) == 1
+        ])
+        if deleted_tasks:
+            await self._retire_scope_snapshots(deleted_tasks)
         # 脚本已顺带将「实体不存在」与「已被改回非终态」的候选摘出过期索引，
         # 这里只需统计真正删掉的任务
         return [

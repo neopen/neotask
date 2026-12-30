@@ -295,6 +295,10 @@ class TestBudgetScopeModelAndStorage:
         other = Task(task_id="other", data={}, estimated_cost=9.0)
 
         class _FakeClient:
+            async def get(self, key):
+                assert key.endswith("scope-r")
+                return None
+
             async def smembers(self, key):
                 assert key == _query_index_key("budget_scope", "scope-r")
                 return {"member"}
@@ -311,6 +315,190 @@ class TestBudgetScopeModelAndStorage:
 
         empty = await repo.budget_scope_cost_summary("")
         assert empty["task_count"] == 0
+
+    async def test_memory_delete_retains_scope_cost(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        await manager.create_task(
+            {"n": 1},
+            task_id="done",
+            budget_scope_id="scope-del",
+            budget_scope_max_cost=1.0,
+        )
+        assert await manager.apply_cost("done", {"estimated_cost": 0.7}) is True
+        assert await manager._task_repo.delete("done") is True
+
+        await manager.create_task(
+            {"n": 2},
+            task_id="next",
+            budget_scope_id="scope-del",
+            budget_scope_max_cost=1.0,
+        )
+        assert await manager.apply_cost("next", {"estimated_cost": 0.4}) is True
+        task = await manager.get_task("next")
+        assert task.status == TaskStatus.FAILED
+        assert task.failure_reason == "budget_exceeded"
+        summary = await manager._task_repo.budget_scope_cost_summary(
+            "scope-del"
+        )
+        assert summary["task_count"] == 2
+        assert summary["estimated_cost"] == pytest.approx(1.1)
+
+    async def test_sqlite_delete_retains_scope_cost(self, tmp_path):
+        repo = SQLiteTaskRepository(str(tmp_path / "retired.db"))
+        manager = TaskLifecycleManager(repo)
+        try:
+            await manager.create_task(
+                {"n": 1},
+                task_id="done",
+                budget_scope_id="scope-del",
+                budget_scope_max_cost=1.0,
+            )
+            assert await manager.apply_cost(
+                "done", {"estimated_cost": 0.7}
+            ) is True
+            await repo.delete("done")
+
+            await manager.create_task(
+                {"n": 2},
+                task_id="next",
+                budget_scope_id="scope-del",
+                budget_scope_max_cost=1.0,
+            )
+            assert await manager.apply_cost(
+                "next", {"estimated_cost": 0.4}
+            ) is True
+            task = await manager.get_task("next")
+            assert task.status == TaskStatus.FAILED
+            assert task.failure_reason == "budget_exceeded"
+            summary = await repo.budget_scope_cost_summary("scope-del")
+            assert summary["task_count"] == 2
+            assert summary["estimated_cost"] == pytest.approx(1.1)
+        finally:
+            await repo.close()
+
+    async def test_redis_delete_retains_scope_cost(self):
+        import json
+
+        from neotask.storage.base import new_cost_summary
+        from neotask.storage.redis import RedisTaskRepository
+
+        retired_task = Task(
+            task_id="done",
+            data={},
+            budget_scope_id="scope-del",
+            budget_scope_max_cost=1.0,
+            estimated_cost=0.7,
+            cost_tracking={"tokens_in": 4},
+        )
+        live_task = Task(
+            task_id="next",
+            data={},
+            budget_scope_id="scope-del",
+            budget_scope_max_cost=1.0,
+            estimated_cost=0.4,
+        )
+
+        class _FakeClient:
+            def __init__(self):
+                self.raw = {}
+                self.retired = {}
+
+            async def get(self, key):
+                return self.raw.get(key) or self.retired.get(key)
+
+            async def mget(self, keys):
+                return [self.raw.get(key) for key in keys]
+
+            async def smembers(self, key):
+                return set()
+
+            def register_script(self, body):
+                async def script(keys=None, args=None):
+                    if "task_count" in body:
+                        delta = {
+                            "task_count": int(args[0]),
+                            "tasks_with_cost": int(args[1]),
+                            "tokens_in": int(args[2]),
+                            "tokens_out": int(args[3]),
+                            "api_calls": int(args[4]),
+                            "estimated_cost": float(args[5]),
+                            "currency": str(args[6]),
+                        }
+                        target = keys[0]
+                        existing = new_cost_summary()
+                        raw = self.retired.get(target)
+                        if raw:
+                            existing.update(json.loads(raw))
+                        existing["task_count"] += delta["task_count"]
+                        existing["tasks_with_cost"] += delta["tasks_with_cost"]
+                        existing["tokens_in"] += delta["tokens_in"]
+                        existing["tokens_out"] += delta["tokens_out"]
+                        existing["api_calls"] += delta["api_calls"]
+                        existing["estimated_cost"] += delta["estimated_cost"]
+                        self.retired[target] = json.dumps(existing)
+                        return 1
+                    self.raw.pop(args[0], None)
+                    return 1
+
+                return script
+
+        repo = RedisTaskRepository("redis://unused")
+        fake = _FakeClient()
+        repo._get_client = AsyncMock(return_value=fake)
+        repo._unindex_task_ids = AsyncMock()
+        fake.raw[repo._task_key("done")] = json.dumps(retired_task.to_dict())
+
+        assert await repo.delete("done") is True
+        repo.get_many = AsyncMock(return_value=[live_task])
+        summary = await repo.budget_scope_cost_summary("scope-del")
+        assert summary["task_count"] == 2
+        assert summary["estimated_cost"] == pytest.approx(1.1)
+        assert summary["tokens_in"] == 4
+
+    @pytest.mark.parametrize("backend", ["memory", "sqlite"])
+    async def test_reserved_scope_prefix_ignores_task_id_anchor(
+            self, backend, tmp_path
+    ):
+        repo = (
+            MemoryTaskRepository()
+            if backend == "memory"
+            else SQLiteTaskRepository(str(tmp_path / "reserved.db"))
+        )
+        try:
+            colliding = Task(
+                task_id="session:s1",
+                data={},
+                max_cost=10.0,
+                estimated_cost=99.0,
+            )
+            member = Task(
+                task_id="member",
+                data={},
+                budget_scope_id="session:s1",
+                budget_scope_max_cost=1.0,
+                estimated_cost=0.4,
+            )
+            await repo.save(colliding)
+            await repo.save(member)
+            summary = await repo.budget_scope_cost_summary("session:s1")
+            assert summary["task_count"] == 1
+            assert summary["estimated_cost"] == pytest.approx(0.4)
+
+            chain_colliding = Task(
+                task_id="chain:legacy",
+                data={},
+                max_cost=10.0,
+                estimated_cost=50.0,
+            )
+            await repo.save(chain_colliding)
+            chain_summary = await repo.budget_scope_cost_summary(
+                "chain:legacy"
+            )
+            assert chain_summary["task_count"] == 0
+            assert chain_summary["estimated_cost"] == 0.0
+        finally:
+            if hasattr(repo, "close"):
+                await repo.close()
 
 
 class TestBudgetScopeEnforcement:

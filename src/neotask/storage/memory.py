@@ -25,6 +25,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -60,12 +61,15 @@ from neotask.storage.base import (
     QueueRepository,
     TaskRepository,
     finalize_evaluation_summary,
+    merge_cost_summary,
     new_cost_summary,
     new_evaluation_summary,
     normalize_blackboard_scope,
     recent_task_sort_key,
     record_task_cost,
     record_task_evaluation,
+    task_budget_scope_keys,
+    task_matches_budget_scope,
     validate_blackboard_key,
     validate_blackboard_max_entries,
     waiting_timeout_at,
@@ -113,6 +117,8 @@ class MemoryTaskRepository(TaskRepository):
         self._children: Dict[str, List[str]] = {}
         # v1.7 幂等记录：与任务同锁区间读写，作用域为本仓储
         self._idempotency: Dict[str, IdempotencyRecord] = {}
+        # 已清理终态任务的预算作用域用量归档，避免清理后作用域预算被绕过
+        self._budget_scope_retired: Dict[str, Dict[str, Any]] = {}
         # 仓储可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁；
         # RLock 允许在同一锁区间内追加共享锁的事件仓储（v1.6 原子写入）
         self._lock = threading.RLock()
@@ -129,6 +135,13 @@ class MemoryTaskRepository(TaskRepository):
         ids = self._children.setdefault(parent, [])
         if task.task_id not in ids:
             ids.append(task.task_id)
+
+    def _retire_scope_costs_locked(self, task: Task) -> None:
+        for scope_id in task_budget_scope_keys(task):
+            summary = self._budget_scope_retired.setdefault(
+                scope_id, new_cost_summary()
+            )
+            record_task_cost(summary, task)
 
     def _remove_child_locked(
             self, task_id: str, parent: Optional[str]
@@ -398,6 +411,7 @@ class MemoryTaskRepository(TaskRepository):
             if task_id in self._tasks:
                 task = self._tasks[task_id]
                 await self._append_events_locked(events)
+                self._retire_scope_costs_locked(task)
                 self._remove_child_locked(task_id, task.parent_task_id)
                 del self._tasks[task_id]
                 self._start_claims.pop(task_id, None)
@@ -525,20 +539,53 @@ class MemoryTaskRepository(TaskRepository):
             )
         return children[offset:offset + limit]
 
+    async def _budget_scope_retired_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        summary = new_cost_summary()
+        with self._lock:
+            retired = self._budget_scope_retired.get(scope_id)
+            if retired:
+                merge_cost_summary(summary, retired)
+        return summary
+
+    async def export_budget_scope_retired(
+            self,
+    ) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            result: Dict[str, Dict[str, Any]] = {}
+            for scope_id, retired in self._budget_scope_retired.items():
+                summary = new_cost_summary()
+                merge_cost_summary(summary, retired)
+                result[scope_id] = summary
+            return result
+
+    async def import_budget_scope_retired(
+            self,
+            entries: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        with self._lock:
+            for scope_id, payload in entries.items():
+                summary = new_cost_summary()
+                merge_cost_summary(summary, payload)
+                self._budget_scope_retired[str(scope_id)] = summary
+            return len(entries)
+
     async def budget_scope_cost_summary(
             self,
             scope_id: str,
     ) -> Dict[str, Any]:
-        """内存后端直接遍历字典聚合，避免分状态分页读取。"""
+        """内存后端直接遍历字典聚合，并合并已清理任务的归档用量。"""
         summary = new_cost_summary()
         if not scope_id:
             return summary
         with self._lock:
+            retired = self._budget_scope_retired.get(scope_id)
+            if retired:
+                merge_cost_summary(summary, retired)
             for task in self._tasks.values():
-                if (
-                    task.budget_scope_id == scope_id
-                    or task.task_id == scope_id
-                ):
+                if task_matches_budget_scope(task, scope_id):
                     record_task_cost(summary, task)
         return summary
 
@@ -638,6 +685,7 @@ class MemoryTaskRepository(TaskRepository):
             for task_id in task_ids:
                 task = self._tasks.get(task_id)
                 if task is not None:
+                    self._retire_scope_costs_locked(task)
                     self._remove_child_locked(
                         task_id, task.parent_task_id
                     )

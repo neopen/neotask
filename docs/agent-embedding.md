@@ -270,6 +270,8 @@ neotask cluster status --redis-url ... --full --json
 
 ## 9. FastAPI 嵌入骨架
 
+把 `TaskPool` 生命周期提升到应用 lifespan，请求内只提交/查询，避免每次调用重复启停：
+
 ```python
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -278,16 +280,22 @@ from neotask import TaskPool, TaskPoolConfig
 
 @asynccontextmanager
 async def lifespan(app):
-    pool = TaskPool(handler, TaskPoolConfig.memory())
-    pool.start()
-    app.state.pool = pool
-    try:
+    async with TaskPool(handler, TaskPoolConfig.memory()) as pool:
+        app.state.pool = pool
         yield
-    finally:
-        pool.shutdown()
 
 
 app = FastAPI(lifespan=lifespan)
+```
+
+纯异步宿主也可以直接使用 `TaskEngine` 的异步上下文管理（同样自动 start/stop）：
+
+```python
+from neotask import EngineConfig, TaskEngine
+
+async with TaskEngine(EngineConfig(executor_func=handler)) as engine:
+    task_id = await engine.submit({"prompt": "hello"})
+    result = await engine.wait(task_id, timeout=30)
 ```
 
 完整可运行版本见 `examples/30_fastapi_embed.py`。

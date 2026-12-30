@@ -410,6 +410,8 @@ with TaskPool(executor=process) as pool:
     result = pool.wait_for_result(task_id)
 ```
 
+异步宿主可将启停提升到应用 lifespan：`async with TaskPool(...) as pool`；纯异步入口也支持 `async with TaskEngine(...) as engine`，避免在每次请求中重复创建/销毁任务池。
+
 ### 使用事件回调
 
 ```python

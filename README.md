@@ -426,6 +426,8 @@ with TaskPool(executor=process) as pool:
     result = pool.wait_for_result(task_id)
 ```
 
+Async hosts can hoist the lifecycle to the application lifespan with `async with TaskPool(...) as pool`; the pure-async entry also supports `async with TaskEngine(...) as engine`, avoiding creating and destroying a pool per request.
+
 ### Using Event Callbacks
 
 ```python

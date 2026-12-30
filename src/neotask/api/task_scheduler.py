@@ -448,18 +448,8 @@ class TaskScheduler:
         if self._scheduler_thread is not None and not self._scheduler_thread.is_alive():
             self._scheduler_thread = None
 
-        # 停机摘要所需数据必须在停止组件前采集
-        delayed_pending = 0
-        try:
-            delayed_pending = self._run_async(self._pool._queue_scheduler.delayed_size())
-            if self._time_wheel:
-                delayed_pending += self._run_async(self._time_wheel.size())
-        except Exception:
-            pass
-        if self._config.drain_delayed_on_shutdown:
-            # 配置为停机前立即执行时，这些延迟任务会在下面被转入队列并执行
-            delayed_pending = 0
-
+        # 停机摘要所需数据必须在停止组件前采集；延迟队列由 TaskPool 在停机
+        # 尾部统一汇总，这里只报告仍在运行的周期调度，避免重复告警
         periodic_pending = 0
         if self._periodic_manager:
             try:
@@ -469,10 +459,9 @@ class TaskScheduler:
                 pass
             self._run_async(self._periodic_manager.stop())
 
-        if delayed_pending or periodic_pending:
+        if periodic_pending:
             warning(
-                f"Shutdown summary: {delayed_pending} delayed task(s) not triggered, "
-                f"{periodic_pending} periodic schedule(s) not executed"
+                f"Shutdown summary: {periodic_pending} periodic schedule(s) not executed"
             )
 
         if self._time_wheel:

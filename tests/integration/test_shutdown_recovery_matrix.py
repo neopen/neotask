@@ -16,6 +16,7 @@ import time
 
 from neotask import SchedulerConfig, TaskPool, TaskPoolConfig, TaskScheduler
 from neotask.core.signal import wait_for_signal
+from neotask.models.config import EventStoreConfig
 from neotask.models.task import Task, TaskStatus
 from neotask.storage.sqlite import SQLiteTaskRepository
 
@@ -243,3 +244,37 @@ def test_unenqueued_warning_lists_task_ids_and_action(tmp_path, caplog):
     assert task_id in caplog.text
     assert "enqueue_task() or delete()" in caplog.text
 
+
+async def test_async_event_consumer_registration_uses_pool_loop(tmp_path, caplog):
+    """外部循环 await 注册事件消费者时，消费任务仍归属任务池循环并干净停机。"""
+    db = str(tmp_path / "async-consumer.db")
+    delivered = []
+
+    async def handler(record):
+        delivered.append(record.sequence)
+
+    config = TaskPoolConfig.sqlite(db)
+    config.event_store = EventStoreConfig(
+        enabled=True,
+        prune_interval=0,
+        delivery_poll_interval=0.01,
+    )
+    config.enable_reclaimer = False
+    config.enable_heartbeat = False
+    with caplog.at_level(logging.ERROR, logger="NeoTask"):
+        async with TaskPool(lambda data: data, config=config) as pool:
+            await pool.register_event_consumer_async(
+                "audit", handler, start_from="earliest"
+            )
+            task_id = await pool.submit_async({"n": 1})
+            assert await pool.wait_for_result_async(task_id, timeout=10) == {"n": 1}
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                metrics = await pool.get_metrics_async()
+                lag = metrics["event_store"]["consumer_lag"]
+                if len(delivered) >= 3 and lag.get("audit") == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(delivered) >= 3
+    assert "Failed to stop components" not in caplog.text
+    assert "different loop" not in caplog.text

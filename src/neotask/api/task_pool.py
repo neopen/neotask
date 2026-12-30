@@ -795,6 +795,24 @@ class TaskPool:
             raise RuntimeError("TaskPool stopped while submitting coroutine") from exc
         return future.result()
 
+    async def _await_on_pool_loop(self, coro):
+        """把协程投递到任务池事件循环执行，供需要固定循环的异步 API 使用"""
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return await coro
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            return await coro
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+            raise
+        return await asyncio.wrap_future(future)
+
     # ========== 生命周期管理 ==========
 
     def start(self) -> None:
@@ -2183,7 +2201,9 @@ class TaskPool:
             raise UnsupportedFeatureError(
                 "durable events", "disabled in configuration"
             )
-        await self._event_dispatcher.register(name, handler, start_from)
+        await self._await_on_pool_loop(
+            self._event_dispatcher.register(name, handler, start_from)
+        )
 
     def unregister_event_consumer(self, name: str) -> None:
         """注销消费者（同步）；保留持久位点"""
@@ -2195,7 +2215,9 @@ class TaskPool:
             raise UnsupportedFeatureError(
                 "durable events", "disabled in configuration"
             )
-        await self._event_dispatcher.unregister(name)
+        await self._await_on_pool_loop(
+            self._event_dispatcher.unregister(name)
+        )
 
     def reset_event_consumer(self, name: str, sequence: int) -> None:
         """显式回退/前跳消费者位点（同步）"""
@@ -2209,7 +2231,9 @@ class TaskPool:
             raise UnsupportedFeatureError(
                 "durable events", "disabled in configuration"
             )
-        await self._event_dispatcher.reset(name, sequence)
+        await self._await_on_pool_loop(
+            self._event_dispatcher.reset(name, sequence)
+        )
 
     def list_dead_letters(
             self,

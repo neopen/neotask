@@ -698,7 +698,7 @@ How the numbers are measured:
 | `pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` | v1.14 roll a terminal task back to a checkpoint version (default latest), truncate newer versions, inject state, record `{version, reason}` in `data["__checkpoint_rollback__"]`, and re-enqueue; `_async` variant available |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | Resubmit with an external id and inject its latest checkpoint |
 | `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | Shared blackboard (Memory / SQLite / Redis; `_async` variants available; `blackboard_max_entries` caps global size with LRU eviction) |
-| `await neotask.wait_for_signal(signal, timeout=None)`        | Suspend the handler in `waiting` until a signal arrives; returns the signal payload |
+| `await neotask.wait_for_signal(signal, timeout=None, *, waiting_reason=None, prompt=None)` | Suspend the handler in `waiting` until a signal arrives; optional waiting reason and prompt (≤128 / ≤1024 chars) are stored in `__signal__` and emitted in `task.waiting` |
 | `pool.signal(task_id, payload=None)`                         | Wake a `waiting` task and re-enqueue it (first come, first served) |
 | `pool.list_tasks(status=None, limit=100, offset=0, *, session_id=None)` | List tasks, optionally filtered by status (e.g. `"waiting"`) and/or `session_id` (v1.14); unknown status names raise `ValueError` |
 | `pool.submit(..., task_type="etl", batch_id="b1", session_id="chat-7", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; `session_id` added in v1.14 (≤ 128 chars); the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
@@ -830,7 +830,10 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   first signal wins and the handler replays from the latest checkpoint with the
   payload already arrived. Waiting tasks survive restarts on Memory / SQLite /
   Redis; set `waiting_timeout` (or pass `timeout=`) to fail expired waits with
-  `failure_reason="waiting_timeout"`. `task.data["__signal__"]` is reserved.
+  `failure_reason="waiting_timeout"`. Optional `waiting_reason` (≤128 chars) /
+  `prompt` (≤1024 chars) are stored in `task.data["__signal__"]` and emitted in
+  `task.waiting` for console display; blank values are omitted and invalid
+  values raise `ValueError`. `task.data["__signal__"]` is reserved.
 - **Shared blackboard**: `context_set` / `context_get` / `context_delete` (and
   `_async` variants) work on Memory / SQLite / Redis and are isolated by `scope`
   (e.g. `task:<id>` / `group:<g>` / `session:<s>`; `None` is the global namespace).

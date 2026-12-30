@@ -471,7 +471,7 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 | `task.completed` | 执行结果对象；上报过成本时为 `{result, cost}` |
 | `task.failed` | `{error, error_info, old_status, reason, cost}`；`reason` 为业务失败原因或 `null`，`cost` 为成本或 `null`，`error_info` 为结构化错误（v1.7）或 `null` |
 | `task.cancelled` | `{old_status, error_info?}`；v1.11 起依赖传播取消附带 `error_info`（`PARENT_CANCELLED`），普通取消省略该键 |
-| `task.waiting` | `{old_status, signal, timeout_at}`；`timeout_at` 为等待到期时刻（epoch 秒）或 `null`（v1.3） |
+| `task.waiting` | `{old_status, signal, timeout_at}`；`timeout_at` 为等待到期时刻（epoch 秒）或 `null`（v1.3）；提供等待元数据时附加可选 `waiting_reason` / `prompt` |
 | `task.signal_received` | `{signal, payload}`；`payload` 为 `signal` 调用传入的任意 JSON 值（v1.3） |
 | `task.signal_reverted` | `{old_status: "pending"}`；唤醒后重新入队失败、任务回退到 `waiting` 时发布（v1.3） |
 | `task.retry` | 自动重试：`{error, retry_count, max_retries, old_status}`；手动重试：`{retry_count, manual: true, old_status}`；v1.14 checkpoint 回退恢复额外携带 `checkpoint_version` 与 `rollback_reason` |
@@ -571,7 +571,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 | `neotask.report_failure(reason, retryable=True)` 后正常返回（v1.13 C3） | 走既有自动重试链路（受 `max_retries` / 退避控制），`error_info.code=BUSINESS_FAILURE`、`retryable=true`，保留 `failure_reason=reason`；重试耗尽后转 `failed` 并进入死信；重试成功清除 `failure_reason` |
 | `pool.report_failure(task_id, reason)` | 同上默认（非重试）行为，仅接受 `RUNNING` 任务；不提供 `retryable` 参数（执行体内登记才可重试） |
 | 超时（`ttl`） | 按普通失败进入重试策略；重试耗尽后 `failed`。重派入队使用系统保留优先级带 |
-| 人工等待（`wait_for_signal`） | `running` → `waiting`，释放 worker 槽位，不完成 future；等待期间不参与 `ttl` 与自动重试 |
+| 人工等待（`wait_for_signal`） | `running` → `waiting`，释放 worker 槽位，不完成 future；等待期间不参与 `ttl` 与自动重试；可附带 `waiting_reason` / `prompt` 等待元数据 |
 | `signal` 唤醒 | `waiting` → `pending` → 重新执行 Handler；先到先得，重复 signal 无效；重新入队使用系统保留优先级带 |
 | 等待超时（`timeout` / `waiting_timeout`） | `waiting` → `failed`，`failure_reason="waiting_timeout"`，不自动重试 |
 | 手动重试 | `failed` → `pending`，保留 checkpoint |
@@ -623,6 +623,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 ### 10.1 信号数据面（v1.3）
 
 - `__signal__` 是保留键：`pool.signal()` 把唤醒 payload 写入 `task.data["__signal__"]`，结构为 `{signal, sequence, payload, arrived, consumed, timeout_at}`；`wait_for_signal` 消费后清除 `payload` 并复位 `arrived`。业务 `data` 不得占用同名键。
+- 等待元数据（增量可选）：`wait_for_signal(..., waiting_reason=..., prompt=...)` / `wait_for_signal_sync`（同步版本关键字参数）在进入等待时把归一化后的非空 `waiting_reason`（≤128 字符）与 `prompt`（≤1024 字符）写入 `task.data["__signal__"]`，并随 `task.waiting` 事件负载透传；空白字符串归一为省略该键，类型非法或超长抛 `ValueError` 且不挂起。不新增审批状态机，deadline 仍由 `timeout` / `waiting_timeout` 控制。
 - `__inject_parent_result__` / `__parent_result__` 是 v1.11 链式依赖保留键：`submit_chain(inject_parent_result=True)` 在子任务 `data` 写入开关；父成功后释放时删除开关并写入 `__parent_result__`（父结果，可为 `null`）。父结果不可 JSON 序列化时子任务以 `PARENT_RESULT_INVALID` 失败。业务 `data` 不得占用同名键。
 - 每次进入等待把该等待键的序号加一（`sequence`，随任务数据持久化），用于观测与排查；消费后 `arrived=False`、`consumed=True`，同一等待键再次挂起时不会误命中已消费的旧 payload。
 - 每次进入等待自动保存一次 checkpoint（Handler 未保存时以空状态占位），唤醒后按第 9 节的可重入重放约定恢复。

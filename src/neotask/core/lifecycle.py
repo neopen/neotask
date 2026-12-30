@@ -50,7 +50,7 @@ from neotask.core.budget import (
 )
 from neotask.core.checkpoint import CHECKPOINT_DATA_KEY, CHECKPOINT_ROLLBACK_KEY
 from neotask.core.future import FutureManager, TaskFuture
-from neotask.core.signal import SIGNAL_DATA_KEY
+from neotask.core.signal import SIGNAL_DATA_KEY, normalize_waiting_metadata
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.models.event import EventDraft
 from neotask.models.idempotency import IdempotencyRecord, IdempotencySubmitResult
@@ -1811,15 +1811,20 @@ class TaskLifecycleManager:
             task_id: str,
             signal: str,
             timeout: Optional[float] = None,
+            *,
+            waiting_reason: Optional[str] = None,
+            prompt: Optional[str] = None,
     ) -> bool:
         """把运行中的任务持久化为 ``waiting``，等待外部信号
 
         进入等待前确保存在可恢复的 checkpoint（Handler 未保存时以空状态占位），
-        并记录等待键、序号、超时时刻，供 signal 唤醒与超时扫描使用。
+        并记录等待键、序号、超时时刻与可选等待元数据，供 signal 唤醒、
+        超时扫描与操作台展示使用。
 
         Returns:
             任务存在且处于 RUNNING 时返回 True
         """
+        metadata = normalize_waiting_metadata(waiting_reason, prompt)
         task = await self.get_task(task_id)
         if not task or task.status != TaskStatus.RUNNING:
             warning(
@@ -1840,7 +1845,7 @@ class TaskLifecycleManager:
         timeout_at = time.time() + timeout if timeout and timeout > 0 else None
 
         shadow = self._shadow_task(task)
-        shadow.data[SIGNAL_DATA_KEY] = {
+        entry: Dict[str, Any] = {
             "signal": signal,
             "sequence": sequence,
             "payload": None,
@@ -1848,13 +1853,20 @@ class TaskLifecycleManager:
             "consumed": False,
             "timeout_at": timeout_at,
         }
+        for key, value in metadata.items():
+            if value is not None:
+                entry[key] = value
+        shadow.data[SIGNAL_DATA_KEY] = entry
         shadow.status = TaskStatus.WAITING
 
-        event_data = {
+        event_data: Dict[str, Any] = {
             "old_status": TaskStatus.RUNNING.value,
             "signal": signal,
             "timeout_at": timeout_at,
         }
+        for key, value in metadata.items():
+            if value is not None:
+                event_data[key] = value
         if not await self._task_repo.save_fields_if_status(
                 shadow,
                 ("status", "data", "node_id", "started_at", "queue_wait_ms"),

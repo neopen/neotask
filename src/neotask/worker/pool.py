@@ -1091,8 +1091,19 @@ class WorkerPool:
         ) -> Optional[Dict[str, Any]]:
             return await self._lifecycle.load_checkpoint(task_id, version)
 
-        async def signal_suspend(signal: str, timeout: Optional[float]) -> bool:
-            return await self._lifecycle.suspend_for_signal(task_id, signal, timeout)
+        async def signal_suspend(
+                signal: str,
+                timeout: Optional[float],
+                waiting_reason: Optional[str] = None,
+                prompt: Optional[str] = None,
+        ) -> bool:
+            return await self._lifecycle.suspend_for_signal(
+                task_id,
+                signal,
+                timeout,
+                waiting_reason=waiting_reason,
+                prompt=prompt,
+            )
 
         async def signal_consume(signal: str) -> bool:
             return await self._lifecycle.consume_signal(task_id, signal)

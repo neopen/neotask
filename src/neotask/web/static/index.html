@@ -750,6 +750,28 @@ __THEME_CSS__
             );
             body.appendChild(grid);
 
+            const taskData = parseJson(task.data);
+            const signalInfo = taskData && typeof taskData === 'object' ? taskData.__signal__ : null;
+            if (task.status === 'waiting' && signalInfo && typeof signalInfo === 'object') {
+                const waitingReason = typeof signalInfo.waiting_reason === 'string' ? signalInfo.waiting_reason : '';
+                const waitingPrompt = typeof signalInfo.prompt === 'string' ? signalInfo.prompt : '';
+                if (waitingReason || waitingPrompt) {
+                    const waitSection = document.createElement('div'); waitSection.className = 'detail-section';
+                    const waitHead = document.createElement('h4'); waitHead.textContent = '等待人工处理';
+                    waitSection.appendChild(waitHead);
+                    const waitGrid = document.createElement('div'); waitGrid.className = 'detail-grid';
+                    if (waitingReason) waitGrid.appendChild(detailItem('等待原因', waitingReason));
+                    if (waitingPrompt) {
+                        const promptItem = document.createElement('div'); promptItem.className = 'detail-item';
+                        const promptLabel = document.createElement('label'); promptLabel.textContent = '给处理人的提示';
+                        const promptText = document.createElement('span'); promptText.style.whiteSpace = 'pre-wrap'; promptText.textContent = waitingPrompt;
+                        promptItem.append(promptLabel, promptText); waitGrid.appendChild(promptItem);
+                    }
+                    waitSection.appendChild(waitGrid);
+                    body.appendChild(waitSection);
+                }
+            }
+
             const explain = task.explain;
             if (explain) {
                 const dependency = explain.dependency || {};

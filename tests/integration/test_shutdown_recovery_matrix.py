@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import logging
 import time
 
 from neotask import SchedulerConfig, TaskPool, TaskPoolConfig, TaskScheduler
@@ -189,3 +190,56 @@ def test_unenqueued_pending_is_visible_in_metrics_after_restart(tmp_path):
         assert recovered._run_coroutine(recovered._queue_scheduler.size()) == 0
     finally:
         recovered.shutdown()
+
+
+def test_dependency_blocked_children_not_counted_as_unenqueued(tmp_path, caplog):
+    """重启后被父依赖阻塞的子任务不算“从未入队”，执行完成后告警应消失。"""
+    db = str(tmp_path / "dependency-unenqueued.db")
+
+    async def work(data):
+        return data
+
+    first = TaskPool(work, config=TaskPoolConfig.sqlite(db, node_id="dep-1"))
+    first.start()
+    try:
+        first.pause()
+        task_ids = first.submit_chain(
+            [{"data": {"step": 1}}, {"data": {"step": 2}}, {"data": {"step": 3}}]
+        )
+        assert [first.get_status(task_id) for task_id in task_ids] == [
+            "pending",
+            "pending",
+            "pending",
+        ]
+    finally:
+        first.shutdown(graceful=False)
+
+    recovered = TaskPool(work, config=TaskPoolConfig.sqlite(db, node_id="dep-2"))
+    recovered.start()
+    try:
+        assert _wait_until(
+            lambda: all(
+                recovered.get_status(task_id) == "success"
+                for task_id in task_ids
+            ),
+            timeout=10.0,
+        )
+        assert recovered.get_metrics()["unenqueued_pending"] == 0
+    finally:
+        with caplog.at_level(logging.WARNING, logger="NeoTask"):
+            recovered.shutdown()
+    assert "pending task(s) were created but never enqueued" not in caplog.text
+
+
+def test_unenqueued_warning_lists_task_ids_and_action(tmp_path, caplog):
+    """真正的显式未入队任务需在告警中给出 task_id 与处理建议。"""
+    db = str(tmp_path / "explicit-unenqueued.db")
+    pool = TaskPool(lambda data: data, config=TaskPoolConfig.sqlite(db))
+    pool.start()
+    task_id = pool.create_pending_task({"x": 1})
+    with caplog.at_level(logging.WARNING, logger="NeoTask"):
+        pool.shutdown(graceful=False)
+    assert "1 pending task(s) were created but never enqueued" in caplog.text
+    assert task_id in caplog.text
+    assert "enqueue_task() or delete()" in caplog.text
+

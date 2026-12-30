@@ -653,6 +653,8 @@ class TaskPool:
         old_status = str(data.get("old_status", "")).lower()
 
         with self._counter_lock:
+            if event.event_type != EventType.CREATED:
+                self._unenqueued_pending.discard(event.task_id)
             if event.event_type == EventType.CREATED:
                 self._pending_count += 1
             elif event.event_type == EventType.STARTED:
@@ -750,7 +752,9 @@ class TaskPool:
                 TaskStatus.PENDING, limit=batch_size, offset=offset
             )
             task_ids.extend(
-                task.task_id for task in tasks if not task.restore_pending
+                task.task_id
+                for task in tasks
+                if not task.restore_pending and task.parent_trigger != "success"
             )
             if len(tasks) < batch_size:
                 break
@@ -1016,7 +1020,6 @@ class TaskPool:
                     info(f"Drained {drained} delayed task(s) for immediate execution")
 
             delayed_pending = await self._queue_scheduler.delayed_size()
-            unenqueued_pending = self._unenqueued_count()
 
             # 等待队列清空：仅单进程语义；多进程 local 模式只排空本进程在途任务
             if graceful and self._config.shutdown_drain_scope == "shared":
@@ -1088,13 +1091,18 @@ class TaskPool:
                 except Exception as e:
                     error(f"Error closing repo: {e}")
 
-            info("TaskPool shutdown complete")
+            with self._counter_lock:
+                unenqueued_ids = sorted(self._unenqueued_pending)
+            unenqueued_pending = len(unenqueued_ids)
 
             # 停机摘要：明确告知哪些任务不会被本次停机执行/自动恢复
             if unenqueued_pending:
+                sample = ", ".join(unenqueued_ids[:5])
+                more = " ..." if unenqueued_pending > 5 else ""
                 warning(
                     f"Shutdown summary: {unenqueued_pending} pending task(s) were created "
-                    "but never enqueued; restart recovery will not execute them"
+                    "but never enqueued; restart recovery will not execute them. "
+                    f"Call enqueue_task() or delete() before shutdown: {sample}{more}"
                 )
             if delayed_pending:
                 warning(
@@ -1102,6 +1110,8 @@ class TaskPool:
                     + ("; enable drain_delayed_on_shutdown to run them immediately"
                        if not self._config.drain_delayed_on_shutdown else "")
                 )
+
+            info("TaskPool shutdown complete")
 
         # 执行关闭
         loop = self._loop

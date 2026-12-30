@@ -394,7 +394,11 @@ def coerce_budget_limit(value: Any) -> BudgetLimit:
 def coerce_session_budgets(
         value: Optional[Mapping[str, Any]],
 ) -> Dict[str, BudgetLimit]:
-    """归一化会话预算映射；拒绝空/超长 session_id 与未知字段。"""
+    """归一化会话预算映射；拒绝非映射、空/超长 session_id 与未知字段。"""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("session_budgets must be a mapping of session_id to budget limit")
     if not value:
         return {}
     limits: Dict[str, BudgetLimit] = {}

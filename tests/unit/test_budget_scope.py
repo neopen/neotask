@@ -131,6 +131,10 @@ class TestBudgetScopeValidation:
             coerce_session_budgets({"": {"max_cost": 1}})
         with pytest.raises(ValueError):
             coerce_session_budgets({"s" * 129: {"max_cost": 1}})
+        with pytest.raises(TypeError):
+            coerce_session_budgets(["s1"])
+        with pytest.raises(TypeError):
+            coerce_session_budgets("s1")
 
     def test_configs_coerce_session_budgets(self):
         for config_cls in (TaskPoolConfig, SchedulerConfig, EngineConfig):
@@ -141,6 +145,8 @@ class TestBudgetScopeValidation:
             assert config.session_budgets["s1"].max_tokens == 20
             with pytest.raises(ValueError):
                 config_cls(session_budgets={"s1": {"max_cost": -1}})
+            with pytest.raises(TypeError):
+                config_cls(session_budgets=["s1"])
 
 
 class TestBudgetScopeModelAndStorage:

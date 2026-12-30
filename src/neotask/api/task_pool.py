@@ -42,6 +42,7 @@ from neotask.common.exceptions import (
     UnsupportedFeatureError,
 )
 from neotask.common.logger import critical, debug, error, info, warning
+from neotask.core.cost import normalize_cost_amount, normalize_usage_count
 from neotask.core.dependency import (
     INJECT_PARENT_RESULT_KEY,
     DependencyManager,
@@ -2715,10 +2716,10 @@ class TaskPool:
     ) -> bool:
         """累加任务成本并发布 ``task.cost_reported``（异步）"""
         cost: Dict[str, Any] = {
-            "tokens_in": int(tokens_in or 0),
-            "tokens_out": int(tokens_out or 0),
-            "api_calls": int(api_calls or 0),
-            "estimated_cost": float(estimated_cost or 0.0),
+            "tokens_in": normalize_usage_count(tokens_in, field="tokens_in"),
+            "tokens_out": normalize_usage_count(tokens_out, field="tokens_out"),
+            "api_calls": normalize_usage_count(api_calls, field="api_calls"),
+            "estimated_cost": normalize_cost_amount(estimated_cost) or 0.0,
         }
         if currency:
             cost["currency"] = currency

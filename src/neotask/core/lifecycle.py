@@ -51,6 +51,11 @@ from neotask.core.budget import (
     build_task_budget_snapshot,
 )
 from neotask.core.checkpoint import CHECKPOINT_DATA_KEY, CHECKPOINT_ROLLBACK_KEY
+from neotask.core.cost import (
+    normalize_cost_amount,
+    normalize_usage_count,
+    round_cost,
+)
 from neotask.core.future import FutureManager, TaskFuture
 from neotask.core.signal import SIGNAL_DATA_KEY, normalize_waiting_metadata
 from neotask.event.bus import EventBus, TaskEvent
@@ -1620,13 +1625,20 @@ class TaskLifecycleManager:
         if not cost:
             return
 
+        count_fields = ("tokens_in", "tokens_out", "api_calls")
+        normalized_counts = {
+            key: normalize_usage_count(cost.get(key), field=key)
+            for key in count_fields
+        }
+        normalized_cost = normalize_cost_amount(cost.get("estimated_cost"))
+
         detail = dict(task.cost_tracking or {})
-        for key in ("tokens_in", "tokens_out", "api_calls"):
-            detail[key] = int(detail.get(key) or 0) + int(cost.get(key) or 0)
-        task.estimated_cost = (
-            float(task.estimated_cost or 0.0)
-            + float(cost.get("estimated_cost") or 0.0)
-        )
+        for key in count_fields:
+            detail[key] = int(detail.get(key) or 0) + normalized_counts[key]
+        if normalized_cost is not None:
+            task.estimated_cost = round_cost(
+                float(task.estimated_cost or 0.0) + normalized_cost
+            )
 
         currency = str(cost.get("currency") or "")
         current = str(detail.get("currency") or "")

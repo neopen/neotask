@@ -10,8 +10,11 @@ See LICENSE File For Details.
 @Time: 2026/11/12
 """
 
+import math
+
 import pytest
 
+from neotask.common.exceptions import InvalidTaskFieldError
 from neotask.core.cost import (
     CostRecorder,
     get_cost_recorder,
@@ -61,6 +64,27 @@ class TestCostRecorder:
         payload = recorder.payload()
         assert payload["tokens_in"] == 5
         assert payload["currency"] == ""
+
+    @pytest.mark.parametrize(
+        "kwargs,field",
+        [
+            ({"estimated_cost": -0.1}, "estimated_cost"),
+            ({"estimated_cost": math.nan}, "estimated_cost"),
+            ({"estimated_cost": math.inf}, "estimated_cost"),
+            ({"estimated_cost": True}, "estimated_cost"),
+            ({"tokens_in": -1}, "tokens_in"),
+            ({"tokens_out": math.nan}, "tokens_out"),
+            ({"api_calls": 1.5}, "api_calls"),
+            ({"api_calls": True}, "api_calls"),
+        ],
+    )
+    def test_invalid_values_rejected(self, kwargs, field):
+        recorder = CostRecorder()
+        with pytest.raises(InvalidTaskFieldError) as exc:
+            recorder.add(**kwargs)
+        assert exc.value.field == field
+        assert recorder.reported is False
+        assert recorder.payload() == {}
 
 
 class TestReportCostContext:

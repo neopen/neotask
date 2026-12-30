@@ -28,6 +28,7 @@ from typing import (
     Tuple,
 )
 
+from neotask.core.cost import round_cost
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.event import (
     EventDeadLetter,
@@ -117,7 +118,10 @@ def record_cost_values(
 
     summary["tasks_with_cost"] += 1
     merge_cost_detail(summary, cost)
-    summary["estimated_cost"] += float(estimated_cost or 0.0)
+    summary["estimated_cost"] = round_cost(
+        float(summary.get("estimated_cost") or 0.0)
+        + float(estimated_cost or 0.0)
+    )
 
 
 def record_task_cost(summary: Dict[str, Any], task: Task) -> None:

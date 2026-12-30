@@ -383,6 +383,69 @@ class TestBudgetScopeEnforcement:
         assert "Budget scope" not in task_a.error
         assert "max_cost" in task_a.error
 
+    async def test_cost_precision_four_decimals_avoids_false_positive(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        await manager.create_task(
+            {"n": 1},
+            task_id="precise",
+            max_cost=0.3,
+            budget_scope_id="scope-precise",
+            budget_scope_max_cost=0.3,
+        )
+        assert await manager.apply_cost(
+            "precise", {"estimated_cost": 0.1}
+        ) is True
+        assert await manager.apply_cost(
+            "precise", {"estimated_cost": 0.2}
+        ) is True
+        task = await manager.get_task("precise")
+        assert task.status == TaskStatus.PENDING
+        assert task.estimated_cost == 0.3
+        summary = await manager._task_repo.budget_scope_cost_summary(
+            "scope-precise"
+        )
+        assert summary["estimated_cost"] == 0.3
+
+        assert await manager.apply_cost(
+            "precise", {"estimated_cost": 0.00001}
+        ) is True
+        assert (await manager.get_task("precise")).estimated_cost == 0.3
+
+        assert await manager.apply_cost(
+            "precise", {"estimated_cost": 0.0001}
+        ) is True
+        failed = await manager.get_task("precise")
+        assert failed.status == TaskStatus.FAILED
+        assert failed.failure_reason == "budget_exceeded"
+        assert "0.3001" in failed.error
+        assert "0.3" in failed.error
+
+    @pytest.mark.parametrize(
+        "cost,field",
+        [
+            ({"estimated_cost": -0.1}, "estimated_cost"),
+            ({"estimated_cost": math.nan}, "estimated_cost"),
+            ({"estimated_cost": math.inf}, "estimated_cost"),
+            ({"estimated_cost": True}, "estimated_cost"),
+            ({"estimated_cost": "1"}, "estimated_cost"),
+            ({"tokens_in": -1}, "tokens_in"),
+            ({"tokens_out": math.nan}, "tokens_out"),
+            ({"api_calls": 1.5}, "api_calls"),
+        ],
+    )
+    async def test_invalid_cost_values_rejected(self, cost, field):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        await manager.create_task(
+            {"n": 1}, task_id="invalid-cost", max_cost=1.0
+        )
+        with pytest.raises(InvalidTaskFieldError) as exc:
+            await manager.apply_cost("invalid-cost", cost)
+        assert exc.value.field == field
+        task = await manager.get_task("invalid-cost")
+        assert task.status == TaskStatus.PENDING
+        assert task.estimated_cost == 0.0
+        assert task.cost_tracking == {}
+
     async def test_terminal_scope_members_still_count(self):
         manager = TaskLifecycleManager(MemoryTaskRepository())
         await manager.create_task(

@@ -14,6 +14,7 @@ import math
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from neotask.common.constants import EventType
+from neotask.core.cost import round_cost
 
 __all__ = [
     "ANALYTICS_EVENT_TYPES",
@@ -58,7 +59,9 @@ def _cost_values(cost: Any) -> Dict[str, Any]:
         "tokens_in": int(_finite_number(cost.get("tokens_in"))),
         "tokens_out": int(_finite_number(cost.get("tokens_out"))),
         "api_calls": int(_finite_number(cost.get("api_calls"))),
-        "estimated_cost": _finite_number(cost.get("estimated_cost")),
+        "estimated_cost": round_cost(
+            _finite_number(cost.get("estimated_cost"))
+        ),
         "currency": currency.strip() if isinstance(currency, str) else "",
     }
 
@@ -133,7 +136,9 @@ def _add_task(acc: Dict[str, Any], task: Dict[str, Any]) -> None:
         acc["tokens_in"] += int(cost["tokens_in"])
         acc["tokens_out"] += int(cost["tokens_out"])
         acc["api_calls"] += int(cost["api_calls"])
-        acc["estimated_cost"] += float(cost["estimated_cost"])
+        acc["estimated_cost"] = round_cost(
+            acc["estimated_cost"] + float(cost["estimated_cost"])
+        )
         for currency in cost["_currencies"]:
             if currency:
                 acc["_currencies"].add(currency)
@@ -142,7 +147,9 @@ def _add_task(acc: Dict[str, Any], task: Dict[str, Any]) -> None:
         acc["tokens_in"] += int(cost.get("tokens_in", 0))
         acc["tokens_out"] += int(cost.get("tokens_out", 0))
         acc["api_calls"] += int(cost.get("api_calls", 0))
-        acc["estimated_cost"] += float(cost.get("estimated_cost", 0.0))
+        acc["estimated_cost"] = round_cost(
+            acc["estimated_cost"] + float(cost.get("estimated_cost", 0.0))
+        )
         currency = cost.get("currency", "")
         if currency:
             acc["_currencies"].add(currency)
@@ -187,7 +194,7 @@ def _finalize(acc: Dict[str, Any], min_samples: int) -> Dict[str, Any]:
         "tokens_out": acc["tokens_out"],
         "total_tokens": acc["tokens_in"] + acc["tokens_out"],
         "api_calls": acc["api_calls"],
-        "estimated_cost": acc["estimated_cost"],
+        "estimated_cost": round_cost(acc["estimated_cost"]),
         "currency": currency,
     }
 
@@ -216,7 +223,9 @@ def _add_cost(state: Dict[str, Any], values: Mapping[str, Any]) -> None:
     cost["tokens_in"] += int(values.get("tokens_in", 0))
     cost["tokens_out"] += int(values.get("tokens_out", 0))
     cost["api_calls"] += int(values.get("api_calls", 0))
-    cost["estimated_cost"] += float(values.get("estimated_cost", 0.0))
+    cost["estimated_cost"] = round_cost(
+        cost["estimated_cost"] + float(values.get("estimated_cost", 0.0))
+    )
     currency = values.get("currency", "")
     if currency:
         cost["_currencies"].add(currency)

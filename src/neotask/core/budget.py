@@ -14,6 +14,8 @@ import contextvars
 import math
 from typing import Any, Callable, Dict, Mapping, Optional
 
+from neotask.core.cost import round_cost
+
 #: 执行体内预算快照提供函数；由 WorkerPool 在执行任务前绑定
 _current_budget_provider: "contextvars.ContextVar[Optional[Callable[[], Mapping[str, Any]]]]" = (
     contextvars.ContextVar("neotask_budget_provider", default=None)
@@ -28,12 +30,16 @@ def build_budget_snapshot(
     max_cost: Optional[float] = None,
     max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """构造预算只读快照；预算判定采用严格大于（等于上限不算超限）。"""
-    cost = float(estimated_cost or 0.0)
+    """构造预算只读快照；预算判定采用严格大于（等于上限不算超限）。
+
+    成本金额按 4 位小数归一化后再比较，避免 ``0.1 + 0.2 > 0.3`` 一类
+    二进制浮点误差误判超限。
+    """
+    cost = round_cost(estimated_cost)
     used_in = int(tokens_in or 0)
     used_out = int(tokens_out or 0)
     tokens_used = used_in + used_out
-    cost_exceeded = max_cost is not None and cost > max_cost
+    cost_exceeded = max_cost is not None and cost > float(max_cost)
     tokens_exceeded = max_tokens is not None and tokens_used > max_tokens
     return {
         "max_cost": max_cost,
@@ -43,7 +49,7 @@ def build_budget_snapshot(
         "tokens_out": used_out,
         "tokens_used": tokens_used,
         "remaining_cost": (
-            max(0.0, float(max_cost) - cost)
+            max(0.0, round_cost(float(max_cost) - cost))
             if max_cost is not None else None
         ),
         "remaining_tokens": (

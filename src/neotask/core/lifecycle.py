@@ -2209,7 +2209,16 @@ class TaskLifecycleManager:
 
         # 检查是否已经是终态
         if task.status.is_terminal():
-            warning(f"Cannot complete task {task_id}: already in terminal state {task.status.value}")
+            if (
+                    task.status == TaskStatus.FAILED
+                    and task.failure_reason == "budget_exceeded"
+            ):
+                debug(
+                    f"Task {task_id} already failed by budget enforcement; "
+                    "skipping completion"
+                )
+            else:
+                warning(f"Cannot complete task {task_id}: already in terminal state {task.status.value}")
             return False
 
         # 只有 RUNNING 状态的任务可以完成

@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import logging
 import math
 import os
 import threading
@@ -248,6 +249,17 @@ class TestLifecycleBudgetEnforcement:
         assert task.cost_tracking["tokens_out"] == 1
         assert task.cost_tracking["api_calls"] == 1
         assert task.retry_count == 0
+
+    async def test_budget_failure_complete_is_debug_not_warning(self, caplog):
+        manager = await self._running_manager(max_cost=0.25)
+        with caplog.at_level(logging.WARNING, logger="NeoTask"):
+            assert await manager.apply_cost(
+                "budget-task", {"estimated_cost": 0.5}
+            ) is True
+            assert await manager.complete_task(
+                "budget-task", {"ok": True}
+            ) is False
+        assert "Cannot complete task" not in caplog.text
 
     async def test_tokens_strictly_over_limit_fails(self):
         manager = await self._running_manager(max_cost=None, max_tokens=10)

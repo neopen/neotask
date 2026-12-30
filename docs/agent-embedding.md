@@ -130,8 +130,8 @@ with TaskPool(call_model, TaskPoolConfig.memory()) as pool:
   为全部步骤创建共享作用域；父任务带 `max_cost` / `max_tokens` 时，首次派生子任务起父任务成为
   预算锚点（`budget_scope_id=parent.task_id`），父任务与后代汇总受同一上限约束；配置
   `session_budgets`（`BudgetLimit` 或映射）后，匹配 `session_id` 的任务自动加入
-  `session:<session_id>` 作用域。作用域内全部任务（含终态任务与锚点）的累计成本 / Token
-  严格超过作用域上限时，上报该成本的任务以 `FAILED` + `BUDGET_EXCEEDED` /
+  `session:<session_id>` 作用域。作用域内全部任务（含终态任务与锚点，及已清理终态任务归档
+  在存储后端的用量）的累计成本 / Token 严格超过作用域上限时，金额按 4 位小数比较，上报该成本的任务以 `FAILED` + `BUDGET_EXCEEDED` /
   `failure_reason="budget_exceeded"` 失败（错误文本 `Budget scope <id> exceeded: ...`），
   仍保留成本、不重试、不进死信；任务级上限优先判定，`explain_task` 在配置作用域时附加
   可选 `budget_scope` 段，`remaining_budget()` 仍只反映任务级预算。
@@ -718,8 +718,9 @@ matches = await store.search([0.1, 0.9], top_k=3, scope="session:s1", min_score=
 ```
 
 - Postgres：`PgVectorMemoryStore(dsn, dimension=1536, table="neotask_vector_memory")`，
-  需要 `pip install "neotask[vector-pg]"` 与目标库 pgvector 扩展；首次 `ensure_ready()`
-  惰性建扩展/表，vector 列维度固定，`metadata` 为 JSONB，`scope=None` 对应 `""`。
+  需要 `pip install "neotask[vector-pg]"` 与目标库 pgvector 扩展；首次 `ensure_ready()` 或
+  首个读写操作惰性建扩展/表（连接关闭后再次操作会重新初始化），vector 列维度固定，
+  `metadata` 为 JSONB，`scope=None` 对应 `""`。
 - 隔离与过期：不同 `scope` 完全隔离（`None` 不跨 scope）；TTL 到期记录在搜索/计数/删除时
   惰性忽略；同一 store 维度固定；空/非有限/全零向量与不可 JSON 序列化 metadata 抛 `ValueError`。
 - 边界：`InMemoryVectorStore` 仅进程内有效；跨进程共享与重启持久化使用 PG 后端或注入自定义

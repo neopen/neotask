@@ -281,7 +281,13 @@ SQLite 老库启动时自动 `ALTER TABLE ADD COLUMN`。`core/lifecycle.py:apply
 按“链级显式作用域 > 父任务作用域 / 预算锚点 > 会话 `session_budgets` 配置”解析，父任务带
 任务级上限时经 `lifecycle.ensure_budget_scope_anchor` 升级为锚点；`apply_cost` 在任务级上限
 之后按作用域汇总（含锚点与终态成员）严格大于判定，越界任务以 `BUDGET_EXCEEDED` /
-`failure_reason="budget_exceeded"` 终结；`TaskDispatcher._session_budgets` 来自
+`failure_reason="budget_exceeded"` 终结。成本上报先经 `core/cost.py` 校验（非负有限金额、
+非负整数 Token/API 次数，非法抛 `InvalidTaskFieldError`）并统一 4 位小数；作用域删除任务时
+把其成本归档到后端台账（Memory 进程内、SQLite `budget_scope_retired`、Redis
+`budget_scope:retired:`），汇总时合并，`ops/storage_archive.py` 备份/迁移同步导出恢复；
+`session:` / `chain:` 保留前缀不参与 `task_id == scope_id` 旧式锚点回退；超长会话作用域使用
+确定性 `session:<sha256>` 保持在 128 字符内；链级随机作用域 ID 不进入幂等摘要；
+`TaskDispatcher._session_budgets` 来自
 `TaskPoolConfig` / `SchedulerConfig` / `EngineConfig.session_budgets`（`BudgetLimit`），
 `TaskPool.create_pending_task_async` 同样解析作用域；`core/explain.py` 追加可选
 `budget_scope` 段。契约见 §7.7。

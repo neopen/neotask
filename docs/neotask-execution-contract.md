@@ -276,12 +276,17 @@ v1.14 P2 预算作用域字段（可选）：`budget_scope_id`（≤ 128 字符�
 （`field="budget_scope_id"`），非法上限分别以 `budget_scope_max_cost` /
 `budget_scope_max_tokens` 报错。`submit_chain` / `TaskScheduler.submit_chain` 新增
 `chain_max_cost` / `chain_max_tokens`，校验错误字段使用对应链级参数名；它们为整条链
-生成共享作用域（带幂等键时作用域 ID 确定可复现）。带 `max_cost` / `max_tokens` 的父任务
+生成共享的随机 `chain:<uuid>` 作用域，该自动作用域 ID 不进入幂等摘要（链级上限字段仍参与
+摘要），并发同键同参数提交只创建一条链并返回相同 task_id 列表。带幂等键时，同键同参数的
+幂等重试返回既有任务并复用原作用域；幂等记录过期或被清理后同键重新提交视为新请求，生成
+独立作用域，不继承旧链用量。带 `max_cost` / `max_tokens` 的父任务
 首次派生子任务时升级为预算锚点（`budget_scope_id = parent.task_id`，域上限复制自父任务），
 后代自动继承；调用方未显式加入作用域时，提交字段中匹配
 `TaskPoolConfig` / `SchedulerConfig` / `EngineConfig` 的 `session_budgets`（键为
 `session_id`，值为 `BudgetLimit` 或 `{max_cost, max_tokens}`）会自动加入
-`session:<session_id>` 作用域。解析优先级为链级显式作用域 > 父任务作用域 / 锚点 >
+`session:<session_id>` 作用域；若 `session:<session_id>` 超过 128 字符（`session_id`
+长度 121–128），使用确定性的 `session:<sha256(session_id)>` 作为作用域 ID 以保持字段上限。
+解析优先级为链级显式作用域 > 父任务作用域 / 锚点 >
 会话预算配置。作用域上限与任务级上限并存，任务级先判定。旧 SQLite 库启动时自动补列
 `budget_scope_id` / `budget_scope_max_cost` / `budget_scope_max_tokens` 并建
 `idx_tasks_budget_scope`，旧任务按空值读取；Memory / Redis 无需迁移，Redis 维护
@@ -462,6 +467,11 @@ v1.14 P2 预算作用域字段（可选）：`budget_scope_id`（≤ 128 字符�
 
 - 任务级可选上限：`max_cost`（非负有限金额）与 `max_tokens`（非负整数，累计口径为
   `cost_tracking.tokens_in + cost_tracking.tokens_out`）；缺省 `null` 表示不限。
+- 成本输入校验：上报字段 `estimated_cost` 必须为非负有限数值，`tokens_in` /
+  `tokens_out` / `api_calls` 必须为非负整数（拒绝 `bool`、负数、NaN/Inf 与非整数），
+  非法值抛 `InvalidTaskFieldError`（`field` 为对应字段）且不修改任务；成本金额按 4 位
+  小数归一化。执行器内 `neotask.report_cost`、外部 `pool.report_cost[_async]`、
+  worker 收尾落库与 `apply_cost` 均执行该校验，防止负数/非有限值抵消或绕过预算。
 - 判定点唯一：`TaskLifecycleManager.apply_cost` 合并并持久化本次成本后、对非终态任务
   用**严格大于**判定——`estimated_cost > max_cost` 或 `tokens_in + tokens_out >
   max_tokens`；等于上限不触发。执行器内 `neotask.report_cost`、外部
@@ -483,9 +493,14 @@ v1.14 P2 预算作用域字段（可选）：`budget_scope_id`（≤ 128 字符�
 - 预算作用域（v1.14 P2）：任务可携带 `budget_scope_id` 与作用域上限
   `budget_scope_max_cost` / `budget_scope_max_tokens`（由链级参数、父任务锚点继承或
   `session_budgets` 配置自动填充，见第 2 节）。作用域汇总 = 所有 `budget_scope_id == scope_id`
-  的任务加上 `task_id == scope_id` 的锚点任务（全部状态、含终态任务）的累计
-  `estimated_cost` 与 `tokens_in + tokens_out`。`apply_cost` 在任务级上限未触发时按作用域
-  上限再做一次**严格大于**判定；超限时仅触发本次上报的任务以 `FAILED` +
+  的任务加上 `task_id == scope_id` 的旧式锚点任务（全部状态、含终态任务）的累计
+  `estimated_cost` 与 `tokens_in + tokens_out`；`session:` / `chain:` 为系统保留作用域前缀，
+  不接受 `task_id == scope_id` 的锚点回退，自定义同名 `task_id` 不会计入。已清理终态成员的
+  成本按作用域归档到后端持久台账（Memory 进程内、SQLite `budget_scope_retired` 表、Redis
+  `budget_scope:retired:` 键），后续汇总继续计入，避免清理任务绕过预算；逻辑归档
+  （`neotask storage backup/restore/migrate`）的 `budget_scope_retired` 字段会导出并恢复该台账。
+  金额统一按 4 位小数归一化存储、汇总与比较（`round_cost`），避免 `0.1 + 0.2 > 0.3` 一类浮点误差误判。
+  `apply_cost` 在任务级上限未触发时按作用域上限再做一次**严格大于**判定；超限时仅触发本次上报的任务以 `FAILED` +
   `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"` /
   `retryable=false` 终结，错误文本为 `Budget scope <scope_id> exceeded: ...`（保留当前值与
   上限），已累计成本保留，不重试、不进死信；其它作用域任务不会自动失败，后续上报继续判定。
@@ -678,7 +693,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 
 ### 10.1 信号数据面（v1.3）
 
-- `__signal__` 是保留键：`pool.signal()` 把唤醒 payload 写入 `task.data["__signal__"]`，结构为 `{signal, sequence, payload, arrived, consumed, timeout_at}`；`wait_for_signal` 消费后清除 `payload` 并复位 `arrived`。业务 `data` 不得占用同名键。
+- `__signal__` 是保留键：`pool.signal()` 把唤醒 payload 写入 `task.data["__signal__"]`，结构为 `{signal, sequence, payload, arrived, consumed, timeout_at}`；`wait_for_signal` 消费后清除 `payload` 并复位 `arrived`，同时把已消费记录 `{signal, payload}` 追加到 `history`。同一任务连续多次等待同一等待键时，按等待调用序号重放历史 payload 并在重新挂起时保留 `history`，不会丢失前序结果或误把旧 payload 当作新信号。业务 `data` 不得占用同名键。
 - 等待元数据（增量可选）：`wait_for_signal(..., waiting_reason=..., prompt=...)` / `wait_for_signal_sync`（同步版本关键字参数）在进入等待时把归一化后的非空 `waiting_reason`（≤128 字符）与 `prompt`（≤1024 字符）写入 `task.data["__signal__"]`，并随 `task.waiting` 事件负载透传；空白字符串归一为省略该键，类型非法或超长抛 `ValueError` 且不挂起。不新增审批状态机，deadline 仍由 `timeout` / `waiting_timeout` 控制。
 - `__inject_parent_result__` / `__parent_result__` 是 v1.11 链式依赖保留键：`submit_chain(inject_parent_result=True)` 在子任务 `data` 写入开关；父成功后释放时删除开关并写入 `__parent_result__`（父结果，可为 `null`）。父结果不可 JSON 序列化时子任务以 `PARENT_RESULT_INVALID` 失败。业务 `data` 不得占用同名键。
 - 每次进入等待把该等待键的序号加一（`sequence`，随任务数据持久化），用于观测与排查；消费后 `arrived=False`、`consumed=True`，同一等待键再次挂起时不会误命中已消费的旧 payload。
@@ -689,7 +704,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 
 ## 11. 成本
 
-- 上报字段：`tokens_in`、`tokens_out`、`api_calls`、`estimated_cost`、`currency`；多次上报按字段累加。
+- 上报字段：`tokens_in`、`tokens_out`、`api_calls`、`estimated_cost`、`currency`；多次上报按字段累加。金额字段为非负有限数值且按 4 位小数归一化；计数为非负整数；非法值抛 `InvalidTaskFieldError` 且不落库。
 - 每次上报发布 `task.cost_reported`，负载为本次增量。
 - `task.completed` 的负载在「上报过成本」时包装为 `{"result": ..., "cost": ...}`，否则保持「负载即结果」的原契约。
 - `pool.get_cost_summary(task_ids=None, *, session_id=None)` 返回（v1.14 起支持按 `session_id` 过滤，传入时仅统计该会话任务；与 `task_ids` 同时给出取交集）：

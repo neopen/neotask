@@ -783,21 +783,34 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   cost or tokens strictly above the cap finalize the task as `FAILED` with
   `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"`,
   keeping accumulated cost and skipping retries and dead letters; cost reports
-  to terminal tasks never change their terminal state. Enforcement is
+  to terminal tasks never change their terminal state. Costs are normalized to
+  4 decimals and must be non-negative finite numbers; token / API counts must be
+  non-negative integers (invalid values raise `InvalidTaskFieldError` without
+  persisting). Enforcement is
   cooperative and does not interrupt in-flight calls; use
   `neotask.remaining_budget()` inside async / thread handlers (process
   executors report through `pool.report_cost`).
 - **Budget scope inheritance (v1.14 P2)**: `submit_chain(..., chain_max_cost=...,
-  chain_max_tokens=...)` creates one scope shared by all steps; a parent with
-  `max_cost` / `max_tokens` becomes a budget anchor on first child submission so
-  parent and descendants are summed against the same cap; matching `session_id`
-  tasks join the configured `session_budgets` scope (`BudgetLimit` or mapping).
-  When the aggregate of all tasks in the scope (including terminal ones and the
-  anchor) strictly exceeds the scope cap, the reporting task fails with
-  `FAILED` + `BUDGET_EXCEEDED` / `failure_reason="budget_exceeded"` and error
-  text `Budget scope <id> exceeded: ...`; task-level caps still apply first.
-  `explain_task` adds an optional `budget_scope` section when scoped;
-  `remaining_budget()` remains the task-level snapshot.
+  chain_max_tokens=...)` creates one random `chain:<uuid>` scope shared by all
+  steps; the auto-generated scope ID is excluded from the idempotency digest
+  (chain cap fields remain included), so concurrent same-key submissions create
+  a single chain (same-key idempotent retries reuse the existing chain and
+  scope; after the idempotency record expires or is purged, re-submitting the
+  key creates an independent scope); a parent with `max_cost` / `max_tokens`
+  becomes a budget anchor on first child submission so parent and descendants
+  are summed against the same cap; matching `session_id` tasks join the
+  configured `session_budgets` scope (`BudgetLimit` or mapping; overlong IDs use
+  deterministic `session:<sha256>` to stay within 128 chars). When the aggregate
+  of all tasks in the scope (including terminal ones, the anchor, and costs
+  archived by the backend after terminal cleanup) strictly exceeds the scope
+  cap, the reporting task fails with `FAILED` + `BUDGET_EXCEEDED` /
+  `failure_reason="budget_exceeded"` and error text `Budget scope <id> exceeded:
+  ...`; costs are normalized to 4 decimal places, reserved `session:` / `chain:`
+  prefixes ignore `task_id` anchor fallback, and task-level caps still apply
+  first. The retired ledger is included in
+  `neotask storage backup/restore/migrate`. `explain_task` adds an optional
+  `budget_scope` section when scoped; `remaining_budget()` remains the
+  task-level snapshot.
 - **Business failure vs exception**: a task that fails because the *business*
   said so (review rejected, risk score too low) should report a reason instead
   of raising, so it doesn't burn the retry budget. Call

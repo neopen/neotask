@@ -151,6 +151,9 @@ class Task:
     batch_id: str = ""
     #: v1.14 会话 ID（可索引）；空串表示未归属会话
     session_id: str = ""
+    #: v1.14 P2 智能体身份（可索引）；空串表示未归属智能体
+    agent_id: str = ""
+    agent_version: str = ""
     #: v1.7 业务标签（语义为集合，顺序不参与查询）
     tags: List[str] = field(default_factory=list)
     #: v1.7 任意 JSON 元数据；只有白名单键承诺索引查询
@@ -216,6 +219,8 @@ class Task:
             "task_type": self.task_type or "",
             "batch_id": self.batch_id or "",
             "session_id": self.session_id or "",
+            "agent_id": self.agent_id or "",
+            "agent_version": self.agent_version or "",
             "tags": list(self.tags or []),
             "metadata": dict(self.metadata or {}),
             "max_retries": self.max_retries,
@@ -344,6 +349,8 @@ class Task:
             task_type=data.get("task_type") or "",
             batch_id=data.get("batch_id") or "",
             session_id=data.get("session_id") or "",
+            agent_id=data.get("agent_id") or "",
+            agent_version=data.get("agent_version") or "",
             tags=_parse_json_field(data.get("tags"), list) or [],
             metadata=_parse_json_field(data.get("metadata"), dict) or {},
             max_retries=(

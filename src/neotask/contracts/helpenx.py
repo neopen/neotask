@@ -1272,6 +1272,12 @@ class HelpenXContractAdapter:
             kwargs["delay"] = delay
         if idempotency_key is not None:
             kwargs["idempotency_key"] = idempotency_key
+        agent = task.get("agent")
+        if isinstance(agent, Mapping):
+            if agent.get("agent_id"):
+                kwargs["agent_id"] = str(agent["agent_id"])
+            if agent.get("agent_version"):
+                kwargs["agent_version"] = str(agent["agent_version"])
         if metadata is not None:
             if not isinstance(metadata, Mapping):
                 raise ValueError("metadata must be a mapping")
@@ -1412,8 +1418,14 @@ class HelpenXContractAdapter:
         data = _parse_json_object(task.get("data"), "data")
         meta = _parse_helpenx_meta(data)
         stored_agent = meta.get("agent") if isinstance(meta.get("agent"), Mapping) else {}
-        resolved_id = agent_id or stored_agent.get("agent_id")
-        resolved_version = agent_version or stored_agent.get("agent_version")
+        resolved_id = (
+            agent_id or stored_agent.get("agent_id") or task.get("agent_id")
+        )
+        resolved_version = (
+            agent_version
+            or stored_agent.get("agent_version")
+            or task.get("agent_version")
+        )
         resolved_edition = edition or stored_agent.get("edition")
         if not resolved_id or not resolved_version:
             raise ValueError(

@@ -62,6 +62,7 @@
 - **Checkpoint History & Rollback** *(v1.14)* - Read/list historical checkpoint versions (`load_checkpoint(version=...)` / `list_checkpoints`) and roll a terminal task back to an earlier version with a reason (`rollback_checkpoint`), truncating newer versions so retries resume from the restored head
 - **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
 - **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
+- **Agent Identity Metadata** *(v1.14 P2)* - Optional `agent_id` (up to 256 chars) / `agent_version` (up to 128 chars) on tasks with identity queries (`TaskQuery` / `list_tasks(agent_id=..., agent_version=...)`), aligned with Shared Contracts `agent` fields; no capability matching
 - **Evals Write/Read Path** *(v1.14)* - `report_evaluation` stores a latest-wins `{score, labels, evaluator}` object on a task (terminal tasks allowed), emits `task.evaluation_reported`, exposes it in task JSON / result views / `explain_task`, and aggregates with `get_evaluation_summary`; scores are not interpreted and never affect scheduling
 - **Read-only Analytics** *(v1.14)* - `neotask analytics` (and `neotask.contrib.analytics.build_quality_report`) consumes durable events read-only and aggregates success rate, retry rate and token cost by `task_type` / `session` / `group` with a `--min-samples` cold-start threshold; `task.cost_reported` is now persisted with durable events for accurate retry/late cost totals
 - **SQLite Group Commit** *(v1.14, opt-in)* - Batches concurrent SQLite transactions into fewer `BEGIN/COMMIT` cycles (`sqlite_group_commit`, default off); failures roll back the batch and replay item-by-item in order
@@ -700,16 +701,16 @@ How the numbers are measured:
 | `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | Shared blackboard (Memory / SQLite / Redis; `_async` variants available; `blackboard_max_entries` caps global size with LRU eviction) |
 | `await neotask.wait_for_signal(signal, timeout=None, *, waiting_reason=None, prompt=None)` | Suspend the handler in `waiting` until a signal arrives; optional waiting reason and prompt (≤128 / ≤1024 chars) are stored in `__signal__` and emitted in `task.waiting` |
 | `pool.signal(task_id, payload=None)`                         | Wake a `waiting` task and re-enqueue it (first come, first served) |
-| `pool.list_tasks(status=None, limit=100, offset=0, *, session_id=None)` | List tasks, optionally filtered by status (e.g. `"waiting"`) and/or `session_id` (v1.14); unknown status names raise `ValueError` |
-| `pool.submit(..., task_type="etl", batch_id="b1", session_id="chat-7", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; `session_id` added in v1.14 (≤ 128 chars); the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
+| `pool.list_tasks(status=None, limit=100, offset=0, *, session_id=None, agent_id=None, agent_version=None)` | List tasks, optionally filtered by status (e.g. `"waiting"`) and/or `session_id` / agent identity (v1.14 adds session filter, v1.14 P2 adds `agent_id` / `agent_version`); unknown status names raise `ValueError` |
+| `pool.submit(..., task_type="etl", batch_id="b1", session_id="chat-7", agent_id="penshot", agent_version="1.2.0", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; `session_id` added in v1.14 (≤ 128 chars), `agent_id` (≤ 256) / `agent_version` (≤ 128) added in v1.14 P2; the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | Per-task retry overrides (fall back to global config when omitted) |
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 retry policy (conflicts with explicit `max_retries`/`retry_delay` raise) |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
 | `pool.submit(..., max_cost=0.25, max_tokens=10_000)`         | Per-task cost / token budget caps (v1.13 C2; also accepted by `submit_many`, `submit_batch` entries, `submit_chain` and `create_pending_task`; exceeding fails with `BUDGET_EXCEEDED` without retries) |
 | `neotask.remaining_budget()`                                 | Read-only budget snapshot inside a handler (v1.13 C2; async / thread; returns `None` without a budget cap or outside execution context) |
-| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; optional `budget` when a cap is configured and optional `evaluation` when evaluated, v1.14) |
+| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; optional `budget` when a cap is configured, optional `evaluation` when evaluated (v1.14), and optional `agent` when identity metadata is set (v1.14 P2)) |
 | `pool.update_priority(task_id, priority)`                    | v1.11 change a `PENDING` task's user priority (0–3; best-effort queue reorder) |
-| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / session (v1.14) / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
+| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / session (v1.14) / agent identity (v1.14 P2) / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | Await many tasks with one shared deadline; results follow input order (`None` for missing), timeout raises `WaitAllTimeoutError` |
 | `pool.iter_results_async(task_ids, timeout=None)`            | Async generator yielding result views in completion order; timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`) without cancelling tasks (v1.13) |
@@ -745,7 +746,7 @@ A few behaviors are easy to trip over, so they are documented explicitly:
 - **`get_result` vs `wait_for_result`**: `wait_for_result(task_id)` returns the
   executor's raw value, while `get_result(task_id)` returns a metadata wrapper
   dict `{task_id, status, result, error, error_info, failure_reason, task_type,
-  batch_id, session_id, evaluation, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
+  batch_id, session_id, agent_id, agent_version, evaluation, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
   queue_wait_ms, duration_ms, created_at, completed_at}` — the real payload is
   under `result`. `error_info` carries the v1.7 structured error
   (`{code, exception_type, retryable, traceback}`) for failed tasks.
@@ -860,6 +861,18 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   column automatically; omitting `session_id` keeps v1.13 digest and API behavior.
   Align Blackboard scopes with `scope=f"session:{session_id}"` when tasks in one
   session share context.
+- **Agent identity metadata (v1.14 P2)**: pass optional `agent_id` (≤ 256 chars) /
+  `agent_version` (≤ 128 chars) to `submit[_async]`, `submit_many`, `submit_batch`,
+  `submit_chain`, `create_pending_task` and scheduler entry points; either field may be
+  provided independently, defaulting to `""` for legacy/unset tasks. Invalid types or
+  overlong values raise `InvalidTaskFieldError` and persist nothing. Both fields appear in
+  task JSON and result views; `list_tasks(agent_id=..., agent_version=...)` and
+  `TaskQuery(agent_id=..., agent_version=...)` filter by exact equality (`""` matches
+  unset tasks), and `explain_task` includes an optional `agent` section when set. Old
+  SQLite databases add columns/indexes automatically; Redis indexes `agent` /
+  `agent_version` dimensions. Omitting both keeps the existing idempotency digest.
+  Shared Contracts `agent` objects map into these fields; core performs no semver
+  enforcement, capability matching or scheduling routing.
 - **SQLite group commit (v1.14, opt-in, default off)**: set
   `sqlite_group_commit=True` on `StorageConfig.sqlite(...)`, `TaskPoolConfig`,
   `SchedulerConfig`, or `EngineConfig` to merge concurrent `run_transaction` calls on the same SQLite

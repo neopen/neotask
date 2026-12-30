@@ -103,6 +103,11 @@ def build_task_explanation(
         result["budget"] = budget
     if task.evaluation:
         result["evaluation"] = dict(task.evaluation)
+    if task.agent_id or task.agent_version:
+        result["agent"] = {
+            "agent_id": task.agent_id or None,
+            "agent_version": task.agent_version or None,
+        }
     return result
 
 

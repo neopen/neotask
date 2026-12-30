@@ -22,6 +22,8 @@ from neotask.models.retry import RetryPolicy
 TASK_TYPE_MAX_LENGTH = 64
 BATCH_ID_MAX_LENGTH = 128
 SESSION_ID_MAX_LENGTH = 128
+AGENT_ID_MAX_LENGTH = 256
+AGENT_VERSION_MAX_LENGTH = 128
 TAG_MAX_LENGTH = 64
 TAGS_MAX_COUNT = 16
 METADATA_MAX_BYTES = 16 * 1024
@@ -251,6 +253,8 @@ def normalize_submission_fields(
     task_type: Optional[str] = None,
     batch_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    agent_version: Optional[str] = None,
     tags: Optional[Iterable[str]] = None,
     metadata: Optional[Mapping[str, Any]] = None,
     max_retries: Optional[int] = None,
@@ -295,6 +299,10 @@ def normalize_submission_fields(
         "task_type": _normalize_text("task_type", task_type, TASK_TYPE_MAX_LENGTH),
         "batch_id": _normalize_text("batch_id", batch_id, BATCH_ID_MAX_LENGTH),
         "session_id": _normalize_text("session_id", session_id, SESSION_ID_MAX_LENGTH),
+        "agent_id": _normalize_text("agent_id", agent_id, AGENT_ID_MAX_LENGTH),
+        "agent_version": _normalize_text(
+            "agent_version", agent_version, AGENT_VERSION_MAX_LENGTH
+        ),
         "tags": normalize_tags(tags),
         "metadata": normalize_metadata(metadata),
         "max_retries": normalized_retries,
@@ -309,6 +317,7 @@ def normalize_submission_fields(
 
 BATCH_ENTRY_FIELDS = frozenset({
     "data", "priority", "ttl", "task_type", "batch_id", "session_id",
+    "agent_id", "agent_version",
     "tags", "metadata",
     "max_retries", "retry_delay", "retry_policy", "executor_options",
     "max_cost", "max_tokens",

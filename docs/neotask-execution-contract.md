@@ -35,6 +35,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - 幂等提交记录与参数摘要语义（第 4.1 节，v1.7）
 - 任务查询、批量清理与并行等待（第 7.1 / 7.2 节，v1.7）
 - Session 维度：可选 `session_id`、按 session 列出任务与成本聚合（第 6 / 7 / 7.2 / 11 节，v1.14）
+- 智能体身份元数据：可选 `agent_id` / `agent_version`、按身份查询（第 6 / 7 / 7.2 节，v1.14 P2）
 - Evals 写读链路：可选 `evaluation` 字段、评估上报/汇总、`task.evaluation_reported` 事件与 `explain_task` 展示（第 6 / 7 / 8 / 11 节，v1.14）
 - 首个完成等待 `wait_any`（第 7.5 节，v1.12）
 - 流式结果回收 `iter_results_async` / `as_completed`（第 7.6 节，v1.13 C1）
@@ -65,6 +66,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
 - v1.7 新增字段（`task_type` / `batch_id` / `tags` / `metadata` / `error_info` 与逐任务执行策略覆盖）全部可选，缺省时旧任务行为不变；消费方忽略未知字段即可，`schema_version` 保持 `1`。其中 `tags` 为字符串数组、`metadata` 与 `error_info` 为**已解析对象**，与上一组字符串字段的差异同时存在。
 - v1.14 新增可选字段 `session_id`（≤ 128 字符，缺省或旧任务为 `""`）；不传时查询/提交/成本聚合行为与旧版本一致，`schema_version` 保持 `1`。
 - v1.14 新增可选字段 `evaluation`（评估结果对象，缺省或旧任务为 `null`）；未上报评估时结果视图、事件与调度行为与旧版本一致，`schema_version` 保持 `1`。
+- v1.14 P2 新增可选字段 `agent_id`（≤ 256 字符）与 `agent_version`（≤ 128 字符），缺省或旧任务为 `""`；仅作身份记录与查询维度，不参与能力匹配或调度，`schema_version` 保持 `1`。
 
 ---
 
@@ -96,6 +98,7 @@ NeoTask 不实现 DAG 拆解、状态推进与下发策略；这些逻辑固定�
   1.10 及以前保持一致，升级后旧幂等记录仍可命中。`retry_backoff`（非空）与
   `retry_max_delay`（非 `null`）同样仅在非默认值时进入摘要，默认 linear 摘要不变。
   v1.14 起 `session_id` 仅在非空时进入摘要；未设置或为空串时摘要与旧版本一致。
+  v1.14 P2 起 `agent_id` / `agent_version` 同样仅在非空时进入摘要。
   摘要带版本前缀，未来调整算法时以 `v2:` 区分，不与旧摘要静默互通。
 - 同键同摘要：不创建任务、不产生事件、不重新执行，直接返回原 `task_id`。原任务可能
   已结束或已被清理，调用方用 `get_task()` 判断当前状态；原任务执行失败不影响该语义。
@@ -183,6 +186,8 @@ failed  → pending   （手动重试）
 | `task_type` | string | 业务类型（v1.7），未设置或旧任务为 `""`；可索引 |
 | `batch_id` | string | 批次 ID（v1.7），未设置为 `""`；可索引 |
 | `session_id` | string | 会话 ID（v1.14），未设置或旧任务为 `""`；可索引。建议与 Blackboard 的 `scope=f"session:{session_id}"` 约定对齐 |
+| `agent_id` | string | 智能体稳定标识（v1.14 P2），未设置或旧任务为 `""`；可索引 |
+| `agent_version` | string | 智能体版本（v1.14 P2），未设置或旧任务为 `""`；可索引，与 Shared Contracts `agent.agent_version` 对齐 |
 | `evaluation` | object \| null | 评估结果（v1.14），未评估或旧任务为 `null`；已解析对象 `{score, labels, evaluator}`，不参与调度 |
 | `tags` | array[string] | 业务标签（v1.7），未设置为 `[]`；语义为集合，顺序不作为语义 |
 | `metadata` | object | 任意 JSON 元数据（v1.7），默认 `{}`；已解析对象，非 JSON 字符串 |
@@ -206,7 +211,8 @@ failed  → pending   （手动重试）
 `cost_tracking` 解析后字段：`{tokens_in, tokens_out, api_calls, currency}`（`currency` 可缺省）。
 
 v1.7 字段校验（提交时执行，超限抛 `InvalidTaskFieldError`，任务不入库）：
-`task_type` ≤ 64 字符，`batch_id` ≤ 128 字符，`session_id`（v1.14）≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
+`task_type` ≤ 64 字符，`batch_id` ≤ 128 字符，`session_id`（v1.14）≤ 128 字符，
+`agent_id`（v1.14 P2）≤ 256 字符，`agent_version`（v1.14 P2）≤ 128 字符；`tags` ≤ 16 个且单个 ≤ 64 字符，
 重复项去重；`metadata` 序列化后 ≤ 16 KiB，键为 ≤ 64 字符的字符串；`executor_options`
 序列化后 ≤ 64 KiB。字段可缺省，缺省取上表默认值；旧 SQLite 库启动时自动补列，
 旧任务按默认值读取。
@@ -248,6 +254,19 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 会话；未传时行为与 v1.13 一致。旧 SQLite 库启动时自动补列并建 `idx_tasks_session`
 索引，旧任务按 `""` 读取；Memory / Redis 无需迁移。
 
+v1.14 P2 智能体身份字段：`agent_id`（≤ 256 字符）与 `agent_version`（≤ 128 字符）均为
+可选字符串，可独立提供；缺省为空串 `""`（表示未归属或未知），旧任务按 `""` 读取。
+非法类型或超长抛 `InvalidTaskFieldError`（对应 `field`），任务不入库；核心只做类型与
+长度校验，不强制语义化版本，也不据此做能力匹配或调度路由。`submit` / `submit_many` /
+`submit_batch` / `submit_chain` / `create_pending_task` 与 `TaskScheduler` 对应入口均接受；
+`submit_batch` 结构化条目与 `submit_chain` 步骤可覆盖默认值。`TaskQuery(agent_id=...,
+agent_version=...)` 为等值过滤（`""` 匹配未设置任务），`list_tasks(agent_id=...,
+agent_version=...)` 复用同一过滤；未传时行为与旧版本一致。`explain_task` 在任一字段非空时
+附加可选 `agent` 段 `{agent_id, agent_version}`（缺失字段为 `null`）。Shared Contracts 适配器
+会把契约 `agent` 对象写入这两个字段，并在 `agent_result` 缺少显式参数时回退读取。旧 SQLite
+库启动时自动补列并建 `idx_tasks_agent` / `idx_tasks_agent_version` 索引；Redis 为
+`agent` / `agent_version` 维护查询索引维度。
+
 内部字段 `lock_fence`（v1.7.1）用于多节点锁丢失后拒绝过期执行者：`start_task` 把当前
 锁的 token 写入任务，`complete_task` / `fail_task` / `prepare_retry` 的 CAS 同时校验
 该值，不匹配时丢弃写入并记录 `stale_fence`。锁丢失（`lock_lost` /
@@ -282,6 +301,8 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 | `task_type` | string | 业务类型（v1.7），未设置为 `""` |
 | `batch_id` | string | 批次 ID（v1.7），未设置为 `""` |
 | `session_id` | string | 会话 ID（v1.14），未设置为 `""` |
+| `agent_id` | string | 智能体稳定标识（v1.14 P2），未设置为 `""` |
+| `agent_version` | string | 智能体版本（v1.14 P2），未设置为 `""` |
 | `evaluation` | object \| null | 评估结果（v1.14），仅在已上报时非 `null`；`{score, labels, evaluator}` |
 | `tags` | array[string] | 业务标签（v1.7），无标签为 `[]` |
 | `metadata` | object | 任意 JSON 元数据（v1.7），无元数据为 `{}` |
@@ -321,15 +342,18 @@ batch / 链默认值，原始批量条目继承 batch 默认值。`TaskQuery(ses
 | `task_type` | string \| null | 等值 |
 | `batch_id` | string \| null | 等值 |
 | `session_id` | string \| null | 等值（v1.14） |
+| `agent_id` | string \| null | 等值（v1.14 P2） |
+| `agent_version` | string \| null | 等值（v1.14 P2） |
 | `tags` | array[string] \| null | 同时包含全部标签（AND；单标签即包含） |
 | `status` | array[string] \| null | 状态 IN |
 | `task_group` | string \| null | 等值 |
 | `metadata` | object \| null | 仅限白名单键的等值匹配 |
 
 - 所有非空条件按 AND 组合；无条件的查询等价于按稳定顺序列出任务。
-- `list_tasks[_async](status=None, limit=100, offset=0, *, session_id=None)`（v1.14 起）
-  支持可选 `session_id`，按会话列出任务；排序、分页与 `query_tasks(TaskQuery(session_id=...))`
-  一致，不传时行为与旧版本相同。
+- `list_tasks[_async](status=None, limit=100, offset=0, *, session_id=None, agent_id=None,
+  agent_version=None)`（v1.14 起支持 `session_id`，v1.14 P2 起支持 `agent_id` / `agent_version`）
+  支持可选过滤，按会话或智能体身份列出任务；排序、分页与等效 `TaskQuery` 一致，不传时行为
+  与旧版本相同。
 - 排序固定为 `created_at DESC, task_id ASC`（v1.4 稳定顺序契约），分页可复现。
 - `limit` 取值 1–1000（默认 100），`offset` ≥ 0；`query_tasks` 返回任务 JSON 列表
   （第 6 节），`count_tasks` 忽略分页返回匹配总数。
@@ -974,7 +998,7 @@ terminal commit → outbox → publish → target ack → mark acked
 | `PARENT_NOT_SUCCESS` | 提交时父任务已失败/取消（v1.11） | `ParentTaskNotSuccessError` |
 | `IDEMPOTENCY_CONFLICT` | 同幂等键、不同提交参数 | `IdempotencyConflictError` |
 | `IDEMPOTENCY_KEY_INVALID` | 幂等键为空或超过 255 字符 | `InvalidTaskFieldError` |
-| `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `session_id` / `evaluation` / `tags` / `metadata` / `max_cost` / `max_tokens` 非法或超限 | `InvalidTaskFieldError` |
+| `INVALID_TASK_FIELD` | `task_type` / `batch_id` / `session_id` / `agent_id` / `agent_version` / `evaluation` / `tags` / `metadata` / `max_cost` / `max_tokens` 非法或超限 | `InvalidTaskFieldError` |
 | `INVALID_PRIORITY` | 公开入口收到 `0..3` 以外的优先级（含系统保留带） | `InvalidPriorityError`（v1.9） |
 | `QUERY_FIELD_UNSUPPORTED` | 查询未登记索引的 metadata 键 | `UnsupportedQueryError` |
 | `WAIT_ALL_TIMEOUT` | `wait_all` 超过共享截止时间 | `WaitAllTimeoutError` |

@@ -38,6 +38,8 @@ _NEW_COLUMNS = {
     "max_cost", "max_tokens",
     # v1.14
     "session_id", "evaluation",
+    # v1.14 P2
+    "agent_id", "agent_version",
 }
 
 

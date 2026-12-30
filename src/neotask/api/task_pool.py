@@ -1203,6 +1203,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1225,7 +1227,8 @@ class TaskPool:
         v1.7 新增 ``task_type`` / ``batch_id`` / ``tags`` / ``metadata``
         （结构化字段）、``max_retries`` / ``retry_delay``（单任务重试覆盖）
         与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）；v1.14 新增
-        ``session_id``（按会话查询与成本聚合）。
+        ``session_id``（按会话查询与成本聚合）与 ``agent_id`` /
+        ``agent_version``（智能体身份元数据，可按字段查询）。
         v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
         v1.11 新增 ``parent_trigger`` / ``depends_on``：``depends_on=parent_id``
         等价于 ``parent_task_id=parent_id, parent_trigger="success"``，
@@ -1247,6 +1250,8 @@ class TaskPool:
                 task_type=task_type,
                 batch_id=batch_id,
                 session_id=session_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
                 tags=tags,
                 metadata=metadata,
                 max_retries=max_retries,
@@ -1280,6 +1285,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1310,6 +1317,8 @@ class TaskPool:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -1339,6 +1348,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1361,6 +1372,7 @@ class TaskPool:
                 tasks, priority, ttl, group,
                 max_cost=max_cost, max_tokens=max_tokens,
                 session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
             )
         )
 
@@ -1374,6 +1386,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1383,12 +1397,14 @@ class TaskPool:
             tasks, priority, ttl, group,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     _CHAIN_STEP_FIELDS = (
         "data", "priority", "ttl", "max_retries", "retry_delay",
         "retry_policy", "tags", "metadata", "executor_options",
         "max_cost", "max_tokens", "session_id",
+        "agent_id", "agent_version",
     )
 
     def submit_chain(
@@ -1404,6 +1420,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（同步）
 
@@ -1426,6 +1444,8 @@ class TaskPool:
                 max_cost=max_cost,
                 max_tokens=max_tokens,
                 session_id=session_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
             )
         )
 
@@ -1442,6 +1462,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（异步）；参数语义同 :meth:`submit_chain`。"""
         resolved_group = resolve_group_alias(group, rate_limit_key)
@@ -1502,6 +1524,8 @@ class TaskPool:
                 "max_cost": step.get("max_cost", max_cost),
                 "max_tokens": step.get("max_tokens", max_tokens),
                 "session_id": step.get("session_id", session_id),
+                "agent_id": step.get("agent_id", agent_id),
+                "agent_version": step.get("agent_version", agent_version),
                 "group": resolved_group,
             }
             if previous is not None:
@@ -1546,6 +1570,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1570,6 +1596,7 @@ class TaskPool:
             self.create_pending_task_async(
                 data, task_id, priority, ttl, resume_from_checkpoint, group,
                 task_type=task_type, batch_id=batch_id, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
                 tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
@@ -1593,6 +1620,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1621,6 +1650,8 @@ class TaskPool:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -1723,6 +1754,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（同步）
 
@@ -1740,6 +1773,7 @@ class TaskPool:
                 partial_on_error=partial_on_error, group=group,
                 max_cost=max_cost, max_tokens=max_tokens,
                 session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
             )
         )
 
@@ -1754,6 +1788,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（异步，默认全有或全无）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1764,6 +1800,7 @@ class TaskPool:
             partial_on_error=partial_on_error, group=group,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     # ========== 任务等待 API ==========
@@ -2246,18 +2283,24 @@ class TaskPool:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（同步）
 
         ``status`` 可传 ``TaskStatus`` 或小写状态名；不传时按状态轮询取样。
-        ``session_id``（v1.14）非空时仅返回该会话任务。
+        ``session_id``（v1.14）非空时仅返回该会话任务；``agent_id`` /
+        ``agent_version`` 非空时按智能体身份过滤。
         ``waiting`` 任务可借此查询（例如 Web UI 展示等待中的任务）。
 
         Raises:
             ValueError: ``status`` 不是合法状态名
         """
         return self._run_coroutine(
-            self.list_tasks_async(status, limit, offset, session_id=session_id)
+            self.list_tasks_async(
+                status, limit, offset, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
+            )
         )
 
     async def list_tasks_async(
@@ -2267,6 +2310,8 @@ class TaskPool:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（异步）
 
@@ -2277,11 +2322,13 @@ class TaskPool:
             status = TaskStatus(status)
         if limit <= 0:
             return []
-        if session_id is None:
+        if session_id is None and agent_id is None and agent_version is None:
             tasks = await self._lifecycle.list_tasks(status, limit, offset)
         else:
             query = TaskQuery(
                 session_id=session_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
                 status=[status] if status is not None else None,
             )
             tasks = await self._lifecycle.query_tasks(

@@ -604,6 +604,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -628,6 +630,8 @@ class TaskScheduler:
             task_type: 业务类型（v1.7）
             batch_id: 业务批次 ID（v1.7）
             session_id: 会话 ID（v1.14）
+            agent_id: 智能体 ID（v1.14 P2）
+            agent_version: 智能体版本（v1.14 P2）
             tags: 业务标签（v1.7）
             metadata: 业务元数据（v1.7）
             max_retries: 单任务重试次数覆盖（v1.7）
@@ -648,6 +652,7 @@ class TaskScheduler:
             return self._run_async(self._submit_delayed_via_time_wheel(
                 data, delay_seconds, task_id, priority, ttl, group,
                 task_type=task_type, batch_id=batch_id, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
                 tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
@@ -663,6 +668,7 @@ class TaskScheduler:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -684,6 +690,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -707,6 +715,7 @@ class TaskScheduler:
             return await self._submit_delayed_via_time_wheel(
                 data, delay_seconds, task_id, priority, ttl, group,
                 task_type=task_type, batch_id=batch_id, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
                 tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
@@ -722,6 +731,7 @@ class TaskScheduler:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -743,6 +753,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -774,6 +786,7 @@ class TaskScheduler:
             data, delay_seconds, task_id, priority, ttl, group,
             rate_limit_key=rate_limit_key,
             task_type=task_type, batch_id=batch_id, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
@@ -793,6 +806,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -811,6 +826,7 @@ class TaskScheduler:
             data, delay_seconds, task_id, priority, ttl, group,
             rate_limit_key=rate_limit_key,
             task_type=task_type, batch_id=batch_id, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
@@ -830,6 +846,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -846,6 +864,7 @@ class TaskScheduler:
         created_id = await self._pool.create_pending_task_async(
             data, task_id, priority, ttl, group=group,
             task_type=task_type, batch_id=batch_id, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay,
@@ -1195,6 +1214,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> str:
         """提交即时任务
 
@@ -1227,6 +1248,7 @@ class TaskScheduler:
             retry_policy=retry_policy,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def submit_async(
@@ -1246,6 +1268,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> str:
         """提交即时任务（异步版本）"""
         return await self._pool.submit_async(
@@ -1257,6 +1281,7 @@ class TaskScheduler:
             retry_policy=retry_policy,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def submit_chain(
@@ -1272,6 +1297,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（同步）；语义见 :meth:`TaskPool.submit_chain`。"""
         return self._pool.submit_chain(
@@ -1285,6 +1312,7 @@ class TaskScheduler:
             max_cost=max_cost,
             max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def submit_chain_async(
@@ -1300,6 +1328,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（异步）；语义见 :meth:`TaskPool.submit_chain`。"""
         return await self._pool.submit_chain_async(
@@ -1313,6 +1343,7 @@ class TaskScheduler:
             max_cost=max_cost,
             max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def submit_many(
@@ -1325,6 +1356,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1337,6 +1370,7 @@ class TaskScheduler:
             tasks, priority, ttl, group, rate_limit_key,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def submit_many_async(
@@ -1349,12 +1383,15 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步版本）"""
         return await self._pool.submit_many_async(
             tasks, priority, ttl, group, rate_limit_key,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def wait_for_result(self, task_id: str, timeout: float = 300) -> Any:
@@ -1635,6 +1672,8 @@ class TaskScheduler:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（同步）
 
@@ -1642,7 +1681,8 @@ class TaskScheduler:
             ValueError: ``status`` 不是合法状态名
         """
         return self._pool.list_tasks(
-            status, limit, offset, session_id=session_id
+            status, limit, offset, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def list_tasks_async(
@@ -1652,6 +1692,8 @@ class TaskScheduler:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（异步）
 
@@ -1659,7 +1701,8 @@ class TaskScheduler:
             ValueError: ``status`` 不是合法状态名
         """
         return await self._pool.list_tasks_async(
-            status, limit, offset, session_id=session_id
+            status, limit, offset, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def cancel(self, task_id: str) -> bool:

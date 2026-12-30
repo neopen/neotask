@@ -114,6 +114,8 @@ class TaskDispatcher:
         task_type: Optional[str] = None,
         batch_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
         tags: Optional[Iterable[str]] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         max_retries: Optional[int] = None,
@@ -143,6 +145,8 @@ class TaskDispatcher:
             task_type: 业务类型（v1.7，≤64 字符）
             batch_id: 业务批次 ID（v1.7，≤128 字符）
             session_id: 会话 ID（v1.14，≤128 字符）
+            agent_id: 智能体 ID（v1.14 P2，≤256 字符）
+            agent_version: 智能体版本（v1.14 P2，≤128 字符）
             tags: 业务标签（v1.7，≤16 个，每个 ≤64 字符，自动去重）
             metadata: 业务元数据（v1.7，JSON 对象，序列化 ≤16 KiB）
             max_retries: 单任务重试次数覆盖（v1.7）
@@ -166,6 +170,8 @@ class TaskDispatcher:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -364,6 +370,8 @@ class TaskDispatcher:
             task_type=fields["task_type"],
             batch_id=fields["batch_id"],
             session_id=fields["session_id"],
+            agent_id=fields["agent_id"],
+            agent_version=fields["agent_version"],
             tags=fields["tags"],
             metadata=fields["metadata"],
             max_retries=fields["max_retries"],
@@ -479,6 +487,8 @@ class TaskDispatcher:
                 task_type=task.task_type,
                 batch_id=task.batch_id,
                 session_id=task.session_id,
+                agent_id=task.agent_id,
+                agent_version=task.agent_version,
                 tags=list(task.tags or []),
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
@@ -507,6 +517,8 @@ class TaskDispatcher:
                 task_type=task.task_type,
                 batch_id=task.batch_id,
                 session_id=task.session_id,
+                agent_id=task.agent_id,
+                agent_version=task.agent_version,
                 tags=list(task.tags or []),
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
@@ -560,6 +572,8 @@ class TaskDispatcher:
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发任务（默认全有或全无）
 
@@ -577,7 +591,8 @@ class TaskDispatcher:
         return await self.dispatch_batch_atomic(
             tasks, priority=priority, partial_on_error=partial_on_error,
             group=group, max_cost=max_cost, max_tokens=max_tokens,
-            session_id=session_id,
+            session_id=session_id, agent_id=agent_id,
+            agent_version=agent_version,
         )
 
     def _normalize_batch_specs(
@@ -589,10 +604,13 @@ class TaskDispatcher:
             max_cost: Optional[float],
             max_tokens: Optional[int],
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """把批量条目归一化为构造参数；兼容原始 task.data 与结构化条目。"""
         batch_fields = normalize_submission_fields(
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             max_cost=max_cost, max_tokens=max_tokens,
         )
         specs: List[Dict[str, Any]] = []
@@ -612,6 +630,8 @@ class TaskDispatcher:
                 task_type=entry.get("task_type"),
                 batch_id=entry.get("batch_id"),
                 session_id=entry.get("session_id", session_id),
+                agent_id=entry.get("agent_id", agent_id),
+                agent_version=entry.get("agent_version", agent_version),
                 tags=entry.get("tags"),
                 metadata=entry.get("metadata"),
                 max_retries=entry.get("max_retries"),
@@ -641,6 +661,8 @@ class TaskDispatcher:
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发即时任务，默认整批原子提交。
 
@@ -657,7 +679,8 @@ class TaskDispatcher:
         specs = self._normalize_batch_specs(
             items, priority=priority_enum, ttl=ttl,
             max_cost=max_cost, max_tokens=max_tokens,
-            session_id=session_id,
+            session_id=session_id, agent_id=agent_id,
+            agent_version=agent_version,
         )
         reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
 
@@ -805,6 +828,8 @@ class TaskDispatcher:
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量分发即时任务。
 
@@ -832,7 +857,8 @@ class TaskDispatcher:
         result = await self.dispatch_batch_atomic(
             items, priority=priority, ttl=ttl, partial_on_error=True,
             group=group, max_cost=max_cost, max_tokens=max_tokens,
-            session_id=session_id,
+            session_id=session_id, agent_id=agent_id,
+            agent_version=agent_version,
         )
         assert isinstance(result, BatchSubmitResult)
         return result.succeeded

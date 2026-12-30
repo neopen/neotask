@@ -739,6 +739,8 @@ __THEME_CSS__
                 detailItem('阶段进度', task.progress_step && task.progress_total_steps
                     ? `${task.progress_step}/${task.progress_total_steps} · ${percent(Number(task.progress) || 0)}` : null),
                 detailItem('节点', task.node_id),
+                detailItem('智能体 ID', task.agent_id),
+                detailItem('智能体版本', task.agent_version),
                 detailItem('自动重试次数', task.retry_count),
                 detailItem('Checkpoint 版本', task.checkpoint_version),
                 detailItem('父任务', task.parent_task_id ? detailButton(task.parent_task_id, 'detail-link') : null),

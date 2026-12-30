@@ -582,6 +582,8 @@ class TaskEngine:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -637,6 +639,8 @@ class TaskEngine:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -859,11 +863,14 @@ class TaskEngine:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交任务（条目可带 max_cost / max_tokens 结构化字段）"""
         self._check_group(group)
         normalize_submission_fields(
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             max_cost=max_cost, max_tokens=max_tokens
         )
         task_ids = []
@@ -882,12 +889,17 @@ class TaskEngine:
                     kwargs["max_tokens"] = max_tokens
                 if "session_id" not in kwargs:
                     kwargs["session_id"] = session_id
+                if "agent_id" not in kwargs:
+                    kwargs["agent_id"] = agent_id
+                if "agent_version" not in kwargs:
+                    kwargs["agent_version"] = agent_version
                 task_id = await self.submit(data, group=group, **kwargs)
             else:
                 task_id = await self.submit(
                     data, priority=priority, group=group,
                     max_cost=max_cost, max_tokens=max_tokens,
                     session_id=session_id,
+                    agent_id=agent_id, agent_version=agent_version,
                 )
             task_ids.append(task_id)
         return task_ids

@@ -53,6 +53,8 @@ def build_submit_payload(
     batch_id: Optional[str],
     tags: Optional[Any],
     session_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    agent_version: Optional[str] = None,
     metadata: Optional[Mapping[str, Any]],
     max_retries: Optional[int],
     retry_delay: Optional[float],
@@ -101,6 +103,10 @@ def build_submit_payload(
         payload["max_tokens"] = int(max_tokens)
     if session_id:
         payload["session_id"] = session_id
+    if agent_id:
+        payload["agent_id"] = agent_id
+    if agent_version:
+        payload["agent_version"] = agent_version
     return payload
 
 

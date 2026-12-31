@@ -6,6 +6,43 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.15.0](https://github.com/neopen/neotask/compare/v1.14.0...v1.15.0) (2026-12-31)
+
+
+### Features (新功能)
+
+* **budget:** 支持链级、父子与 Session 预算作用域继承 ([f9c3071](https://github.com/neopen/neotask/commit/f9c30713959be897ed539931cc7a8e9231856b3d))
+* **contracts:** 嵌入式提交支持透传任务预算 ([5d3ca86](https://github.com/neopen/neotask/commit/5d3ca869b3edd676c70c7f365a198a9b330a4507))
+* **contrib:** 新增 MCP 工具适配与向量记忆 extras ([bd56648](https://github.com/neopen/neotask/commit/bd566480f66a7239d7490f5e99b7396eb5b99bfb))
+* **engine:** 支持异步上下文管理并更新 FastAPI lifespan 示例 ([28920f2](https://github.com/neopen/neotask/commit/28920f21cd27d2699a42f0dd77dad72dfe971223))
+* **hitl:** 等待信号支持等待原因与处理提示 ([83e5ba9](https://github.com/neopen/neotask/commit/83e5ba9f46aa8bbecc99df8caf1ce7f568f04eee))
+* **identity:** 任务支持智能体身份元数据 ([72342f0](https://github.com/neopen/neotask/commit/72342f0208bc4cc8f10a29308e86435acec9a4c5))
+
+
+### Bug Fixes (问题修复)
+
+* **budget:** 作用域成本写入与汇总原子化防并发过度击杀 ([d241bc8](https://github.com/neopen/neotask/commit/d241bc8030c1cef765910d22bd51b01445843c9b))
+* **budget:** 超长 session_id 作用域使用摘要避免超限 ([72dfa88](https://github.com/neopen/neotask/commit/72dfa88b6906e303ec880bacda74cca34acd2d1b))
+* **budget:** 预算作用域清理归档台账与保留前缀边界 ([a7efd95](https://github.com/neopen/neotask/commit/a7efd951e313f59aaa1af573e3099987f3e54c99))
+* **budget:** 预算超限任务的完成写入降级为调试日志 ([d0d4872](https://github.com/neopen/neotask/commit/d0d487244acf6700a7b5ae259c5f0ed3fadd6922))
+* **chain:** 链级预算幂等并发提交复用同一作用域 ([dd21b5a](https://github.com/neopen/neotask/commit/dd21b5a1def6d177a2815f10c3ecee1e77c7a9ff))
+* **ci:** 契约站点不可用时回退到 GitHub Release 归档 ([4141b98](https://github.com/neopen/neotask/commit/4141b98a9169f21d35457d35ce76c84b3bed3ec6))
+* **cli:** 只读命令拒绝不存在的 SQLite 路径且不新建空库 ([1799d40](https://github.com/neopen/neotask/commit/1799d40f590d01c9f1bc12084a69ad37d2115268))
+* **config:** session_budgets 拒绝非映射配置 ([e2df837](https://github.com/neopen/neotask/commit/e2df83726e2eda65e490c1844b1a83c0be749fb0))
+* **cost:** 成本金额保留 4 位小数并拒绝非法上报 ([3264f5e](https://github.com/neopen/neotask/commit/3264f5ecac077ae1d3ecb98645f4eded73998a98))
+* **events:** 外部循环注册持久化事件消费者归属任务池循环 ([7d085d0](https://github.com/neopen/neotask/commit/7d085d0940fd0666972798cad5d59c756d8cc220))
+* **hitl:** 支持同名信号连续等待并重放历史 ([cb886c1](https://github.com/neopen/neotask/commit/cb886c1345ca1728842481ce68800d672c165019))
+* **logging:** 消除单机回收告警、预算失败矛盾日志与停机摘要误导 ([5c4a213](https://github.com/neopen/neotask/commit/5c4a2130a4d55e7e32a0e3184496621abeb6e43d))
+* **periodic:** 周期统计实时刷新并去除重复停机告警 ([f81d0fc](https://github.com/neopen/neotask/commit/f81d0fc6cb77c35c7cad4b0ab880556389c35d0c))
+* **shutdown:** 修正未入队 pending 误报并给出任务 ID 处理提示 ([0d3fb7b](https://github.com/neopen/neotask/commit/0d3fb7b314c3158229dc91623e7d55b2e3bb0080))
+* **sqlite:** 修复建连 PRAGMA 竞态并加固专用 I/O loop ([cf389f4](https://github.com/neopen/neotask/commit/cf389f4c99ea4d6b972223351715feac70b111ba))
+* **stream:** 同步流关闭改为在事件循环直接 aclose ([f544771](https://github.com/neopen/neotask/commit/f54477174af55b36569d94462b2b500623971e7c))
+* **submit:** 统一校验任务 data 为 JSON 对象且 ttl 为正整数 ([c146994](https://github.com/neopen/neotask/commit/c146994f0631415aaa4bf6077846f94c3905a03f))
+* **vector:** PG 向量存储首次读写惰性建表 ([9dd9ed3](https://github.com/neopen/neotask/commit/9dd9ed3bb0d19c85f6990bb701e607ff67aee2f7))
+* **wait:** wait_for_result 失败与取消抛出结构化异常 ([f41e6b0](https://github.com/neopen/neotask/commit/f41e6b0f33affe8878376b25e7c2f917ed1a0f2b))
+* **webui:** 拒绝写请求前读完请求体避免 401 连接重置 ([3d35854](https://github.com/neopen/neotask/commit/3d35854992988f9829ca257b8cebe1074eb7eb67))
+* **worker:** 预算类业务失败映射为 BUDGET_EXCEEDED ([1f571a1](https://github.com/neopen/neotask/commit/1f571a1d536561bfcef24c4b28adae7c9791dedc))
+
 ## [1.14.0](https://github.com/neopen/neotask/compare/v1.13.0...v1.14.0) (2026-12-27)
 
 

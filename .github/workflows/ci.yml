@@ -13,6 +13,7 @@ permissions:
 env:
   CONTRACTS_VERSION: "0.4.0"
   CONTRACTS_BASE_URL: "https://contracts.helpenx.com"
+  CONTRACTS_ARCHIVE_SHA256: "d55b6936eaf104981e920c9c5f55f578e471ebbab1ea62ce432bccfb1bbc2906"
 
 jobs:
   ci-checks:
@@ -52,9 +53,18 @@ jobs:
 
       - name: Fetch Shared Contracts
         run: |
-          python scripts/sync_contracts_bundle.py \
+          if ! python scripts/sync_contracts_bundle.py \
             --version "${CONTRACTS_VERSION}" \
-            --base-url "${CONTRACTS_BASE_URL}"
+            --base-url "${CONTRACTS_BASE_URL}"; then
+            echo "::warning::versioned contracts site unavailable; falling back to GitHub Release archive"
+            archive="/tmp/helpenx-community-contracts-${CONTRACTS_VERSION}.zip"
+            curl -fsSL -o "${archive}" \
+              "https://github.com/neotems/helpenx-community-contracts/releases/download/v${CONTRACTS_VERSION}/helpenx-community-contracts-${CONTRACTS_VERSION}.zip"
+            echo "${CONTRACTS_ARCHIVE_SHA256}  ${archive}" | sha256sum -c -
+            python scripts/sync_contracts_bundle.py \
+              --version "${CONTRACTS_VERSION}" \
+              --archive "${archive}"
+          fi
 
       - name: Install dependencies
         run: |

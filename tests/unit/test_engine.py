@@ -17,6 +17,7 @@ import time
 import pytest
 
 from neotask import save_checkpoint
+from neotask.common.exceptions import InvalidPriorityError, InvalidTaskFieldError
 from neotask.core.engine import EngineConfig, TaskEngine
 from neotask.models.config import StorageType
 from neotask.storage.memory import (
@@ -304,3 +305,35 @@ class TestTaskEngineStats:
             await engine.stop()
 
         assert engine.is_running is False
+
+
+class TestTaskEngineBatchValidation:
+    @pytest.mark.parametrize(
+        "bad_second",
+        [
+            {"data": {"a": 2}, "max_cost": 1.0, "max_retries": "x"},
+            {"data": {"a": 2}, "max_cost": 1.0, "priority": 99},
+            {"data": {"a": 2}, "max_cost": 1.0, "ttl": 0},
+            {"data": {"a": 2}, "max_cost": 1.0, "metadata": 123},
+        ],
+    )
+    async def test_submit_batch_rejects_invalid_later_entry_without_partial(
+        self, bad_second
+    ):
+        """后续条目字段非法时，前面条目也不得被创建。"""
+        async def echo(data):
+            return data
+
+        engine = TaskEngine(EngineConfig(executor_func=echo))
+        await engine.start()
+        try:
+            with pytest.raises((InvalidTaskFieldError, InvalidPriorityError)):
+                await engine.submit_batch([
+                    {"data": {"a": 1}, "max_cost": 1.0},
+                    bad_second,
+                ])
+            await asyncio.sleep(0.05)
+            stats = await engine._lifecycle_manager.get_task_stats()
+            assert stats.total == 0
+        finally:
+            await engine.stop()

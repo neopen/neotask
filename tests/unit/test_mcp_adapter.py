@@ -205,6 +205,11 @@ class TestMcpToolExecutor:
             }
             assert session.calls == [("search", {"q": "ai"})]
             assert session.progress_callbacks == 1
+            # task.progress 经 EventBus 异步队列分发，wait_for_result 返回时
+            # 最后一条进度事件可能仍在队列中，轮询等待后再断言
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and len(progress_events) < 2:
+                await asyncio.sleep(0.01)
             assert [(event["progress"], event["message"]) for event in progress_events] == [
                 (0.5, "半程"),
                 (1.0, "完成"),

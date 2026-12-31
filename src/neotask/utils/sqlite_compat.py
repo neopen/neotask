@@ -360,9 +360,9 @@ class LoopBoundSQLiteConnection:
 
         async def _factory(conn: aiosqlite.Connection) -> None:
             async with self._write_lock_on_loop():
-                begin_cursor = await conn.execute("BEGIN IMMEDIATE")
-                await begin_cursor.close()
                 try:
+                    begin_cursor = await conn.execute("BEGIN IMMEDIATE")
+                    await begin_cursor.close()
                     cursor = await conn.executemany(sql, parameters)
                     await cursor.close()
                     await conn.commit()
@@ -394,9 +394,9 @@ class LoopBoundSQLiteConnection:
 
         async def _factory(conn: aiosqlite.Connection) -> None:
             async with self._write_lock_on_loop():
-                begin_cursor = await conn.execute("BEGIN IMMEDIATE")
-                await begin_cursor.close()
                 try:
+                    begin_cursor = await conn.execute("BEGIN IMMEDIATE")
+                    await begin_cursor.close()
                     for sql, parameters in statements:
                         cursor = await conn.execute(sql, parameters)
                         await cursor.close()
@@ -424,9 +424,9 @@ class LoopBoundSQLiteConnection:
 
         async def _factory(conn: aiosqlite.Connection) -> Any:
             async with self._write_lock_on_loop():
-                begin_cursor = await conn.execute("BEGIN IMMEDIATE")
-                await begin_cursor.close()
                 try:
+                    begin_cursor = await conn.execute("BEGIN IMMEDIATE")
+                    await begin_cursor.close()
                     result = await factory(conn)
                     await conn.commit()
                     return result

@@ -1513,6 +1513,7 @@ class TaskPool:
         step_list = list(steps)
         if not step_list:
             return []
+        ttl_default = 3600
         normalized: List[Dict[str, Any]] = []
         for index, step in enumerate(step_list):
             if not isinstance(step, Mapping):
@@ -1532,11 +1533,25 @@ class TaskPool:
                 raise InvalidTaskFieldError(
                     f"steps[{index}].data", "must be a JSON object"
                 )
-            if "ttl" in step:
-                normalize_ttl(step["ttl"])
+            # 创建任何任务前统一校验所有步骤字段，避免后续步骤非法导致部分链已落库
+            normalize_task_data(data)
+            normalize_ttl(step.get("ttl", ttl_default))
+            TaskPriority.coerce(step.get("priority", TaskPriority.NORMAL))
+            normalize_submission_fields(
+                max_retries=step.get("max_retries"),
+                retry_delay=step.get("retry_delay"),
+                retry_policy=step.get("retry_policy"),
+                tags=step.get("tags"),
+                metadata=step.get("metadata"),
+                executor_options=step.get("executor_options"),
+                max_cost=step.get("max_cost", max_cost),
+                max_tokens=step.get("max_tokens", max_tokens),
+                session_id=step.get("session_id", session_id),
+                agent_id=step.get("agent_id", agent_id),
+                agent_version=step.get("agent_version", agent_version),
+            )
             normalized.append(dict(step))
 
-        ttl_default = 3600
         idempotency_ttl = (
             self._config.idempotency_ttl
             if idempotency_ttl is None else idempotency_ttl

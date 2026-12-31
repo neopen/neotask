@@ -16,7 +16,7 @@ import time
 import pytest
 
 from neotask import TaskPool, TaskPoolConfig
-from neotask.common.exceptions import InvalidTaskFieldError
+from neotask.common.exceptions import InvalidPriorityError, InvalidTaskFieldError
 from neotask.models.task import TaskStatus
 
 
@@ -192,3 +192,26 @@ class TestSubmitChain:
                 pool.submit_chain([{"priority": 1}])
             with pytest.raises(InvalidTaskFieldError):
                 pool.submit_chain([{"data": {"a": 1}, "unknown": True}])
+
+    @pytest.mark.parametrize(
+        "second_step",
+        [
+            {"data": {"a": 2}, "priority": 99},
+            {"data": {"a": 2}, "max_retries": "x"},
+            {"data": {"a": 2}, "retry_delay": -1},
+            {"data": {"a": 2}, "metadata": 123},
+            {"data": {"a": 2}, "tags": [1]},
+            {"data": {"a": 2}, "max_cost": -1},
+            {"data": {"a": 2}, "max_tokens": -1},
+            {"data": {"a": 2}, "ttl": 0},
+        ],
+    )
+    async def test_later_step_invalid_field_rejects_whole_chain(self, second_step):
+        """后续步骤字段非法时，整条链不得有任何任务被创建。"""
+        async def handler(data):
+            return data
+
+        with TaskPool(executor=handler, config=TaskPoolConfig.memory()) as pool:
+            with pytest.raises((InvalidTaskFieldError, InvalidPriorityError)):
+                pool.submit_chain([{"data": {"a": 1}}, second_step])
+            assert pool.get_stats()["total"] == 0

@@ -140,6 +140,7 @@ def test_cursor_expired_returns_dedicated_exit_code(tmp_path, monkeypatch, capsy
         raise EventCursorExpiredError(0, 5, last_pruned_sequence=4)
 
     monkeypatch.setattr(events_command, "_read_events", _raise)
+    (tmp_path / "events.db").touch()
 
     code = events_command.main([
         "--storage", "sqlite", "--sqlite-path", str(tmp_path / "events.db"),
@@ -154,6 +155,7 @@ def test_read_failure_returns_error_code(tmp_path, monkeypatch, capsys):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(events_command, "_read_events", _raise)
+    (tmp_path / "events.db").touch()
 
     code = events_command.main([
         "--storage", "sqlite", "--sqlite-path", str(tmp_path / "events.db"),

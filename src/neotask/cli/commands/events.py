@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 from neotask.common.exceptions import EventCursorExpiredError
+from neotask.cli.commands._storage_guard import require_existing_sqlite
 from neotask.models.config import EventStoreConfig, StorageConfig
 
 #: 退出码：参数错误 / 依赖缺失 / 游标过期 / 读取失败
@@ -120,6 +121,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config = _build_storage_config(args, parser)
 
     try:
+        require_existing_sqlite(config)
         result = asyncio.run(_read_events(args, config))
     except ImportError as exc:
         print(f'事件读取依赖缺失：{exc}', file=sys.stderr)

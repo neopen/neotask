@@ -17,6 +17,7 @@ import sys
 from datetime import datetime
 from typing import Any, Dict, Optional, Sequence
 
+from neotask.cli.commands._storage_guard import require_existing_sqlite
 from neotask.models.config import EventStoreConfig, StorageConfig
 
 _EXIT_USAGE = 2
@@ -157,6 +158,8 @@ def _format_time(timestamp: Any) -> str:
 
 async def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Dict[str, Any]:
     config = _storage_config(args, parser)
+    if getattr(args, "kind", "event") != "task":
+        require_existing_sqlite(config)
     if getattr(args, "kind", "event") == "task":
         dlq = _task_dlq(config)
         try:

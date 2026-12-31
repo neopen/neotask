@@ -30,6 +30,8 @@ TAGS_MAX_COUNT = 16
 METADATA_MAX_BYTES = 16 * 1024
 METADATA_KEY_MAX_LENGTH = 64
 EXECUTOR_OPTIONS_MAX_BYTES = 64 * 1024
+#: ttl 结果保留期上限：SQLite/Redis 均以有符号 64 位整型存储
+TTL_MAX = 2**63 - 1
 CHECKPOINT_ROLLBACK_REASON_MAX_LENGTH = 1024
 
 
@@ -289,11 +291,13 @@ def normalize_task_data(data: Any) -> Dict[str, Any]:
 
 
 def normalize_ttl(ttl: Any) -> int:
-    """校验结果保留期：必须是非 bool 的正整数（秒）。"""
+    """校验结果保留期：必须是非 bool 的正整数，且不超过 64 位整型上限。"""
     if isinstance(ttl, bool) or not isinstance(ttl, int):
         raise InvalidTaskFieldError("ttl", "must be an integer > 0")
     if ttl <= 0:
         raise InvalidTaskFieldError("ttl", "must be > 0")
+    if ttl > TTL_MAX:
+        raise InvalidTaskFieldError("ttl", f"must be at most {TTL_MAX}")
     return ttl
 
 

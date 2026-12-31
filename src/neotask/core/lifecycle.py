@@ -42,7 +42,12 @@ from neotask.common.constants import (
     FailureReason,
 )
 from neotask.common.error_codes import TaskErrorCode, build_error_info
-from neotask.common.exceptions import TaskAlreadyExistsError, TaskNotFoundError
+from neotask.common.exceptions import (
+    TaskAlreadyExistsError,
+    TaskCancelledError,
+    TaskFailedError,
+    TaskNotFoundError,
+)
 from neotask.common.logger import debug, info, is_debug_enabled, warning
 from neotask.core.budget import (
     budget_exceeded_message,
@@ -2748,9 +2753,14 @@ class TaskLifecycleManager:
         if task.status == TaskStatus.SUCCESS:
             return task.result
         elif task.status == TaskStatus.FAILED:
-            raise Exception(task.error or "Task failed")
+            raise TaskFailedError(
+                task.task_id,
+                task.error or "Task failed",
+                error_info=task.error_info,
+                failure_reason=task.failure_reason,
+            )
         elif task.status == TaskStatus.CANCELLED:
-            raise Exception("Task was cancelled")
+            raise TaskCancelledError(task.task_id)
 
         # 获取或创建 future
         future = await self._future_manager.get(task_id)
@@ -2780,10 +2790,15 @@ class TaskLifecycleManager:
                     return task.result
                 elif task.status == TaskStatus.FAILED:
                     self._refresh_cache(task)
-                    raise Exception(task.error or "Task failed")
+                    raise TaskFailedError(
+                        task.task_id,
+                        task.error or "Task failed",
+                        error_info=task.error_info,
+                        failure_reason=task.failure_reason,
+                    )
                 elif task.status == TaskStatus.CANCELLED:
                     self._refresh_cache(task)
-                    raise Exception("Task was cancelled")
+                    raise TaskCancelledError(task.task_id)
 
     def _refresh_cache(self, task: Task) -> None:
         """用仓储中的终态刷新缓存（终态不会回退，覆盖是安全的）"""

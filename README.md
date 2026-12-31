@@ -759,6 +759,12 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   queue_wait_ms, duration_ms, created_at, completed_at}` — the real payload is
   under `result`. `error_info` carries the v1.7 structured error
   (`{code, exception_type, retryable, traceback}`) for failed tasks.
+- **`wait_for_result` exceptions**: waiting on a `failed` task raises
+  `TaskFailedError` (message = `task.error or "Task failed"`, attributes
+  `task_id`, `error_info`, `failure_reason`); a `cancelled` task raises
+  `TaskCancelledError` (message `"Task was cancelled"`, attribute `task_id`);
+  an unknown ID raises `TaskNotFoundError`; timeout raises
+  `neotask.TimeoutError`. All inherit from `TaskSchedulerError`.
 - **`wait_all` return type (v1.7)**: returns a list of result views in input
   order (`None` for missing ids, duplicates repeat), replacing the old
   `task_id → result` dict. A shared-deadline timeout raises
@@ -810,9 +816,12 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   ...`; costs are normalized to 4 decimal places, reserved `session:` / `chain:`
   prefixes ignore `task_id` anchor fallback, and task-level caps still apply
   first. The retired ledger is included in
-  `neotask storage backup/restore/migrate`. `explain_task` adds an optional
-  `budget_scope` section when scoped; `remaining_budget()` remains the
-  task-level snapshot.
+  `neotask storage backup/restore/migrate`. For a given scope, persisting a
+  cost report and aggregating the scope are serialized (memory lock / SQLite
+  write transaction / Redis scope mutex), so concurrent reports do not all see
+  each other's persisted cost and falsely exceed the cap. `explain_task` adds
+  an optional `budget_scope` section when scoped; `remaining_budget()` remains
+  the task-level snapshot.
 - **Business failure vs exception**: a task that fails because the *business*
   said so (review rejected, risk score too low) should report a reason instead
   of raising, so it doesn't burn the retry budget. Call

@@ -538,8 +538,8 @@ class TestTaskPoolMetrics:
         try:
             # 先暂停出队，让任务稳定停在队列中再断言深度
             pool.pause()
-            normal_id = pool.submit(1, priority=TaskPriority.NORMAL.value)
-            critical_id = pool.submit(2, priority=TaskPriority.CRITICAL.value)
+            normal_id = pool.submit({"n": 1}, priority=TaskPriority.NORMAL.value)
+            critical_id = pool.submit({"n": 2}, priority=TaskPriority.CRITICAL.value)
 
             snapshot = pool.get_metrics()
             assert snapshot["worker_concurrency"] == 3
@@ -578,7 +578,7 @@ class TestTaskPoolMetrics:
         try:
             # 暂停出队，保证任务稳定停在 PENDING 再取消
             pool.pause()
-            task_id = pool.submit(1)
+            task_id = pool.submit({"n": 1})
 
             deadline = time.time() + 3
             while time.time() < deadline and pool.get_metrics()["pending"] < 1:
@@ -689,7 +689,7 @@ class TestTaskPoolMetrics:
         )
         pool.start()
         try:
-            task_id = pool.submit("ok")
+            task_id = pool.submit({"value": "ok"})
 
             deadline = time.time() + 5
             seen = 0

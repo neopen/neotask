@@ -281,6 +281,22 @@ def normalize_executor_options(
     return normalized
 
 
+def normalize_task_data(data: Any) -> Dict[str, Any]:
+    """校验任务输入必须是 JSON 对象（Mapping），返回浅拷贝。"""
+    if not isinstance(data, Mapping):
+        raise InvalidTaskFieldError("data", "must be a JSON object")
+    return dict(data)
+
+
+def normalize_ttl(ttl: Any) -> int:
+    """校验结果保留期：必须是非 bool 的正整数（秒）。"""
+    if isinstance(ttl, bool) or not isinstance(ttl, int):
+        raise InvalidTaskFieldError("ttl", "must be an integer > 0")
+    if ttl <= 0:
+        raise InvalidTaskFieldError("ttl", "must be > 0")
+    return ttl
+
+
 def normalize_submission_fields(
     *,
     task_type: Optional[str] = None,

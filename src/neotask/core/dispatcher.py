@@ -44,6 +44,8 @@ from neotask.models.task_fields import (
     BUDGET_SCOPE_ID_MAX_LENGTH,
     normalize_checkpoint_rollback_reason,
     normalize_submission_fields,
+    normalize_task_data,
+    normalize_ttl,
     resolve_parent_trigger,
     split_batch_entry,
     validate_idempotency_key,
@@ -240,6 +242,8 @@ class TaskDispatcher:
         """
         # 公开入口严格校验：系统保留带不对用户开放，越界值直接拒绝
         priority_enum = TaskPriority.coerce(priority)
+        data = normalize_task_data(data)
+        ttl = normalize_ttl(ttl)
         parent_task_id, parent_trigger = resolve_parent_trigger(
             parent_task_id=parent_task_id,
             parent_trigger=parent_trigger,
@@ -716,6 +720,7 @@ class TaskDispatcher:
             agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """把批量条目归一化为构造参数；兼容原始 task.data 与结构化条目。"""
+        ttl = normalize_ttl(ttl)
         batch_fields = self.apply_session_budget_scope(
             normalize_submission_fields(
                 session_id=session_id,
@@ -728,7 +733,7 @@ class TaskDispatcher:
             structured, data, entry = split_batch_entry(item)
             if not structured or entry is None:
                 specs.append({
-                    "data": data,
+                    "data": normalize_task_data(data),
                     "priority": priority,
                     "ttl": ttl,
                     "fields": batch_fields,
@@ -754,9 +759,9 @@ class TaskDispatcher:
                 )
             )
             specs.append({
-                "data": data,
+                "data": normalize_task_data(data),
                 "priority": TaskPriority.coerce(entry.get("priority", priority)),
-                "ttl": entry.get("ttl", ttl),
+                "ttl": normalize_ttl(entry.get("ttl", ttl)),
                 "fields": fields,
                 "structured": True,
                 "raw": item,

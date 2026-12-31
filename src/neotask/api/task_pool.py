@@ -75,6 +75,8 @@ from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatu
 from neotask.models.task_fields import (
     normalize_budget_fields,
     normalize_submission_fields,
+    normalize_task_data,
+    normalize_ttl,
     resolve_group_alias,
     resolve_parent_trigger,
 )
@@ -1531,6 +1533,8 @@ class TaskPool:
                 raise InvalidTaskFieldError(
                     f"steps[{index}].data", "must be a JSON object"
                 )
+            if "ttl" in step:
+                normalize_ttl(step["ttl"])
             normalized.append(dict(step))
 
         ttl_default = 3600
@@ -1723,6 +1727,8 @@ class TaskPool:
         group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
+        data = normalize_task_data(data)
+        ttl = normalize_ttl(ttl)
         parent_task_id, parent_trigger = resolve_parent_trigger(
             parent_task_id=parent_task_id,
             parent_trigger=parent_trigger,

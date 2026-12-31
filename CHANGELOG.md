@@ -6,6 +6,21 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [1.15.1](https://github.com/neopen/neotask/compare/v1.15.0...v1.15.1) (2026-12-31)
+
+
+### Bug Fixes (问题修复)
+
+* **counter:** 内部计数器在 emit 内同步记账消除统计滞后 ([be65722](https://github.com/neopen/neotask/commit/be6572280d3732010f70228e65451045f1b7427f))
+* **counter:** 已取消任务的删除/重试正确扣减 cancelled 计数 ([7fdc9f0](https://github.com/neopen/neotask/commit/7fdc9f0aac79b3785a19ad92124f31f8ddd754b3))
+* **counter:** 重启后以存储口径校正事件计数器 ([966c59a](https://github.com/neopen/neotask/commit/966c59a3b798e87ad277c9870144cce6bf596ab1))
+* **engine:** submit_batch 先整体校验全部条目再提交 ([af4309c](https://github.com/neopen/neotask/commit/af4309c63361d7e45f76014b528f8c3f151f9078))
+* **sqlite:** 取消 BEGIN 已开启时回滚事务避免连接被污染 ([350f8d8](https://github.com/neopen/neotask/commit/350f8d8b74bbc07da25249406b8f1c2d2737e3e7))
+* **submit:** 链式提交先整体校验全部步骤字段再创建任务 ([b87f315](https://github.com/neopen/neotask/commit/b87f3154be407b1e0d3ea080074d0ee4ef4f7a0b))
+* **task_fields:** task data 必须为字符串键的 JSON 对象 ([e497694](https://github.com/neopen/neotask/commit/e497694afb9d7716e8fbcc99d8419a557a8ec702))
+* **task_fields:** ttl 上限纳入 64 位有符号整型范围 ([ece2c7f](https://github.com/neopen/neotask/commit/ece2c7fc5143c35a8f88a4088152f5839a94ac31))
+* **test:** MCP 进度事件断言等待事件队列消费 ([0334d30](https://github.com/neopen/neotask/commit/0334d307c8ce42567c207e5b0751ffa92103ccab))
+
 ## [1.15.0](https://github.com/neopen/neotask/compare/v1.14.0...v1.15.0) (2026-12-31)
 
 

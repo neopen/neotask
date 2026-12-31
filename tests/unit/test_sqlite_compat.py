@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import threading
 
 import pytest
 
@@ -234,5 +235,68 @@ async def test_returning_cursor_is_drained_before_concurrent_commit(tmp_path):
         result = await conn.execute("SELECT COUNT(*) FROM t")
         assert (await result.fetchone())[0] == 0
         await result.close()
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["run", "statements", "executemany"])
+async def test_cancelled_begin_rolls_back_without_poisoning_connection(tmp_path, mode):
+    """BEGIN 已执行后协程被取消，必须回滚，否则连接后续事务全部失败。
+
+    事务的 BEGIN 与游标关闭必须落在 try 内：若取消恰好命中 BEGIN 的 await，
+    未回滚的开放事务会让下一次 run_transaction 报
+    ``cannot start a transaction within a transaction``。
+    """
+    conn = create_connection(str(tmp_path / f"cancel-begin-{mode}.db"))
+    try:
+        await conn.execute("CREATE TABLE t (x INTEGER)")
+        raw = conn._write_conn
+        assert raw is not None
+        original_execute = raw.execute
+        begun = threading.Event()
+
+        async def delayed_begin(sql, *args, **kwargs):
+            result = await original_execute(sql, *args, **kwargs)
+            if isinstance(sql, str) and sql.lstrip().upper().startswith("BEGIN"):
+                begun.set()
+                await asyncio.sleep(30)
+            return result
+
+        raw.execute = delayed_begin
+
+        async def body(db):
+            await db.execute("INSERT INTO t (x) VALUES (1)")
+            return 1
+
+        if mode == "run":
+            async def op():
+                return await conn.run_transaction(body)
+        elif mode == "statements":
+            async def op():
+                await conn.statements_transaction(
+                    [("INSERT INTO t (x) VALUES (1)", ())]
+                )
+                return 1
+        else:
+            async def op():
+                await conn.executemany_transaction(
+                    "INSERT INTO t (x) VALUES (?)", ((1,),)
+                )
+                return 1
+
+        task = asyncio.create_task(op())
+        # 等 BEGIN 真正执行（跨专用 loop 线程），再取消：命中 begin 后的窗口
+        await asyncio.to_thread(begun.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        raw.execute = original_execute
+        # 连接未被污染：下一次事务应正常提交
+        assert await op() == 1
+        cursor = await conn.execute("SELECT COUNT(*) FROM t")
+        assert (await cursor.fetchone())[0] == 1
+        await cursor.close()
     finally:
         await conn.close()

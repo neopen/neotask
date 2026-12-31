@@ -642,19 +642,18 @@ class TaskPool:
             EventType.RESUMED,
         )
 
-        # 计数器与指标合并为一个订阅方：同一事件不再为两者各起一个协程。
-        # 未启用指标时注册同步回调，EventBus 在消费循环内直接调用，逐事件
-        # 开销从「创建协程 + gather」降为一次函数调用。
-        if self._metrics:
-            async def internal_handler(event: TaskEvent):
-                self._apply_counter(event)
-                await self._record_metrics(event)
-        else:
-            def internal_handler(event: TaskEvent):
-                self._apply_counter(event)
-
+        # 内部计数器同步执行（emit 调用线程内），避免等待器被唤醒时终态事件
+        # 仍在异步队列中导致 get_stats / get_metrics 计数滞后；指标收集仍是
+        # 异步订阅方，未启用指标时不再为生命周期事件创建协程。
         for event_type in lifecycle_events:
-            self._event_bus.subscribe(event_type, internal_handler)
+            self._event_bus.subscribe_immediate(event_type, self._apply_counter)
+
+        if self._metrics:
+            async def metrics_handler(event: TaskEvent):
+                await self._record_metrics(event)
+
+            for event_type in lifecycle_events:
+                self._event_bus.subscribe(event_type, metrics_handler)
 
         # 任务回收事件（用于监控）
         @self._event_bus.subscribe(EventType.RECLAIMED)

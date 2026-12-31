@@ -101,6 +101,7 @@ class EventBus:
             raise ValueError(f"Unsupported overflow_policy: {overflow_policy}")
         self._node_id = node_id
         self._handlers: Dict[str, List[Callable]] = {}
+        self._immediate_handlers: Dict[str, List[Callable]] = {}
         self._global_handlers: List[Callable] = []
         # 订阅关系可能被不同线程修改，使用线程锁（临界区无 await）
         self._lock = threading.Lock()
@@ -200,6 +201,37 @@ class EventBus:
         # 否则返回装饰器
         return decorator
 
+    def subscribe_immediate(
+            self,
+            event_type: str,
+            handler: Optional[Callable] = None,
+    ):
+        """订阅事件并在 ``emit()`` 调用线程内同步执行。
+
+        仅接受同步回调，适合轻量内部记账（如 TaskPool 计数器）：调用方在
+        ``await emit(...)`` 或等待器返回时即可看到最新状态，不受事件队列
+        消费进度影响。异步回调请使用 :meth:`subscribe`。
+        """
+
+        def decorator(func: Callable) -> Callable:
+            if _is_async_callable(func):
+                raise ValueError(
+                    "subscribe_immediate requires a synchronous handler"
+                )
+            with self._lock:
+                self._immediate_handlers.setdefault(event_type, []).append(func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    def _dispatch_immediate(self, event: TaskEvent) -> None:
+        with self._lock:
+            handlers = list(self._immediate_handlers.get(event.event_type, []))
+        for handler in handlers:
+            self._invoke_sync_handler(handler, event)
+
     def unsubscribe(self, event_type: str, handler: Callable) -> bool:
         """取消订阅
 
@@ -210,15 +242,25 @@ class EventBus:
         Returns:
             是否成功取消订阅
         """
-        if event_type in self._handlers:
-            with self._lock:
+        removed = False
+        with self._lock:
+            if event_type in self._handlers:
                 original_count = len(self._handlers[event_type])
                 self._handlers[event_type] = [
                     h for h in self._handlers[event_type]
                     if h != handler and getattr(h, '__wrapped__', None) != handler
                 ]
-                return len(self._handlers[event_type]) < original_count
-        return False
+                removed = len(self._handlers[event_type]) < original_count
+            if event_type in self._immediate_handlers:
+                original_count = len(self._immediate_handlers[event_type])
+                self._immediate_handlers[event_type] = [
+                    h for h in self._immediate_handlers[event_type]
+                    if h != handler
+                ]
+                removed = (
+                    len(self._immediate_handlers[event_type]) < original_count
+                ) or removed
+        return removed
 
     def unsubscribe_global(self, handler: Callable) -> bool:
         """取消全局订阅
@@ -247,11 +289,21 @@ class EventBus:
         协程空跑一遍，高频事件（如无人订阅的 ``task.progress``）会白白占用
         队列与消费循环。
         """
-        if not self._handlers.get(event.event_type) and not self._global_handlers:
+        has_regular = bool(
+            self._handlers.get(event.event_type) or self._global_handlers
+        )
+        with self._lock:
+            has_immediate = bool(self._immediate_handlers.get(event.event_type))
+        if not has_regular and not has_immediate:
             return
 
         if self._node_id and not event.node_id:
             event.node_id = self._node_id
+
+        if has_immediate:
+            self._dispatch_immediate(event)
+        if not has_regular:
+            return
 
         if not self._running:
             # 同步处理
@@ -465,6 +517,7 @@ class EventBus:
     def clear(self) -> None:
         """清空所有处理器"""
         self._handlers.clear()
+        self._immediate_handlers.clear()
         self._global_handlers.clear()
 
     def has_subscribers(self, event_type: Optional[str] = None) -> bool:
@@ -477,7 +530,10 @@ class EventBus:
             是否有订阅者
         """
         if event_type:
-            return event_type in self._handlers and bool(self._handlers[event_type])
+            return bool(
+                self._handlers.get(event_type)
+                or self._immediate_handlers.get(event_type)
+            )
         return bool(self._global_handlers)
 
     def subscriber_count(self, event_type: Optional[str] = None) -> int:
@@ -490,7 +546,9 @@ class EventBus:
             订阅者数量
         """
         if event_type:
-            return len(self._handlers.get(event_type, []))
+            return len(self._handlers.get(event_type, [])) + len(
+                self._immediate_handlers.get(event_type, [])
+            )
         return len(self._global_handlers)
 
     async def __aenter__(self) -> "EventBus":

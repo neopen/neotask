@@ -357,32 +357,42 @@ class WebUIServer:
 
     async def _validate_write_request(self, request: Request) -> Dict[str, Any]:
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if content_type != "application/json":
-            raise HTTPException(status_code=415, detail="写接口必须使用 application/json")
         fetch_site = request.headers.get("sec-fetch-site", "").lower()
-        if fetch_site and fetch_site not in ("same-origin", "same-site", "none"):
-            raise HTTPException(status_code=403, detail="已拒绝跨站写请求")
         origin = request.headers.get("origin")
+        origin_mismatch = False
         if origin:
             parsed = urlsplit(origin)
-            if (
+            origin_mismatch = (
                 parsed.scheme not in ("http", "https")
                 or not parsed.netloc
                 or parsed.netloc.casefold() != request.headers.get("host", "").casefold()
-            ):
-                raise HTTPException(status_code=403, detail="Origin 与当前站点不一致")
-        if self.token:
-            supplied = request.headers.get("x-neotask-token", "")
-            if not secrets.compare_digest(supplied, self.token):
-                raise HTTPException(status_code=401, detail="token 无效或缺失")
+            )
+        supplied_token = request.headers.get("x-neotask-token", "")
+        if content_type != "application/json":
+            rejection: Optional[HTTPException] = HTTPException(
+                status_code=415, detail="写接口必须使用 application/json"
+            )
+        elif fetch_site and fetch_site not in ("same-origin", "same-site", "none"):
+            rejection = HTTPException(status_code=403, detail="已拒绝跨站写请求")
+        elif origin_mismatch:
+            rejection = HTTPException(status_code=403, detail="Origin 与当前站点不一致")
+        elif self.token and not secrets.compare_digest(supplied_token, self.token):
+            rejection = HTTPException(status_code=401, detail="token 无效或缺失")
+        else:
+            rejection = None
 
+        # 先读完有界请求体再拒绝，避免未读数据随连接关闭触发 TCP RST 吞掉错误响应
         chunks = []
         body_size = 0
         async for chunk in request.stream():
             body_size += len(chunk)
             if body_size > 65536:
+                if rejection is not None:
+                    break
                 raise HTTPException(status_code=413, detail="请求体不能超过 64 KiB")
             chunks.append(chunk)
+        if rejection is not None:
+            raise rejection
         body = b"".join(chunks)
         try:
             payload = json.loads(body)

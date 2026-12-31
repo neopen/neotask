@@ -19,6 +19,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("uvicorn")
 pytest.importorskip("httpx")
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from neotask.web import server as web_module
@@ -131,6 +132,39 @@ def server(scheduler):
 def client(server):
     with TestClient(server._create_app()) as test_client:
         yield test_client
+
+
+class _RecordingRequest:
+    def __init__(self, headers, chunks):
+        self.headers = headers
+        self._chunks = chunks
+        self.body_read = False
+
+    async def stream(self):
+        for chunk in self._chunks:
+            yield chunk
+        self.body_read = True
+
+
+@pytest.mark.parametrize(
+    ("headers", "status_code"),
+    [
+        ({"content-type": "application/json"}, 401),
+        ({"content-type": "application/json", "x-neotask-token": "wrong"}, 401),
+        ({"content-type": "text/plain"}, 415),
+        ({"content-type": "application/json", "origin": "https://evil.example"}, 403),
+        ({"content-type": "application/json", "sec-fetch-site": "cross-site"}, 403),
+    ],
+)
+async def test_write_validation_drains_body_before_rejection(scheduler, headers, status_code):
+    server = WebUIServer(scheduler, token="secret")
+    request = _RecordingRequest(headers, [b'{"payload":', b" {}}"])
+
+    with pytest.raises(HTTPException) as exc_info:
+        await server._validate_write_request(request)
+
+    assert exc_info.value.status_code == status_code
+    assert request.body_read
 
 
 def test_stats_uses_async_interfaces_and_metrics_active_workers(client, scheduler):

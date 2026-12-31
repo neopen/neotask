@@ -697,7 +697,7 @@ v1.6 在 EventBus 之外增加可选的持久化事件存储（`EventStoreConfig
 - 等待元数据（增量可选）：`wait_for_signal(..., waiting_reason=..., prompt=...)` / `wait_for_signal_sync`（同步版本关键字参数）在进入等待时把归一化后的非空 `waiting_reason`（≤128 字符）与 `prompt`（≤1024 字符）写入 `task.data["__signal__"]`，并随 `task.waiting` 事件负载透传；空白字符串归一为省略该键，类型非法或超长抛 `ValueError` 且不挂起。不新增审批状态机，deadline 仍由 `timeout` / `waiting_timeout` 控制。
 - `__inject_parent_result__` / `__parent_result__` 是 v1.11 链式依赖保留键：`submit_chain(inject_parent_result=True)` 在子任务 `data` 写入开关；父成功后释放时删除开关并写入 `__parent_result__`（父结果，可为 `null`）。父结果不可 JSON 序列化时子任务以 `PARENT_RESULT_INVALID` 失败。业务 `data` 不得占用同名键。
 - 每次进入等待把该等待键的序号加一（`sequence`，随任务数据持久化），用于观测与排查；消费后 `arrived=False`、`consumed=True`，同一等待键再次挂起时不会误命中已消费的旧 payload。
-- 每次进入等待自动保存一次 checkpoint（Handler 未保存时以空状态占位），唤醒后按第 9 节的可重入重放约定恢复。
+- 进入等待前确保存在可恢复的 checkpoint：尚无任何历史版本时以空状态占位保存一次（Handler 已保存则不新增版本）；唤醒后按第 9 节的可重入重放约定恢复。
 - 信号 payload 必须是 JSON 可序列化的值；跨进程/跨节点传递仍以任务存储与契约数据为准，不依赖 Blackboard（即使启用了 Redis / SQLite 后端）。
 
 ---

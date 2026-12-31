@@ -438,7 +438,7 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 ### 3. 等待语义
 
-- 进入等待自动保存一次 checkpoint（执行器未保存时以空状态占位）；signal payload 通过保留键 `task.data["__signal__"]` 注入，业务不得占用该键。
+- 进入等待前确保存在可恢复 checkpoint（执行器未保存且无历史版本时以空状态占位保存一次）；signal payload 通过保留键 `task.data["__signal__"]` 注入，业务不得占用该键。
 - payload 被 `wait_for_signal` 消费后清除，并记录等待序号，避免同一任务用同一等待键二次挂起时误命中旧信号。
 - 默认不超时（等人没有系统超时）；显式传 `timeout` 或配置 `waiting_timeout` 时，到期转 `failed` 且 `failure_reason="waiting_timeout"`，由调度线程扫描触发。
 - 等待任务不参与 RUNNING 超时回收、心跳续期与故障回收；节点下线不影响等待任务，任何节点都可 signal。

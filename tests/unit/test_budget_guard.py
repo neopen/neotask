@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import logging
 import math
 import os
 import threading
@@ -1182,3 +1183,18 @@ class TestDurableEventsOrdering:
         assert task.estimated_cost == pytest.approx(0.3)
         assert task.cost_tracking["tokens_in"] == 6
         assert task.cost_tracking["tokens_out"] == 5
+
+
+class TestSingleNodeReclaimerLogging:
+    async def test_single_node_pool_does_not_warn_reclaim_skipped(self, caplog):
+        pool = TaskPool(executor=_noop, config=TaskPoolConfig.memory())
+        pool.start()
+        try:
+            assert pool._reclaimer is not None
+            assert pool._reclaimer._config.enable_timeout_reclaim is False
+            assert pool._reclaimer._config.enable_orphan_reclaim is False
+            with caplog.at_level(logging.WARNING, logger="NeoTask"):
+                await pool._reclaimer._execute_reclaim()
+            assert "reclaim skipped" not in caplog.text
+        finally:
+            pool.shutdown(graceful=False)

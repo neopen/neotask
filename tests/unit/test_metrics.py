@@ -594,6 +594,84 @@ class TestTaskPoolMetrics:
         finally:
             pool.shutdown()
 
+    def test_delete_cancelled_task_decrements_counter(self):
+        """删除已取消任务后，cancelled 事件计数应回落到 0（P5 回归）"""
+        pool = TaskPool(lambda x: x, config=TaskPoolConfig(worker_concurrency=1))
+        pool.start()
+        try:
+            pool.pause()
+            task_id = pool.submit({"n": 1})
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["pending"] < 1:
+                time.sleep(0.01)
+            assert pool.cancel(task_id) is True
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["cancelled"] < 1:
+                time.sleep(0.01)
+            assert pool.get_metrics()["cancelled"] == 1
+
+            assert pool.delete(task_id) is True
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["cancelled"] != 0:
+                time.sleep(0.01)
+            assert pool.get_metrics()["cancelled"] == 0
+            assert pool.get_stats()["cancelled"] == 0
+        finally:
+            pool.shutdown()
+
+    def test_retry_cancelled_task_decrements_counter(self):
+        """手动重试已取消任务时，cancelled 计数回落到 0 且 pending 回升（P5 回归）"""
+        pool = TaskPool(lambda x: x, config=TaskPoolConfig(worker_concurrency=1))
+        pool.start()
+        try:
+            pool.pause()
+            task_id = pool.submit({"n": 1})
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["pending"] < 1:
+                time.sleep(0.01)
+            assert pool.cancel(task_id) is True
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["cancelled"] < 1:
+                time.sleep(0.01)
+            assert pool.get_metrics()["cancelled"] == 1
+
+            assert pool.retry(task_id) is True
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_metrics()["cancelled"] != 0:
+                time.sleep(0.01)
+            snapshot = pool.get_metrics()
+            assert snapshot["cancelled"] == 0
+            assert snapshot["pending"] == 1
+        finally:
+            pool.shutdown()
+
+    def test_restart_syncs_event_counters_from_sqlite(self, tmp_path):
+        """进程重启后事件计数应同步到存储口径，而非归零（P4 回归）"""
+        path = str(tmp_path / "restart_counters.db")
+        config = TaskPoolConfig.sqlite(path)
+
+        with TaskPool(lambda x: x, config=config) as pool:
+            task_id = pool.submit({"n": 1})
+            assert pool.wait_for_result(task_id, timeout=10) == {"n": 1}
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_stats()["completed_count"] < 1:
+                time.sleep(0.01)
+            assert pool.get_stats()["completed_count"] == 1
+
+        with TaskPool(lambda x: x, config=config) as pool:
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_stats()["completed_count"] < 1:
+                time.sleep(0.01)
+            assert pool.get_stats()["completed_count"] == 1
+            assert pool.get_stats()["completed"] == 1
+
     def test_on_metrics_pushes_and_cancels(self):
         pool = TaskPool(lambda x: x)
         received = []

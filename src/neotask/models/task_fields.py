@@ -30,6 +30,8 @@ TAGS_MAX_COUNT = 16
 METADATA_MAX_BYTES = 16 * 1024
 METADATA_KEY_MAX_LENGTH = 64
 EXECUTOR_OPTIONS_MAX_BYTES = 64 * 1024
+#: ttl 结果保留期上限：SQLite/Redis 均以有符号 64 位整型存储
+TTL_MAX = 2**63 - 1
 CHECKPOINT_ROLLBACK_REASON_MAX_LENGTH = 1024
 
 
@@ -282,18 +284,34 @@ def normalize_executor_options(
 
 
 def normalize_task_data(data: Any) -> Dict[str, Any]:
-    """校验任务输入必须是 JSON 对象（Mapping），返回浅拷贝。"""
+    """校验任务输入是 JSON 对象：Mapping、字符串 key 且值可 JSON 序列化。
+
+    返回浅拷贝；非法输入统一抛 ``InvalidTaskFieldError("data")``，避免把
+    序列化失败以裸 ``TypeError`` 抛给调用方，也避免整型 key 在不同后端
+    （内存保留、SQLite 落盘后被改写）间产生不一致。
+    """
     if not isinstance(data, Mapping):
         raise InvalidTaskFieldError("data", "must be a JSON object")
-    return dict(data)
+    normalized = dict(data)
+    if not all(isinstance(key, str) for key in normalized):
+        raise InvalidTaskFieldError("data", "keys must be strings")
+    try:
+        json.dumps(normalized)
+    except (TypeError, ValueError) as exc:
+        raise InvalidTaskFieldError(
+            "data", f"must be JSON serializable ({exc})"
+        ) from exc
+    return normalized
 
 
 def normalize_ttl(ttl: Any) -> int:
-    """校验结果保留期：必须是非 bool 的正整数（秒）。"""
+    """校验结果保留期：必须是非 bool 的正整数，且不超过 64 位整型上限。"""
     if isinstance(ttl, bool) or not isinstance(ttl, int):
         raise InvalidTaskFieldError("ttl", "must be an integer > 0")
     if ttl <= 0:
         raise InvalidTaskFieldError("ttl", "must be > 0")
+    if ttl > TTL_MAX:
+        raise InvalidTaskFieldError("ttl", f"must be at most {TTL_MAX}")
     return ttl
 
 

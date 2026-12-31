@@ -630,19 +630,18 @@ class TaskPool:
             EventType.SIGNAL_REVERTED,
         )
 
-        # 计数器与指标合并为一个订阅方：同一事件不再为两者各起一个协程。
-        # 未启用指标时注册同步回调，EventBus 在消费循环内直接调用，逐事件
-        # 开销从「创建协程 + gather」降为一次函数调用。
-        if self._metrics:
-            async def internal_handler(event: TaskEvent):
-                self._apply_counter(event)
-                await self._record_metrics(event)
-        else:
-            def internal_handler(event: TaskEvent):
-                self._apply_counter(event)
-
+        # 内部计数器同步执行（emit 调用线程内），避免等待器被唤醒时终态事件
+        # 仍在异步队列中导致 get_stats / get_metrics 计数滞后；指标收集仍是
+        # 异步订阅方，未启用指标时不再为生命周期事件创建协程。
         for event_type in lifecycle_events:
-            self._event_bus.subscribe(event_type, internal_handler)
+            self._event_bus.subscribe_immediate(event_type, self._apply_counter)
+
+        if self._metrics:
+            async def metrics_handler(event: TaskEvent):
+                await self._record_metrics(event)
+
+            for event_type in lifecycle_events:
+                self._event_bus.subscribe(event_type, metrics_handler)
 
         # 任务回收事件（用于监控）
         @self._event_bus.subscribe(EventType.RECLAIMED)
@@ -730,8 +729,31 @@ class TaskPool:
             self._waiting_count = max(0, self._waiting_count - 1)
         elif status == TaskStatus.FAILED.value:
             self._failed_count = max(0, self._failed_count - 1)
+        elif status == TaskStatus.CANCELLED.value:
+            self._cancelled_count = max(0, self._cancelled_count - 1)
         elif status == TaskStatus.SUCCESS.value:
             self._completed_count = max(0, self._completed_count - 1)
+
+    async def _sync_counters_from_storage(self) -> None:
+        """以存储口径校正启动时的任务计数器。
+
+        事件驱动的计数器在进程重启后从 0 开始，持久化后端里已有的
+        completed/failed/pending 等任务不会重新产生生命周期事件，导致
+        get_stats/get_metrics 的 ``*_count`` 与权威统计不一致。启动恢复
+        完成后（含依赖 reconcile）调用一次，把基线对齐到存储现状。
+        """
+        try:
+            stats = await self._lifecycle.get_task_stats()
+        except Exception as exc:
+            debug(f"Counter sync from storage failed: {exc}")
+            return
+        with self._counter_lock:
+            self._pending_count = stats.pending
+            self._running_count = stats.running
+            self._waiting_count = stats.waiting
+            self._completed_count = stats.completed
+            self._failed_count = stats.failed
+            self._cancelled_count = stats.cancelled
 
     def _remember_unenqueued(self, task_id: str) -> None:
         with self._counter_lock:
@@ -886,6 +908,7 @@ class TaskPool:
                     )
                     await self._restore_unenqueued_pending()
                     await self._dependency_manager.reconcile()
+                await self._sync_counters_from_storage()
                 await self._worker_pool.start()
                 await self._supervisor.start()
 
@@ -1514,6 +1537,7 @@ class TaskPool:
         step_list = list(steps)
         if not step_list:
             return []
+        ttl_default = 3600
         normalized: List[Dict[str, Any]] = []
         for index, step in enumerate(step_list):
             if not isinstance(step, Mapping):
@@ -1533,11 +1557,25 @@ class TaskPool:
                 raise InvalidTaskFieldError(
                     f"steps[{index}].data", "must be a JSON object"
                 )
-            if "ttl" in step:
-                normalize_ttl(step["ttl"])
+            # 创建任何任务前统一校验所有步骤字段，避免后续步骤非法导致部分链已落库
+            normalize_task_data(data)
+            normalize_ttl(step.get("ttl", ttl_default))
+            TaskPriority.coerce(step.get("priority", TaskPriority.NORMAL))
+            normalize_submission_fields(
+                max_retries=step.get("max_retries"),
+                retry_delay=step.get("retry_delay"),
+                retry_policy=step.get("retry_policy"),
+                tags=step.get("tags"),
+                metadata=step.get("metadata"),
+                executor_options=step.get("executor_options"),
+                max_cost=step.get("max_cost", max_cost),
+                max_tokens=step.get("max_tokens", max_tokens),
+                session_id=step.get("session_id", session_id),
+                agent_id=step.get("agent_id", agent_id),
+                agent_version=step.get("agent_version", agent_version),
+            )
             normalized.append(dict(step))
 
-        ttl_default = 3600
         idempotency_ttl = (
             self._config.idempotency_ttl
             if idempotency_ttl is None else idempotency_ttl

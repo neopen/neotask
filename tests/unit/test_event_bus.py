@@ -576,5 +576,43 @@ class TestEventEnvelope:
         assert received[0].node_id == "worker-7"
 
 
+class TestImmediateSubscription:
+    @pytest.mark.asyncio
+    async def test_immediate_handler_runs_before_emit_returns(self, event_bus):
+        seen = []
+        event_bus.subscribe_immediate("task.completed", lambda event: seen.append(event.task_id))
+
+        async with event_bus as bus:
+            await bus.emit(TaskEvent("task.completed", "task_001"))
+
+        assert seen == ["task_001"]
+        assert bus.get_stats()["processed_events"] == 0
+
+    @pytest.mark.asyncio
+    async def test_immediate_and_regular_handlers_both_run_once(self, event_bus):
+        immediate = []
+        regular = []
+
+        async def handler(event: TaskEvent):
+            regular.append(event.task_id)
+
+        event_bus.subscribe_immediate("task.completed", lambda event: immediate.append(event.task_id))
+        event_bus.subscribe("task.completed", handler)
+
+        async with event_bus as bus:
+            await bus.emit(TaskEvent("task.completed", "task_001"))
+            await asyncio.sleep(0.05)
+
+        assert immediate == ["task_001"]
+        assert regular == ["task_001"]
+
+    def test_immediate_rejects_async_handler(self, event_bus):
+        async def handler(event: TaskEvent):
+            return None
+
+        with pytest.raises(ValueError, match="synchronous"):
+            event_bus.subscribe_immediate("task.completed", handler)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--asyncio-mode=auto"])

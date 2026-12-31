@@ -69,6 +69,8 @@ from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
     normalize_submission_fields,
+    normalize_task_data,
+    normalize_ttl,
     split_batch_entry,
 )
 from neotask.monitor.metrics import MetricsCollector
@@ -889,9 +891,39 @@ class TaskEngine:
             agent_id=agent_id, agent_version=agent_version,
             max_cost=max_cost, max_tokens=max_tokens
         )
-        task_ids = []
+        # 先整体校验所有条目，再逐一提交：避免后续条目非法导致前面条目已执行
+        prepared: List[tuple] = []
         for task_data in tasks:
             structured, data, spec = split_batch_entry(task_data)
+            if structured and spec is not None:
+                normalize_task_data(data)
+                if "ttl" in spec and spec["ttl"] is not None:
+                    normalize_ttl(spec["ttl"])
+                TaskPriority.coerce(
+                    spec["priority"]
+                    if spec.get("priority") is not None else priority
+                )
+                normalize_submission_fields(
+                    task_type=spec.get("task_type"),
+                    batch_id=spec.get("batch_id"),
+                    session_id=spec.get("session_id"),
+                    agent_id=spec.get("agent_id"),
+                    agent_version=spec.get("agent_version"),
+                    tags=spec.get("tags"),
+                    metadata=spec.get("metadata"),
+                    max_retries=spec.get("max_retries"),
+                    retry_delay=spec.get("retry_delay"),
+                    retry_policy=spec.get("retry_policy"),
+                    executor_options=spec.get("executor_options"),
+                    max_cost=spec.get("max_cost", max_cost),
+                    max_tokens=spec.get("max_tokens", max_tokens),
+                )
+            else:
+                normalize_task_data(data)
+            prepared.append((structured, data, spec))
+
+        task_ids = []
+        for structured, data, spec in prepared:
             if structured and spec is not None:
                 kwargs: Dict[str, Any] = {
                     key: value for key, value in spec.items()

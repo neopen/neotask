@@ -72,6 +72,7 @@ def test_count_list_status_and_replay(tmp_path, capsys):
 
 
 def test_replay_missing_event_returns_failure(tmp_path, capsys):
+    (tmp_path / "events.db").touch()
     db_path = str(tmp_path / "events.db")
     assert main(["replay", "--event-id", "missing", *_base_args(db_path), "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["replayed"] is False

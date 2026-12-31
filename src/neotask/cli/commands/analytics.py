@@ -17,6 +17,7 @@ import sys
 from typing import Any, Dict, Optional, Sequence
 
 from neotask.common.exceptions import EventCursorExpiredError
+from neotask.cli.commands._storage_guard import require_existing_sqlite
 from neotask.contrib.analytics import DEFAULT_MIN_SAMPLES, build_quality_report
 from neotask.models.config import EventStoreConfig, StorageConfig
 
@@ -156,6 +157,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config = _build_storage_config(args, parser)
 
     try:
+        require_existing_sqlite(config)
         report = asyncio.run(_read_report(args, config))
     except ImportError as exc:
         print(f"质量报表依赖缺失：{exc}", file=sys.stderr)

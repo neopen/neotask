@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import pytest
+from types import MappingProxyType
 
 from neotask.common.error_codes import TaskErrorCode
 from neotask.common.exceptions import InvalidTaskFieldError
@@ -24,6 +25,8 @@ from neotask.models.task_fields import (
     normalize_retry_policy,
     normalize_submission_fields,
     normalize_tags,
+    normalize_task_data,
+    normalize_ttl,
     validate_idempotency_key,
 )
 
@@ -137,3 +140,23 @@ class TestIdempotencyKey:
         with pytest.raises(InvalidTaskFieldError) as excinfo:
             validate_idempotency_key(key)
         assert excinfo.value.code == TaskErrorCode.IDEMPOTENCY_KEY_INVALID
+
+
+class TestTaskDataAndTtl:
+    def test_data_requires_mapping(self):
+        assert normalize_task_data({"a": 1}) == {"a": 1}
+        assert normalize_task_data(MappingProxyType({"a": 1})) == {"a": 1}
+        for bad in (None, [1, 2], "hello", 1, True):
+            with pytest.raises(InvalidTaskFieldError) as excinfo:
+                normalize_task_data(bad)
+            assert excinfo.value.field == "data"
+
+    def test_ttl_accepts_positive_int(self):
+        assert normalize_ttl(1) == 1
+        assert normalize_ttl(3600) == 3600
+
+    @pytest.mark.parametrize("ttl", [0, -1, -3600, True, False, 1.5, "10", None])
+    def test_ttl_rejects_non_positive_or_non_int(self, ttl):
+        with pytest.raises(InvalidTaskFieldError) as excinfo:
+            normalize_ttl(ttl)
+        assert excinfo.value.field == "ttl"

@@ -18,15 +18,15 @@ from neotask import TaskPool, TaskPoolConfig
 from neotask.contrib.prometheus import MetricsExporter
 
 
-async def double(value: int) -> int:
+async def double(data: dict) -> int:
     """示例任务：返回输入值的两倍。"""
-    return value * 2
+    return int(data["value"]) * 2
 
 
 def main() -> None:
     config = TaskPoolConfig(worker_concurrency=2, node_id="example-node")
     with TaskPool(double, config=config) as pool:
-        task_id = pool.submit(21)
+        task_id = pool.submit({"value": 21})
         print(f"1. 任务结果: {pool.wait_for_result(task_id, timeout=10)}")
 
         exporter = MetricsExporter(pool)

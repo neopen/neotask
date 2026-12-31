@@ -166,3 +166,13 @@ class TestTaskDataAndTtl:
             normalize_ttl(2**63)
         assert excinfo.value.field == "ttl"
         assert normalize_ttl(2**63 - 1) == 2**63 - 1
+
+    def test_data_rejects_non_string_keys(self):
+        with pytest.raises(InvalidTaskFieldError) as excinfo:
+            normalize_task_data({1: "one"})
+        assert excinfo.value.field == "data"
+
+    def test_data_rejects_non_json_serializable_value(self):
+        with pytest.raises(InvalidTaskFieldError) as excinfo:
+            normalize_task_data({"x": object()})
+        assert excinfo.value.field == "data"

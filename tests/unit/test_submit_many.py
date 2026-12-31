@@ -14,7 +14,11 @@ import pytest
 
 from neotask.api.task_pool import TaskPool, TaskPoolConfig
 from neotask.common.constants import redis_key
-from neotask.common.exceptions import BatchSubmitError, QueueFullError
+from neotask.common.exceptions import (
+    BatchSubmitError,
+    InvalidTaskFieldError,
+    QueueFullError,
+)
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.queue.queue_scheduler import QueueScheduler
 from neotask.storage.memory import MemoryQueueRepository, MemoryTaskRepository
@@ -392,14 +396,15 @@ class TestSubmitBatchAtomic:
         finally:
             pool.shutdown(graceful=False)
 
-    def test_sqlite_serialization_failure_leaves_nothing(self, tmp_path):
+    def test_sqlite_non_json_data_rejected_before_write(self, tmp_path):
         config = TaskPoolConfig.sqlite(str(tmp_path / "batch_atomic.db"))
         pool = TaskPool(executor=echo_executor, config=config)
         pool.start()
         pool.pause()
         try:
-            with pytest.raises(BatchSubmitError):
+            with pytest.raises(InvalidTaskFieldError) as exc_info:
                 pool.submit_batch([{"i": 1}, {"bad": object()}])
+            assert exc_info.value.field == "data"
 
             pending = pool._run_coroutine(
                 pool._task_repo.list_by_status(TaskStatus.PENDING, limit=10)

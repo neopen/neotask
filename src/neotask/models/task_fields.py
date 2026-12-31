@@ -284,10 +284,24 @@ def normalize_executor_options(
 
 
 def normalize_task_data(data: Any) -> Dict[str, Any]:
-    """校验任务输入必须是 JSON 对象（Mapping），返回浅拷贝。"""
+    """校验任务输入是 JSON 对象：Mapping、字符串 key 且值可 JSON 序列化。
+
+    返回浅拷贝；非法输入统一抛 ``InvalidTaskFieldError("data")``，避免把
+    序列化失败以裸 ``TypeError`` 抛给调用方，也避免整型 key 在不同后端
+    （内存保留、SQLite 落盘后被改写）间产生不一致。
+    """
     if not isinstance(data, Mapping):
         raise InvalidTaskFieldError("data", "must be a JSON object")
-    return dict(data)
+    normalized = dict(data)
+    if not all(isinstance(key, str) for key in normalized):
+        raise InvalidTaskFieldError("data", "keys must be strings")
+    try:
+        json.dumps(normalized)
+    except (TypeError, ValueError) as exc:
+        raise InvalidTaskFieldError(
+            "data", f"must be JSON serializable ({exc})"
+        ) from exc
+    return normalized
 
 
 def normalize_ttl(ttl: Any) -> int:

@@ -15,13 +15,24 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    cast,
+)
 
 from neotask.common.exceptions import (
     EventCursorExpiredError,
     EventStoreFullError,
     TaskAlreadyExistsError,
 )
+from neotask.core.cost import round_cost
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.config import EventStoreConfig
 from neotask.models.event import (
@@ -46,11 +57,15 @@ from neotask.storage.base import (
     QueueRepository,
     TaskRepository,
     finalize_evaluation_summary,
+    is_reserved_budget_scope_id,
     merge_cost_detail,
+    merge_cost_summary,
     merge_evaluation_detail,
     new_cost_summary,
     new_evaluation_summary,
     normalize_blackboard_scope,
+    record_task_cost,
+    task_budget_scope_keys,
     validate_blackboard_key,
     validate_blackboard_max_entries,
     waiting_timeout_at,
@@ -71,6 +86,8 @@ _TASK_COLUMNS = {
     "estimated_cost", "cost_tracking", "evaluation", "max_cost", "max_tokens",
     "queue_wait_ms", "duration_ms",
     "restore_pending", "task_group", "task_type", "batch_id", "session_id",
+    "agent_id", "agent_version",
+    "budget_scope_id", "budget_scope_max_cost", "budget_scope_max_tokens",
     "tags", "metadata", "max_retries", "retry_delay", "retry_backoff",
     "retry_max_delay", "error_info", "lock_fence", "executor_options",
 }
@@ -85,9 +102,10 @@ _TASK_INSERT_COLUMNS_SQL = (
     "session_id, tags, metadata, max_retries, retry_delay, error_info, "
     "lock_fence, executor_options, progress_step, progress_total_steps, "
     "parent_trigger, retry_backoff, retry_max_delay, max_cost, max_tokens, "
-    "evaluation"
+    "evaluation, agent_id, agent_version, "
+    "budget_scope_id, budget_scope_max_cost, budget_scope_max_tokens"
 )
-_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(42))
+_TASK_INSERT_VALUES_SQL = ", ".join("?" for _ in range(47))
 _TASK_INSERT_SQL = (
     "INSERT OR IGNORE INTO tasks (" + _TASK_INSERT_COLUMNS_SQL + ") "
     "VALUES (" + _TASK_INSERT_VALUES_SQL + ")"
@@ -139,6 +157,13 @@ _NEW_TASK_COLUMNS = (
     ("max_tokens", "INTEGER"),
     # v1.14.0：评估结果 JSON 对象；未评估或旧行按 NULL 读取
     ("evaluation", "TEXT"),
+    # v1.14 P2：智能体身份元数据（可索引）；旧行按 "" 读取
+    ("agent_id", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_version", "TEXT NOT NULL DEFAULT ''"),
+    # v1.14 P2：预算作用域（链级/父子/会话汇总）；旧行按未加入作用域处理
+    ("budget_scope_id", "TEXT NOT NULL DEFAULT ''"),
+    ("budget_scope_max_cost", "REAL"),
+    ("budget_scope_max_tokens", "INTEGER"),
 )
 
 #: 队列表结构与索引：任务仓储的「创建 + 入队」单事务快路径也要用到，
@@ -429,6 +454,11 @@ def _row_to_task(row: Dict[str, Any]) -> Task:
         "task_type": row.get("task_type"),
         "batch_id": row.get("batch_id"),
         "session_id": row.get("session_id"),
+        "agent_id": row.get("agent_id"),
+        "agent_version": row.get("agent_version"),
+        "budget_scope_id": row.get("budget_scope_id"),
+        "budget_scope_max_cost": row.get("budget_scope_max_cost"),
+        "budget_scope_max_tokens": row.get("budget_scope_max_tokens"),
         "tags": row.get("tags"),
         "metadata": row.get("metadata"),
         "max_retries": row.get("max_retries"),
@@ -631,9 +661,15 @@ class SQLiteTaskRepository(TaskRepository):
             "ON task_idempotency(expires_at)",
             "CREATE TABLE IF NOT EXISTS neotask_meta ("
             "key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS budget_scope_retired ("
+            "scope_id TEXT PRIMARY KEY, summary TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_type ON tasks(task_type)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_agent ON tasks(agent_id)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_agent_version ON tasks(agent_version)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_budget_scope "
+            "ON tasks(budget_scope_id)",
             "CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(task_group)",
         )
         for statement in statements:
@@ -816,6 +852,11 @@ class SQLiteTaskRepository(TaskRepository):
                 json.dumps(dict(task.evaluation), ensure_ascii=False, default=str)
                 if task.evaluation else None
             ),
+            getattr(task, 'agent_id', '') or "",
+            getattr(task, 'agent_version', '') or "",
+            getattr(task, 'budget_scope_id', '') or "",
+            getattr(task, 'budget_scope_max_cost', None),
+            getattr(task, 'budget_scope_max_tokens', None),
         )
 
     @staticmethod
@@ -1334,6 +1375,67 @@ class SQLiteTaskRepository(TaskRepository):
 
         return _row_to_task(dict(zip(columns, row)))
 
+    async def _retire_budget_scope_tasks(self, db: Any, task_ids: Sequence[str]) -> None:
+        """删除任务前把其预算作用域用量并入归档表（同事务调用）。"""
+        if not task_ids:
+            return
+        placeholders = ",".join("?" * len(task_ids))
+        cursor = await db.execute(
+            "SELECT task_id, budget_scope_id, estimated_cost, cost_tracking, "
+            f"max_cost, max_tokens FROM tasks WHERE task_id IN ({placeholders})",
+            tuple(task_ids),
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            tracking: Dict[str, Any] = {}
+            raw_tracking = row[3]
+            if isinstance(raw_tracking, str) and raw_tracking:
+                try:
+                    parsed = json.loads(raw_tracking)
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    tracking = parsed
+            task = Task(
+                task_id=str(row[0]),
+                data={},
+                budget_scope_id=str(row[1] or ""),
+                estimated_cost=float(row[2] or 0.0),
+                cost_tracking=tracking,
+                max_cost=row[4],
+                max_tokens=row[5],
+            )
+            for scope_id in task_budget_scope_keys(task):
+                summary = grouped.setdefault(scope_id, new_cost_summary())
+                record_task_cost(summary, task)
+        for scope_id, delta in grouped.items():
+            cursor = await db.execute(
+                "SELECT summary FROM budget_scope_retired WHERE scope_id = ?",
+                (scope_id,),
+            )
+            try:
+                existing_row = await cursor.fetchone()
+            finally:
+                await cursor.close()
+            summary = new_cost_summary()
+            if existing_row:
+                try:
+                    existing = json.loads(existing_row[0])
+                except (TypeError, ValueError):
+                    existing = None
+                if isinstance(existing, dict):
+                    merge_cost_summary(summary, existing)
+            merge_cost_summary(summary, delta)
+            await db.execute(
+                "INSERT OR REPLACE INTO budget_scope_retired (scope_id, summary) "
+                "VALUES (?, ?)",
+                (scope_id, json.dumps(summary, ensure_ascii=False)),
+            )
+
     async def delete(
             self,
             task_id: str,
@@ -1341,15 +1443,9 @@ class SQLiteTaskRepository(TaskRepository):
             events: Sequence[EventDraft] = (),
     ) -> None:
         await self._ensure_init()
-        if not events:
-            await self._conn.execute(
-                "DELETE FROM tasks WHERE task_id = ?", (task_id,)
-            )
-            await self._delete_task_index_rows(self._conn, [task_id])
-            await self._conn.commit()
-            return
 
         async def _transaction(db: Any) -> None:
+            await self._retire_budget_scope_tasks(db, [task_id])
             cursor = await db.execute(
                 "DELETE FROM tasks WHERE task_id = ?", (task_id,)
             )
@@ -1357,7 +1453,7 @@ class SQLiteTaskRepository(TaskRepository):
             await cursor.close()
             if changed > 0:
                 await self._append_events_in_transaction(db, events)
-                await self._delete_task_index_rows(db, [task_id])
+            await self._delete_task_index_rows(db, [task_id])
 
         await self._conn.run_transaction(_transaction)
 
@@ -1367,16 +1463,20 @@ class SQLiteTaskRepository(TaskRepository):
             return 0
 
         await self._ensure_init()
-        placeholders = ",".join("?" * len(task_ids))
-        cursor = await self._conn.execute(
-            f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
-            task_ids
-        )
-        deleted = cursor.rowcount
-        await cursor.close()
-        await self._delete_task_index_rows(self._conn, task_ids)
-        await self._conn.commit()
-        return deleted
+
+        async def _transaction(db: Any) -> int:
+            await self._retire_budget_scope_tasks(db, task_ids)
+            placeholders = ",".join("?" * len(task_ids))
+            cursor = await db.execute(
+                f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
+                task_ids,
+            )
+            deleted = cursor.rowcount
+            await cursor.close()
+            await self._delete_task_index_rows(db, task_ids)
+            return int(deleted)
+
+        return int(await self._conn.run_transaction(_transaction))
 
     async def delete_terminal_before(
             self,
@@ -1473,6 +1573,12 @@ class SQLiteTaskRepository(TaskRepository):
         if query.session_id is not None:
             clauses.append("session_id = ?")
             params.append(query.session_id)
+        if query.agent_id is not None:
+            clauses.append("agent_id = ?")
+            params.append(query.agent_id)
+        if query.agent_version is not None:
+            clauses.append("agent_version = ?")
+            params.append(query.agent_version)
         if query.task_group is not None:
             clauses.append("task_group = ?")
             params.append(query.task_group)
@@ -1765,6 +1871,199 @@ class SQLiteTaskRepository(TaskRepository):
             for row in rows
         ]
 
+    async def _budget_scope_retired_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        await self._ensure_init()
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        cursor = await self._conn.execute(
+            "SELECT summary FROM budget_scope_retired WHERE scope_id = ?",
+            (scope_id,),
+        )
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        if row:
+            try:
+                retired = json.loads(row[0])
+            except (TypeError, ValueError):
+                retired = None
+            if isinstance(retired, dict):
+                merge_cost_summary(summary, retired)
+        return summary
+
+    async def export_budget_scope_retired(
+            self,
+    ) -> Dict[str, Dict[str, Any]]:
+        await self._ensure_init()
+        cursor = await self._conn.execute(
+            "SELECT scope_id, summary FROM budget_scope_retired"
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        result: Dict[str, Dict[str, Any]] = {}
+        for scope_id, raw in rows:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            summary = new_cost_summary()
+            merge_cost_summary(summary, payload)
+            result[str(scope_id)] = summary
+        return result
+
+    async def import_budget_scope_retired(
+            self,
+            entries: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        if not entries:
+            return 0
+        await self._ensure_init()
+        rows = []
+        for scope_id, payload in entries.items():
+            summary = new_cost_summary()
+            merge_cost_summary(summary, payload)
+            rows.append(
+                (str(scope_id), json.dumps(summary, ensure_ascii=False))
+            )
+
+        async def _transaction(db: Any) -> int:
+            await db.executemany(
+                "INSERT OR REPLACE INTO budget_scope_retired "
+                "(scope_id, summary) VALUES (?, ?)",
+                rows,
+            )
+            return len(rows)
+
+        return int(await self._conn.run_transaction(_transaction))
+
+    async def _budget_scope_cost_summary_on(
+            self,
+            conn: Any,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """在给定连接/事务上聚合预算作用域（事务内调用可看到未提交写入）。"""
+        if not scope_id:
+            return new_cost_summary()
+        cursor = await conn.execute(
+            "SELECT summary FROM budget_scope_retired WHERE scope_id = ?",
+            (scope_id,),
+        )
+        try:
+            retired_row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        summary = new_cost_summary()
+        if retired_row:
+            try:
+                retired = json.loads(retired_row[0])
+            except (TypeError, ValueError):
+                retired = None
+            if isinstance(retired, dict):
+                merge_cost_summary(summary, retired)
+        if is_reserved_budget_scope_id(scope_id):
+            where = "WHERE (budget_scope_id = ?)"
+            params: Tuple[Any, ...] = (scope_id,)
+        else:
+            where = "WHERE (budget_scope_id = ? OR task_id = ?)"
+            params = (scope_id, scope_id)
+        cursor = await conn.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(estimated_cost), 0), "
+            "SUM(CASE WHEN estimated_cost <> 0 "
+            "OR (cost_tracking IS NOT NULL AND cost_tracking <> '') "
+            "THEN 1 ELSE 0 END) "
+            f"FROM tasks {where}",
+            params,
+        )
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+
+        if row:
+            summary["task_count"] += int(row[0] or 0)
+            summary["tasks_with_cost"] += int(row[2] or 0)
+            summary["estimated_cost"] = round_cost(
+                float(summary.get("estimated_cost") or 0.0)
+                + float(row[1] or 0.0)
+            )
+
+        cursor = await conn.execute(
+            "SELECT cost_tracking FROM tasks "
+            f"{where} AND cost_tracking IS NOT NULL AND cost_tracking <> ''",
+            params,
+        )
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        for (raw,) in rows:
+            try:
+                detail = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(detail, dict):
+                merge_cost_detail(summary, detail)
+        return summary
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """写入成本字段并在同一写事务内返回作用域聚合（BEGIN IMMEDIATE 串行化）。"""
+        if not scope_id:
+            saved = await self.save_fields(task, fields, events=events)
+            return saved, None
+        await self._ensure_init()
+        columns = [name for name in fields if name in _TASK_COLUMNS]
+        if not columns:
+            return False, None
+        params = [
+            _serialize_field(name, getattr(task, name, None))
+            for name in columns
+        ]
+        self._append_timeout_column(task, columns, params)
+        params.append(task.task_id)
+        statement = (
+            f"UPDATE tasks SET {', '.join(f'{name} = ?' for name in columns)} "
+            "WHERE task_id = ?"
+        )
+
+        async def _transaction(db: Any) -> Tuple[bool, Optional[Dict[str, Any]]]:
+            cursor = await db.execute(statement, params)
+            changed = cursor.rowcount
+            await cursor.close()
+            if changed > 0 and events:
+                await self._append_events_in_transaction(db, events)
+            summary = await self._budget_scope_cost_summary_on(db, scope_id)
+            return bool(changed > 0), summary
+
+        return await self._conn.run_transaction(_transaction)
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """预算作用域聚合：归档台账 + 作用域成员/旧式锚点任务。"""
+        await self._ensure_init()
+        if not scope_id:
+            return new_cost_summary()
+        conn: Any = self._conn
+        return await self._budget_scope_cost_summary_on(conn, scope_id)
+
     async def cost_summary(
             self,
             task_ids=None,
@@ -1798,7 +2097,7 @@ class SQLiteTaskRepository(TaskRepository):
         if row:
             summary["task_count"] = int(row[0] or 0)
             summary["tasks_with_cost"] = int(row[2] or 0)
-            summary["estimated_cost"] = float(row[1] or 0.0)
+            summary["estimated_cost"] = round_cost(row[1] or 0.0)
 
         detail_where = "cost_tracking IS NOT NULL AND cost_tracking <> ''"
         if session_id is not None:

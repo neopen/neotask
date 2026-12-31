@@ -532,6 +532,7 @@ class PeriodicTaskManager:
                         # 检查是否需要执行
                         if instance.next_run and instance.next_run <= now:
                             tasks_to_execute.append((task_id, instance))
+                    self._update_stats()
 
                 # 执行任务
                 for task_id, instance in tasks_to_execute:
@@ -868,6 +869,7 @@ class PeriodicTaskManager:
     async def get_stats(self) -> Dict[str, Any]:
         """获取统计信息"""
         with self._lock:
+            self._update_stats()
             return self._stats.copy()
 
     async def get_execution_history(

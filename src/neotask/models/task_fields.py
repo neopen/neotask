@@ -22,6 +22,9 @@ from neotask.models.retry import RetryPolicy
 TASK_TYPE_MAX_LENGTH = 64
 BATCH_ID_MAX_LENGTH = 128
 SESSION_ID_MAX_LENGTH = 128
+AGENT_ID_MAX_LENGTH = 256
+AGENT_VERSION_MAX_LENGTH = 128
+BUDGET_SCOPE_ID_MAX_LENGTH = 128
 TAG_MAX_LENGTH = 64
 TAGS_MAX_COUNT = 16
 METADATA_MAX_BYTES = 16 * 1024
@@ -181,24 +184,56 @@ def normalize_retry_policy(
 def normalize_budget_fields(
     max_cost: Optional[float],
     max_tokens: Optional[int],
+    *,
+    cost_field: str = "max_cost",
+    tokens_field: str = "max_tokens",
 ) -> Dict[str, Any]:
     """校验预算上限：非负、有限；布尔值拒绝。None 表示不限。"""
     normalized_cost: Optional[float] = max_cost
     if max_cost is not None:
         if isinstance(max_cost, bool) or not isinstance(max_cost, (int, float)):
-            raise InvalidTaskFieldError("max_cost", "must be a number")
+            raise InvalidTaskFieldError(cost_field, "must be a number")
         normalized_cost = float(max_cost)
         if not math.isfinite(normalized_cost):
-            raise InvalidTaskFieldError("max_cost", "must be finite")
+            raise InvalidTaskFieldError(cost_field, "must be finite")
         if normalized_cost < 0:
-            raise InvalidTaskFieldError("max_cost", "must be >= 0")
+            raise InvalidTaskFieldError(cost_field, "must be >= 0")
     normalized_tokens: Optional[int] = max_tokens
     if max_tokens is not None:
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
-            raise InvalidTaskFieldError("max_tokens", "must be an integer")
+            raise InvalidTaskFieldError(tokens_field, "must be an integer")
         if max_tokens < 0:
-            raise InvalidTaskFieldError("max_tokens", "must be >= 0")
+            raise InvalidTaskFieldError(tokens_field, "must be >= 0")
     return {"max_cost": normalized_cost, "max_tokens": normalized_tokens}
+
+
+def normalize_budget_scope_fields(
+    budget_scope_id: Optional[str],
+    budget_scope_max_cost: Optional[float],
+    budget_scope_max_tokens: Optional[int],
+) -> Dict[str, Any]:
+    """校验预算作用域字段；设置域上限时必须同时提供非空 ``budget_scope_id``。"""
+    scope_id = _normalize_text(
+        "budget_scope_id", budget_scope_id, BUDGET_SCOPE_ID_MAX_LENGTH
+    )
+    limits = normalize_budget_fields(
+        budget_scope_max_cost,
+        budget_scope_max_tokens,
+        cost_field="budget_scope_max_cost",
+        tokens_field="budget_scope_max_tokens",
+    )
+    if not scope_id and (
+        limits["max_cost"] is not None or limits["max_tokens"] is not None
+    ):
+        raise InvalidTaskFieldError(
+            "budget_scope_id",
+            "is required when budget scope limits are set",
+        )
+    return {
+        "budget_scope_id": scope_id,
+        "budget_scope_max_cost": limits["max_cost"],
+        "budget_scope_max_tokens": limits["max_tokens"],
+    }
 
 
 def _coerce_retry_policy(retry_policy: Any) -> Optional[RetryPolicy]:
@@ -246,11 +281,29 @@ def normalize_executor_options(
     return normalized
 
 
+def normalize_task_data(data: Any) -> Dict[str, Any]:
+    """校验任务输入必须是 JSON 对象（Mapping），返回浅拷贝。"""
+    if not isinstance(data, Mapping):
+        raise InvalidTaskFieldError("data", "must be a JSON object")
+    return dict(data)
+
+
+def normalize_ttl(ttl: Any) -> int:
+    """校验结果保留期：必须是非 bool 的正整数（秒）。"""
+    if isinstance(ttl, bool) or not isinstance(ttl, int):
+        raise InvalidTaskFieldError("ttl", "must be an integer > 0")
+    if ttl <= 0:
+        raise InvalidTaskFieldError("ttl", "must be > 0")
+    return ttl
+
+
 def normalize_submission_fields(
     *,
     task_type: Optional[str] = None,
     batch_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    agent_version: Optional[str] = None,
     tags: Optional[Iterable[str]] = None,
     metadata: Optional[Mapping[str, Any]] = None,
     max_retries: Optional[int] = None,
@@ -259,10 +312,16 @@ def normalize_submission_fields(
     retry_policy: Optional[Any] = None,
     max_cost: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    budget_scope_id: Optional[str] = None,
+    budget_scope_max_cost: Optional[float] = None,
+    budget_scope_max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """一次性归一化 v1.7 / v1.8 / v1.11 / v1.13 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
+    """一次性归一化 v1.7 / v1.8 / v1.11 / v1.13 / v1.14 提交字段；任一字段非法即抛 ``InvalidTaskFieldError``。"""
     normalized_retries, normalized_delay = normalize_retry_policy(max_retries, retry_delay)
     budget = normalize_budget_fields(max_cost, max_tokens)
+    scope = normalize_budget_scope_fields(
+        budget_scope_id, budget_scope_max_cost, budget_scope_max_tokens
+    )
     policy = _coerce_retry_policy(retry_policy)
     retry_backoff = ""
     retry_max_delay = None
@@ -295,6 +354,10 @@ def normalize_submission_fields(
         "task_type": _normalize_text("task_type", task_type, TASK_TYPE_MAX_LENGTH),
         "batch_id": _normalize_text("batch_id", batch_id, BATCH_ID_MAX_LENGTH),
         "session_id": _normalize_text("session_id", session_id, SESSION_ID_MAX_LENGTH),
+        "agent_id": _normalize_text("agent_id", agent_id, AGENT_ID_MAX_LENGTH),
+        "agent_version": _normalize_text(
+            "agent_version", agent_version, AGENT_VERSION_MAX_LENGTH
+        ),
         "tags": normalize_tags(tags),
         "metadata": normalize_metadata(metadata),
         "max_retries": normalized_retries,
@@ -304,11 +367,15 @@ def normalize_submission_fields(
         "executor_options": normalize_executor_options(executor_options),
         "max_cost": budget["max_cost"],
         "max_tokens": budget["max_tokens"],
+        "budget_scope_id": scope["budget_scope_id"],
+        "budget_scope_max_cost": scope["budget_scope_max_cost"],
+        "budget_scope_max_tokens": scope["budget_scope_max_tokens"],
     }
 
 
 BATCH_ENTRY_FIELDS = frozenset({
     "data", "priority", "ttl", "task_type", "batch_id", "session_id",
+    "agent_id", "agent_version",
     "tags", "metadata",
     "max_retries", "retry_delay", "retry_policy", "executor_options",
     "max_cost", "max_tokens",

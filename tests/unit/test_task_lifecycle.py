@@ -15,10 +15,17 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from neotask.common.exceptions import TaskNotFoundError, TaskAlreadyExistsError
+from neotask.common.exceptions import (
+    TaskAlreadyExistsError,
+    TaskCancelledError,
+    TaskFailedError,
+    TaskNotFoundError,
+    TaskSchedulerError,
+)
 from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.models.task import Task, TaskStatus, TaskPriority
+from neotask.storage.memory import MemoryTaskRepository
 
 
 class TestTaskLifecycleManager:
@@ -670,6 +677,39 @@ class TestTaskLifecycleEdgeCases:
         for i in range(50):
             task = await lifecycle_manager.get_task(f"concurrent_{i}")
             assert task.status == TaskStatus.SUCCESS
+
+
+class TestWaitForTaskStructuredErrors:
+    async def test_failed_task_raises_task_failed_error(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        task = await manager.create_task({"n": 1}, task_id="fail-structured")
+        await manager.start_task(task.task_id, "worker-1")
+        await manager.fail_task(
+            task.task_id,
+            "boom",
+            error_info={"code": "HANDLER_ERROR", "retryable": True},
+            failure_reason="qa_failed",
+        )
+        with pytest.raises(TaskFailedError) as excinfo:
+            await manager.wait_for_task(task.task_id, timeout=1)
+        error = excinfo.value
+        assert isinstance(error, TaskSchedulerError)
+        assert str(error) == "boom"
+        assert error.task_id == task.task_id
+        assert error.error_info == {"code": "HANDLER_ERROR", "retryable": True}
+        assert error.failure_reason == "qa_failed"
+
+    async def test_cancelled_task_raises_task_cancelled_error(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        task = await manager.create_task({"n": 2}, task_id="cancel-structured")
+        await manager.start_task(task.task_id, "worker-1")
+        assert await manager.cancel_task(task.task_id) is True
+        with pytest.raises(TaskCancelledError) as excinfo:
+            await manager.wait_for_task(task.task_id, timeout=1)
+        error = excinfo.value
+        assert isinstance(error, TaskSchedulerError)
+        assert str(error) == "Task was cancelled"
+        assert error.task_id == task.task_id
 
 
 if __name__ == "__main__":

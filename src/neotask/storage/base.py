@@ -23,11 +23,13 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
 )
 
+from neotask.core.cost import round_cost
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.event import (
     EventDeadLetter,
@@ -117,13 +119,81 @@ def record_cost_values(
 
     summary["tasks_with_cost"] += 1
     merge_cost_detail(summary, cost)
-    summary["estimated_cost"] += float(estimated_cost or 0.0)
+    summary["estimated_cost"] = round_cost(
+        float(summary.get("estimated_cost") or 0.0)
+        + float(estimated_cost or 0.0)
+    )
 
 
 def record_task_cost(summary: Dict[str, Any], task: Task) -> None:
     """累加单个任务的成本（``task_count`` 计入所有任务）"""
     summary["task_count"] += 1
     record_cost_values(summary, task.cost_tracking, task.estimated_cost)
+
+
+def merge_cost_summary(
+        summary: Dict[str, Any],
+        other: Optional[Mapping[str, Any]],
+) -> None:
+    """把一份成本汇总并入 ``summary``（含任务计数与币种合并）。"""
+    if not other:
+        return
+    for key in (
+        "task_count",
+        "tasks_with_cost",
+        "tokens_in",
+        "tokens_out",
+        "api_calls",
+    ):
+        summary[key] = int(summary.get(key) or 0) + int(other.get(key) or 0)
+    summary["estimated_cost"] = round_cost(
+        float(summary.get("estimated_cost") or 0.0)
+        + float(other.get("estimated_cost") or 0.0)
+    )
+    currency = str(other.get("currency") or "")
+    if currency:
+        current = str(summary.get("currency") or "")
+        if not current:
+            summary["currency"] = currency
+        elif current != currency:
+            summary["currency"] = "MIXED"
+
+
+#: 系统生成的作用域前缀：这些命名空间不允许依赖 ``task_id == scope_id`` 的
+#: 旧式锚点回退，避免用户自定义 task_id 与作用域 ID 碰撞时被计入汇总。
+_RESERVED_BUDGET_SCOPE_PREFIXES = ("session:", "chain:")
+
+
+def is_reserved_budget_scope_id(scope_id: str) -> bool:
+    """作用域 ID 是否属于系统保留命名空间。"""
+    return isinstance(scope_id, str) and scope_id.startswith(
+        _RESERVED_BUDGET_SCOPE_PREFIXES
+    )
+
+
+def task_matches_budget_scope(task: Task, scope_id: str) -> bool:
+    """任务是否属于预算作用域（显式成员或兼容旧父任务锚点）。"""
+    if not scope_id:
+        return False
+    if task.budget_scope_id == scope_id:
+        return True
+    return (
+        task.task_id == scope_id
+        and not is_reserved_budget_scope_id(scope_id)
+    )
+
+
+def task_budget_scope_keys(task: Task) -> Tuple[str, ...]:
+    """任务被清理时需要归档成本的作用域键。"""
+    if task.budget_scope_id:
+        return (task.budget_scope_id,)
+    if (
+        task.task_id
+        and not is_reserved_budget_scope_id(task.task_id)
+        and (task.max_cost is not None or task.max_tokens is not None)
+    ):
+        return (task.task_id,)
+    return ()
 
 
 def new_evaluation_summary() -> Dict[str, Any]:
@@ -674,6 +744,76 @@ class TaskRepository(ABC):
                     if session_id is not None and task.session_id != session_id:
                         continue
                     record_task_cost(summary, task)
+                if len(tasks) < 1000:
+                    break
+                offset += len(tasks)
+        return summary
+
+    async def _budget_scope_retired_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """已清理终态任务归档的作用域用量（默认空；内置后端覆盖持久化）。"""
+        return new_cost_summary()
+
+    async def export_budget_scope_retired(
+            self,
+    ) -> Dict[str, Dict[str, Any]]:
+        """导出已清理终态任务的预算作用域归档台账（默认空）。"""
+        return {}
+
+    async def import_budget_scope_retired(
+            self,
+            entries: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        """写入预算作用域归档台账；默认忽略，内置后端覆盖持久化。"""
+        return 0
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """持久化成本字段，并返回同一原子视图内的预算作用域聚合。
+
+        ``scope_id`` 非空时，内置后端保证「写入本次成本」与「按作用域汇总」
+        之间不会被同一作用域内其它任务的成本写入穿插（memory 锁 / SQLite
+        事务 / Redis 分布式互斥），供预算判定避免并发过度击杀。返回值
+        ``(saved, scope_summary)``；``scope_id`` 为空时 summary 为 ``None``。
+        默认实现退化为先写后查（非原子，仅供自定义后端兜底）。
+        """
+        saved = await self.save_fields(task, fields, events=events)
+        summary = None
+        if scope_id:
+            summary = await self.budget_scope_cost_summary(scope_id)
+        return saved, summary
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """聚合预算作用域内的成本与 Token 用量。
+
+        作用域成员为 ``budget_scope_id == scope_id`` 的任务；旧式父任务锚点
+        （``task_id == scope_id``，非 ``session:`` / ``chain:`` 保留前缀）也计入。
+        已被清理的终态成员成本从后端归档台账中并入，避免清理后预算被绕过。
+        """
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        merge_cost_summary(
+            summary, await self._budget_scope_retired_summary(scope_id)
+        )
+        for status in TaskStatus:
+            offset = 0
+            while True:
+                tasks = await self.list_by_status(status, limit=1000, offset=offset)
+                for task in tasks:
+                    if task_matches_budget_scope(task, scope_id):
+                        record_task_cost(summary, task)
                 if len(tasks) < 1000:
                     break
                 offset += len(tasks)

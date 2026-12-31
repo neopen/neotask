@@ -27,13 +27,14 @@ from neotask.utils.dedicated_loop import DedicatedLoopError, get_shared_loop, ru
 DatabasePath = Union[str, Path]
 
 #: 连接级默认 PRAGMA。
+#: - ``busy_timeout`` 必须最先设置：并发建连时后续 PRAGMA（尤其切 WAL）可能
+#:   需要等锁，需要 busy handler 生效而不是立刻抛 ``database is locked``；
 #: - ``journal_mode=WAL``：允许读写并发，避免写事务阻塞读取；
-#: - ``synchronous=NORMAL``：WAL 下不再每次提交都 fsync，写入吞吐提升一个量级；
-#: - ``busy_timeout``：并发写遇到锁时等待而不是立刻抛 ``database is locked``。
+#: - ``synchronous=NORMAL``：WAL 下不再每次提交都 fsync，写入吞吐提升一个量级。
 DEFAULT_PRAGMAS: Tuple[str, ...] = (
+    "PRAGMA busy_timeout=30000",
     "PRAGMA journal_mode=WAL",
     "PRAGMA synchronous=NORMAL",
-    "PRAGMA busy_timeout=30000",
 )
 
 
@@ -198,6 +199,8 @@ class LoopBoundSQLiteConnection:
         self._write_conn: Optional[aiosqlite.Connection] = None
         self._read_conn: Optional[aiosqlite.Connection] = None
         self._bound_loop: Optional[asyncio.AbstractEventLoop] = None
+        # 建连串行锁：在专用 loop 内惰性创建，避免并发协程重复建连与 PRAGMA 竞争
+        self._connect_lock: Optional[asyncio.Lock] = None
         # 写串行锁：在专用 loop 内惰性创建。所有写操作（含批量事务）共用一把锁，
         # 杜绝多个协程的 BEGIN/COMMIT 在同一写连接上交错（见 executemany_transaction）。
         self._write_lock: Optional[asyncio.Lock] = None
@@ -259,6 +262,12 @@ class LoopBoundSQLiteConnection:
         self._gc_flusher = None
         self._gc_loop = None
 
+    def _connect_lock_on_loop(self) -> asyncio.Lock:
+        """返回建连串行锁，必要时创建（必须在专用 loop 内调用）。"""
+        if self._connect_lock is None:
+            self._connect_lock = asyncio.Lock()
+        return self._connect_lock
+
     def _write_lock_on_loop(self) -> asyncio.Lock:
         """返回写串行锁，必要时创建（必须在专用 loop 内调用）。
 
@@ -288,22 +297,35 @@ class LoopBoundSQLiteConnection:
         多条连接同时写同一个库文件。
         """
         attr = "_read_conn" if readonly else "_write_conn"
-        if getattr(self, attr) is None:
+        existing = getattr(self, attr)
+        if existing is not None:
+            return existing
+        async with self._connect_lock_on_loop():
+            existing = getattr(self, attr)
+            if existing is not None:
+                return existing
             conn = await aiosqlite.connect(self._database, **self._connect_kwargs)
-            if getattr(self, attr) is not None:  # 并发情况下已有连接，丢弃重复的
-                await conn.close()
-            else:
+            try:
                 if self._row_factory is not None:
                     conn.row_factory = self._row_factory
-                setattr(self, attr, conn)
-                # 连接建立后立即应用 PRAGMA（必须在任何业务读写之前）。
+                # 连接建立后立即应用 PRAGMA（必须在任何业务读写之前），全部完成
+                # 后才发布到实例属性。若提前发布，并发协程会用未初始化的连接
+                # 开启事务，随后 PRAGMA synchronous 报「Safety level may not be
+                # changed inside a transaction」。
                 # PRAGMA 会返回结果行，游标必须显式关闭：未关闭的语句会一直持有
                 # 读事务，后续写会被当作「读转写升级」而绕过 busy_timeout。
                 for pragma in self._pragmas:
                     pragma_cursor = await conn.execute(pragma)
                     await pragma_cursor.close()
                 await conn.commit()
-        return getattr(self, attr)
+            except BaseException:
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
+                raise
+            setattr(self, attr, conn)
+            return conn
 
     async def _run(
             self,
@@ -321,6 +343,7 @@ class LoopBoundSQLiteConnection:
                 self._write_conn = None
                 self._read_conn = None
                 # 旧锁绑定在已关闭的 loop 上，随连接一起丢弃，在新 loop 重建
+                self._connect_lock = None
                 self._write_lock = None
                 self._read_lock = None
                 self._reset_group_state()
@@ -787,6 +810,7 @@ class LoopBoundSQLiteConnection:
         self._write_conn = None
         self._read_conn = None
         self._bound_loop = None
+        self._connect_lock = None
         self._write_lock = None
         self._read_lock = None
         self._explicit_transaction = False
@@ -817,7 +841,11 @@ class LoopBoundSQLiteConnection:
             async def _close_connection(target=conn) -> None:
                 await target.close()
 
-            await run_on_loop(_close_connection, loop=loop)
+            try:
+                await run_on_loop(_close_connection, loop=loop)
+            except DedicatedLoopError:
+                # loop 已退出：连接随 aiosqlite 线程释放，不阻塞停机
+                break
 
     async def __aenter__(self) -> "LoopBoundSQLiteConnection":
 

@@ -62,6 +62,37 @@ class TaskAlreadyExistsError(TaskSchedulerError):
         self.task_id = task_id
 
 
+class TaskFailedError(TaskSchedulerError):
+    """等待任务结果时任务以 ``failed`` 终态结束。
+
+    Attributes:
+        task_id: 任务 ID
+        error_info: 结构化错误信息（``Task.error_info``，可能为 None）
+        failure_reason: 失败原因分类（``Task.failure_reason``，可能为 None）
+    """
+
+    def __init__(
+            self,
+            task_id: str,
+            message: Optional[str] = None,
+            *,
+            error_info: Optional[dict] = None,
+            failure_reason: Optional[str] = None,
+    ):
+        super().__init__(message or "Task failed")
+        self.task_id = task_id
+        self.error_info = error_info
+        self.failure_reason = failure_reason
+
+
+class TaskCancelledError(TaskSchedulerError):
+    """等待任务结果时任务被取消。"""
+
+    def __init__(self, task_id: str, message: str = "Task was cancelled"):
+        super().__init__(message)
+        self.task_id = task_id
+
+
 class NonRetryableError(Exception):
     """任务处理函数抛出的不可重试异常（v1.13 C3）。
 

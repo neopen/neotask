@@ -57,10 +57,11 @@ def _sqlite_pragmas(config: StorageConfig) -> Tuple[str, ...]:
     if synchronous not in _VALID_SYNCHRONOUS:
         synchronous = "NORMAL"
     busy_timeout_ms = max(0, int(config.sqlite_busy_timeout * 1000))
+    # busy_timeout 必须排在最前：并发建连时 journal_mode 切换等可能等锁
     return (
+        f"PRAGMA busy_timeout={busy_timeout_ms}",
         "PRAGMA journal_mode=WAL" if config.sqlite_wal else "PRAGMA journal_mode=DELETE",
         f"PRAGMA synchronous={synchronous}",
-        f"PRAGMA busy_timeout={busy_timeout_ms}",
     )
 
 

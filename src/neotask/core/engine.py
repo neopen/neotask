@@ -55,6 +55,7 @@ from neotask.event.durable import DurableEventDispatcher
 from neotask.executor.base import TaskExecutor
 from neotask.executor.factory import ExecutorFactory, ExecutorType
 from neotask.models.config import (
+    BudgetLimit,
     EventStoreConfig,
     GroupLimit,
     StorageType,
@@ -62,6 +63,7 @@ from neotask.models.config import (
     coerce_event_store,
     coerce_group_limit,
     coerce_group_limits,
+    coerce_session_budgets,
 )
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
@@ -150,6 +152,9 @@ class EngineConfig:
     # 锁配置
     lock_type: str = "memory"
 
+    #: v1.14 P2 Session 级预算：session_id -> BudgetLimit/字典
+    session_budgets: Dict[str, BudgetLimit] = field(default_factory=dict)
+
     # 监控配置
     enable_metrics: bool = True
     metrics_interval: int = 60
@@ -170,6 +175,7 @@ class EngineConfig:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
         self.event_store = coerce_event_store(self.event_store)
+        self.session_budgets = coerce_session_budgets(self.session_budgets)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
@@ -203,12 +209,12 @@ class TaskEngine:
     设计模式：Builder Pattern - 支持链式配置
 
     使用示例：
-        >>> engine = TaskEngine()
-        >>> engine.configure(EngineConfig(storage_type=StorageType.REDIS, redis_url="redis://..."))
-        >>> await engine.start()
-        >>> task_id = await engine.submit({"data": "value"})
-        >>> result = await engine.wait(task_id)
-        >>> await engine.stop()
+        >>> engine = TaskEngine(
+        ...     EngineConfig(storage_type=StorageType.REDIS, redis_url="redis://...")
+        ... )
+        >>> async with engine:
+        ...     task_id = await engine.submit({"data": "value"})
+        ...     result = await engine.wait(task_id)
     """
 
     def __init__(
@@ -322,7 +328,8 @@ class TaskEngine:
         # 6. 初始化分发器
         self._dispatcher = TaskDispatcher(
             lifecycle_manager=self._lifecycle_manager,
-            queue_scheduler=self._queue_scheduler
+            queue_scheduler=self._queue_scheduler,
+            session_budgets=self.config.session_budgets,
         )
         self._dependency_manager = DependencyManager(
             lifecycle_manager=self._lifecycle_manager,
@@ -495,6 +502,15 @@ class TaskEngine:
                 )
             await run_uninterruptibly(self._stop_task)
 
+    async def __aenter__(self) -> "TaskEngine":
+        """异步上下文管理器入口：启动引擎并返回自身。"""
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        """异步上下文管理器出口：停止引擎并等待清理完成。"""
+        await self.stop()
+
     async def _stop(self, graceful: bool, timeout: float) -> None:
         self._running = False
         info("Stopping TaskEngine...")
@@ -582,6 +598,8 @@ class TaskEngine:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -637,6 +655,8 @@ class TaskEngine:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -859,11 +879,14 @@ class TaskEngine:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交任务（条目可带 max_cost / max_tokens 结构化字段）"""
         self._check_group(group)
         normalize_submission_fields(
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             max_cost=max_cost, max_tokens=max_tokens
         )
         task_ids = []
@@ -882,12 +905,17 @@ class TaskEngine:
                     kwargs["max_tokens"] = max_tokens
                 if "session_id" not in kwargs:
                     kwargs["session_id"] = session_id
+                if "agent_id" not in kwargs:
+                    kwargs["agent_id"] = agent_id
+                if "agent_version" not in kwargs:
+                    kwargs["agent_version"] = agent_version
                 task_id = await self.submit(data, group=group, **kwargs)
             else:
                 task_id = await self.submit(
                     data, priority=priority, group=group,
                     max_cost=max_cost, max_tokens=max_tokens,
                     session_id=session_id,
+                    agent_id=agent_id, agent_version=agent_version,
                 )
             task_ids.append(task_id)
         return task_ids

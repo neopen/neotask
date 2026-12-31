@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import sys
 import threading
 from typing import Any, Awaitable, Callable, Dict, Optional, Set
 
@@ -23,6 +24,31 @@ CoroutineFactory = Callable[[], Awaitable[Any]]
 
 # 后台线程启动后等待 loop 真正进入 run_forever 的上限（秒）
 _STARTUP_TIMEOUT = 10.0
+
+
+def _new_loop() -> asyncio.AbstractEventLoop:
+    """创建专用 I/O loop。
+
+    Windows 上显式使用 SelectorEventLoop：Proactor 下关闭仍有重叠 I/O 的
+    socket 可能抛 WinError 995 并把 run_forever 直接打死；专用 loop 只跑
+    Redis / SQLite 协程，不依赖 Proactor 的命名管道/子进程能力。
+    """
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop()
+    return asyncio.new_event_loop()
+
+
+async def _drain_pending_tasks() -> None:
+    """取消当前 loop 中所有未完成任务并等待收尾（用于 loop 死亡后的清理）。"""
+    current = asyncio.current_task()
+    pending = [
+        task for task in asyncio.all_tasks()
+        if task is not current and not task.done()
+    ]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 class DedicatedLoopError(RuntimeError):
@@ -136,7 +162,7 @@ class DedicatedLoopRunner:
             if old is not None:
                 self._retire(old)
 
-            loop = asyncio.new_event_loop()
+            loop = _new_loop()
             ready = threading.Event()
             thread = threading.Thread(
                 target=self._run,
@@ -170,6 +196,13 @@ class DedicatedLoopRunner:
             # 即便 close() 卡住，后续调用也不会再投递到这个 loop。
             self._retire(loop)
             ready.set()
+            # 以空循环驱动一次 loop：把排队中的 call_soon（run_coroutine_threadsafe
+            # 创建 Task 的回调）落地后取消，避免 loop.close() 丢弃未 await 的协程
+            try:  # pragma: no cover - 仅在线程退出时执行
+                asyncio.set_event_loop(loop)
+                loop.run_until_complete(_drain_pending_tasks())
+            except Exception:
+                pass
             try:  # pragma: no cover - 仅在线程退出时执行
                 loop.close()
             except Exception:

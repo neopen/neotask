@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
+from neotask.cli.commands._storage_guard import require_existing_sqlite
 from neotask.models.config import StorageConfig
 from neotask.models.task import TaskStatus
 
@@ -134,6 +135,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config = _storage_config(args, parser)
 
     try:
+        require_existing_sqlite(config)
         bundle = asyncio.run(_build_bundle(config, args.limit))
     except ImportError as exc:
         print(f"诊断依赖缺失：{exc}", file=sys.stderr)

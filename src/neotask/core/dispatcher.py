@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/4/8 00:00
 """
 
+import hashlib
 import time
 from typing import (
     Any,
@@ -31,6 +32,7 @@ from neotask.common.exceptions import (
 )
 from neotask.common.logger import debug, is_debug_enabled, warning
 from neotask.core.lifecycle import TaskLifecycleManager
+from neotask.models.config import BudgetLimit, coerce_session_budgets
 from neotask.models.idempotency import (
     IdempotencyRecord,
     build_request_digest,
@@ -39,8 +41,11 @@ from neotask.models.idempotency import (
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
+    BUDGET_SCOPE_ID_MAX_LENGTH,
     normalize_checkpoint_rollback_reason,
     normalize_submission_fields,
+    normalize_task_data,
+    normalize_ttl,
     resolve_parent_trigger,
     split_batch_entry,
     validate_idempotency_key,
@@ -64,11 +69,82 @@ class TaskDispatcher:
         self,
         lifecycle_manager: TaskLifecycleManager,
         queue_scheduler: QueueScheduler,
-        node_id: str = "default"
+        node_id: str = "default",
+        session_budgets: Optional[Mapping[str, Any]] = None,
     ):
         self._lifecycle = lifecycle_manager
         self._queue = queue_scheduler
         self._node_id = node_id
+        self._session_budgets: Dict[str, BudgetLimit] = coerce_session_budgets(
+            session_budgets
+        )
+
+    async def resolve_budget_scope(
+        self,
+        fields: Dict[str, Any],
+        parent_task_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """为任务解析预算作用域并原地补齐字段。
+
+        优先级：显式作用域（链级预算）> 父任务作用域/父任务预算锚点 >
+        会话预算配置。父任务带任务级预算上限而尚无作用域时，先把父任务
+        升级为锚点，再让子任务继承同一作用域上限。
+        """
+        if fields.get("budget_scope_id"):
+            return fields
+        if parent_task_id:
+            parent = await self._lifecycle.get_task(
+                parent_task_id, refresh=True
+            )
+            if parent is not None:
+                if parent.budget_scope_id:
+                    fields["budget_scope_id"] = parent.budget_scope_id
+                    fields["budget_scope_max_cost"] = (
+                        parent.budget_scope_max_cost
+                    )
+                    fields["budget_scope_max_tokens"] = (
+                        parent.budget_scope_max_tokens
+                    )
+                    return fields
+                if (
+                    parent.max_cost is not None
+                    or parent.max_tokens is not None
+                ):
+                    anchored = await self._lifecycle.ensure_budget_scope_anchor(
+                        parent
+                    )
+                    if anchored:
+                        fields["budget_scope_id"] = parent.task_id
+                        fields["budget_scope_max_cost"] = (
+                            parent.budget_scope_max_cost
+                        )
+                        fields["budget_scope_max_tokens"] = (
+                            parent.budget_scope_max_tokens
+                        )
+                        return fields
+        return self.apply_session_budget_scope(fields)
+
+    def apply_session_budget_scope(
+        self,
+        fields: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """按会话预算配置为未加入作用域的任务补充会话级作用域字段。"""
+        if fields.get("budget_scope_id"):
+            return fields
+        session_id = fields.get("session_id") or ""
+        if not session_id:
+            return fields
+        limit = self._session_budgets.get(session_id)
+        if limit is None:
+            return fields
+        scope_id = f"session:{session_id}"
+        if len(scope_id) > BUDGET_SCOPE_ID_MAX_LENGTH:
+            digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+            scope_id = f"session:{digest}"
+        fields["budget_scope_id"] = scope_id
+        fields["budget_scope_max_cost"] = limit.max_cost
+        fields["budget_scope_max_tokens"] = limit.max_tokens
+        return fields
 
     async def resolve_dependency_block(
         self,
@@ -114,6 +190,8 @@ class TaskDispatcher:
         task_type: Optional[str] = None,
         batch_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
         tags: Optional[Iterable[str]] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         max_retries: Optional[int] = None,
@@ -124,6 +202,11 @@ class TaskDispatcher:
         retry_policy: Optional[Union[RetryPolicy, Mapping[str, Any]]] = None,
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        budget_scope_id: Optional[str] = None,
+        budget_scope_max_cost: Optional[float] = None,
+        budget_scope_max_tokens: Optional[int] = None,
+        idempotency_ignore_budget_scope_id: bool = False,
+        idempotency_outcome: Optional[Dict[str, bool]] = None,
     ) -> str:
         """分发任务
 
@@ -143,6 +226,8 @@ class TaskDispatcher:
             task_type: 业务类型（v1.7，≤64 字符）
             batch_id: 业务批次 ID（v1.7，≤128 字符）
             session_id: 会话 ID（v1.14，≤128 字符）
+            agent_id: 智能体 ID（v1.14 P2，≤256 字符）
+            agent_version: 智能体版本（v1.14 P2，≤128 字符）
             tags: 业务标签（v1.7，≤16 个，每个 ≤64 字符，自动去重）
             metadata: 业务元数据（v1.7，JSON 对象，序列化 ≤16 KiB）
             max_retries: 单任务重试次数覆盖（v1.7）
@@ -157,6 +242,8 @@ class TaskDispatcher:
         """
         # 公开入口严格校验：系统保留带不对用户开放，越界值直接拒绝
         priority_enum = TaskPriority.coerce(priority)
+        data = normalize_task_data(data)
+        ttl = normalize_ttl(ttl)
         parent_task_id, parent_trigger = resolve_parent_trigger(
             parent_task_id=parent_task_id,
             parent_trigger=parent_trigger,
@@ -166,6 +253,8 @@ class TaskDispatcher:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -174,12 +263,16 @@ class TaskDispatcher:
             retry_policy=retry_policy,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            budget_scope_id=budget_scope_id,
+            budget_scope_max_cost=budget_scope_max_cost,
+            budget_scope_max_tokens=budget_scope_max_tokens,
         )
         idempotency_key = validate_idempotency_key(idempotency_key)
 
         blocked = await self.resolve_dependency_block(
             parent_task_id, parent_trigger
         )
+        fields = await self.resolve_budget_scope(fields, parent_task_id)
         if blocked:
             # 延迟/断点续跑路径都会在父成功前直接入队，语义冲突
             if delay > 0:
@@ -207,6 +300,8 @@ class TaskDispatcher:
                 idempotency_key=idempotency_key,
                 idempotency_ttl=idempotency_ttl,
                 blocked=blocked,
+                ignore_budget_scope_id=idempotency_ignore_budget_scope_id,
+                outcome=idempotency_outcome,
             )
 
         # 父任务未终态：先落库为 PENDING 但不入队，等父成功后再释放。
@@ -348,6 +443,8 @@ class TaskDispatcher:
         idempotency_key: str,
         idempotency_ttl: int,
         blocked: bool = False,
+        ignore_budget_scope_id: bool = False,
+        outcome: Optional[Dict[str, bool]] = None,
     ) -> str:
         """幂等提交：创建 + 入队 + 记录在同一存储操作内完成。"""
         if self._queue.is_disabled:
@@ -364,6 +461,8 @@ class TaskDispatcher:
             task_type=fields["task_type"],
             batch_id=fields["batch_id"],
             session_id=fields["session_id"],
+            agent_id=fields["agent_id"],
+            agent_version=fields["agent_version"],
             tags=fields["tags"],
             metadata=fields["metadata"],
             max_retries=fields["max_retries"],
@@ -375,6 +474,11 @@ class TaskDispatcher:
             retry_max_delay=fields["retry_max_delay"],
             max_cost=fields["max_cost"],
             max_tokens=fields["max_tokens"],
+            budget_scope_id=(
+                None if ignore_budget_scope_id else fields["budget_scope_id"]
+            ),
+            budget_scope_max_cost=fields["budget_scope_max_cost"],
+            budget_scope_max_tokens=fields["budget_scope_max_tokens"],
         ))
         expires_at = time.time() + max(0, int(idempotency_ttl))
 
@@ -414,8 +518,11 @@ class TaskDispatcher:
                 idempotency_key=idempotency_key,
                 request_digest=digest,
                 expires_at=expires_at,
+                outcome=outcome,
             )
         if result.duplicate:
+            if outcome is not None:
+                outcome["duplicate"] = True
             if is_debug_enabled():
                 debug(
                     f"Idempotent submit hit duplicate key={idempotency_key}, "
@@ -436,6 +543,8 @@ class TaskDispatcher:
             raise QueueFullError(self._queue.max_size)
 
         self._queue.notify_tasks_available()
+        if outcome is not None:
+            outcome["duplicate"] = False
         return task.task_id
 
     async def _dispatch_idempotent_fallback(
@@ -447,6 +556,7 @@ class TaskDispatcher:
         idempotency_key: str,
         request_digest: str,
         expires_at: float,
+        outcome: Optional[Dict[str, bool]] = None,
     ) -> str:
         """非原子后端的幂等回退：查记录 → 正常创建入队 → 补写记录。
 
@@ -457,6 +567,8 @@ class TaskDispatcher:
         record = await self._lifecycle.get_idempotency_record(idempotency_key)
         if record is not None and not record.is_expired(now):
             if record.request_digest == request_digest:
+                if outcome is not None:
+                    outcome["duplicate"] = True
                 return record.task_id
             raise IdempotencyConflictError(
                 idempotency_key,
@@ -479,6 +591,8 @@ class TaskDispatcher:
                 task_type=task.task_type,
                 batch_id=task.batch_id,
                 session_id=task.session_id,
+                agent_id=task.agent_id,
+                agent_version=task.agent_version,
                 tags=list(task.tags or []),
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
@@ -491,6 +605,9 @@ class TaskDispatcher:
                 ),
                 max_cost=task.max_cost,
                 max_tokens=task.max_tokens,
+                budget_scope_id=task.budget_scope_id,
+                budget_scope_max_cost=task.budget_scope_max_cost,
+                budget_scope_max_tokens=task.budget_scope_max_tokens,
             )
         else:
             created, queued = await self._lifecycle.create_task_and_enqueue(
@@ -507,6 +624,8 @@ class TaskDispatcher:
                 task_type=task.task_type,
                 batch_id=task.batch_id,
                 session_id=task.session_id,
+                agent_id=task.agent_id,
+                agent_version=task.agent_version,
                 tags=list(task.tags or []),
                 metadata=dict(task.metadata or {}),
                 max_retries=task.max_retries,
@@ -519,6 +638,9 @@ class TaskDispatcher:
                 ),
                 max_cost=task.max_cost,
                 max_tokens=task.max_tokens,
+                budget_scope_id=task.budget_scope_id,
+                budget_scope_max_cost=task.budget_scope_max_cost,
+                budget_scope_max_tokens=task.budget_scope_max_tokens,
             )
             if not queued:
                 reason = (
@@ -549,6 +671,8 @@ class TaskDispatcher:
             )
 
         self._queue.notify_tasks_available()
+        if outcome is not None:
+            outcome["duplicate"] = False
         return created.task_id
 
     async def dispatch_batch(
@@ -560,6 +684,8 @@ class TaskDispatcher:
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发任务（默认全有或全无）
 
@@ -577,7 +703,8 @@ class TaskDispatcher:
         return await self.dispatch_batch_atomic(
             tasks, priority=priority, partial_on_error=partial_on_error,
             group=group, max_cost=max_cost, max_tokens=max_tokens,
-            session_id=session_id,
+            session_id=session_id, agent_id=agent_id,
+            agent_version=agent_version,
         )
 
     def _normalize_batch_specs(
@@ -589,18 +716,24 @@ class TaskDispatcher:
             max_cost: Optional[float],
             max_tokens: Optional[int],
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """把批量条目归一化为构造参数；兼容原始 task.data 与结构化条目。"""
-        batch_fields = normalize_submission_fields(
-            session_id=session_id,
-            max_cost=max_cost, max_tokens=max_tokens,
+        ttl = normalize_ttl(ttl)
+        batch_fields = self.apply_session_budget_scope(
+            normalize_submission_fields(
+                session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
+                max_cost=max_cost, max_tokens=max_tokens,
+            )
         )
         specs: List[Dict[str, Any]] = []
         for item in items:
             structured, data, entry = split_batch_entry(item)
             if not structured or entry is None:
                 specs.append({
-                    "data": data,
+                    "data": normalize_task_data(data),
                     "priority": priority,
                     "ttl": ttl,
                     "fields": batch_fields,
@@ -608,23 +741,27 @@ class TaskDispatcher:
                     "raw": item,
                 })
                 continue
-            fields = normalize_submission_fields(
-                task_type=entry.get("task_type"),
-                batch_id=entry.get("batch_id"),
-                session_id=entry.get("session_id", session_id),
-                tags=entry.get("tags"),
-                metadata=entry.get("metadata"),
-                max_retries=entry.get("max_retries"),
-                retry_delay=entry.get("retry_delay"),
-                retry_policy=entry.get("retry_policy"),
-                executor_options=entry.get("executor_options"),
-                max_cost=entry.get("max_cost", max_cost),
-                max_tokens=entry.get("max_tokens", max_tokens),
+            fields = self.apply_session_budget_scope(
+                normalize_submission_fields(
+                    task_type=entry.get("task_type"),
+                    batch_id=entry.get("batch_id"),
+                    session_id=entry.get("session_id", session_id),
+                    agent_id=entry.get("agent_id", agent_id),
+                    agent_version=entry.get("agent_version", agent_version),
+                    tags=entry.get("tags"),
+                    metadata=entry.get("metadata"),
+                    max_retries=entry.get("max_retries"),
+                    retry_delay=entry.get("retry_delay"),
+                    retry_policy=entry.get("retry_policy"),
+                    executor_options=entry.get("executor_options"),
+                    max_cost=entry.get("max_cost", max_cost),
+                    max_tokens=entry.get("max_tokens", max_tokens),
+                )
             )
             specs.append({
-                "data": data,
+                "data": normalize_task_data(data),
                 "priority": TaskPriority.coerce(entry.get("priority", priority)),
-                "ttl": entry.get("ttl", ttl),
+                "ttl": normalize_ttl(entry.get("ttl", ttl)),
                 "fields": fields,
                 "structured": True,
                 "raw": item,
@@ -641,6 +778,8 @@ class TaskDispatcher:
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量分发即时任务，默认整批原子提交。
 
@@ -657,7 +796,8 @@ class TaskDispatcher:
         specs = self._normalize_batch_specs(
             items, priority=priority_enum, ttl=ttl,
             max_cost=max_cost, max_tokens=max_tokens,
-            session_id=session_id,
+            session_id=session_id, agent_id=agent_id,
+            agent_version=agent_version,
         )
         reason = "queue is disabled" if self._queue.is_disabled else "queue is full"
 
@@ -805,6 +945,8 @@ class TaskDispatcher:
         max_cost: Optional[float] = None,
         max_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量分发即时任务。
 
@@ -832,7 +974,8 @@ class TaskDispatcher:
         result = await self.dispatch_batch_atomic(
             items, priority=priority, ttl=ttl, partial_on_error=True,
             group=group, max_cost=max_cost, max_tokens=max_tokens,
-            session_id=session_id,
+            session_id=session_id, agent_id=agent_id,
+            agent_version=agent_version,
         )
         assert isinstance(result, BatchSubmitResult)
         return result.succeeded

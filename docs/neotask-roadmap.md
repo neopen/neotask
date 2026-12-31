@@ -438,7 +438,7 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 ### 3. 等待语义
 
-- 进入等待自动保存一次 checkpoint（执行器未保存时以空状态占位）；signal payload 通过保留键 `task.data["__signal__"]` 注入，业务不得占用该键。
+- 进入等待前确保存在可恢复 checkpoint（执行器未保存且无历史版本时以空状态占位保存一次）；signal payload 通过保留键 `task.data["__signal__"]` 注入，业务不得占用该键。
 - payload 被 `wait_for_signal` 消费后清除，并记录等待序号，避免同一任务用同一等待键二次挂起时误命中旧信号。
 - 默认不超时（等人没有系统超时）；显式传 `timeout` 或配置 `waiting_timeout` 时，到期转 `failed` 且 `failure_reason="waiting_timeout"`，由调度线程扫描触发。
 - 等待任务不参与 RUNNING 超时回收、心跳续期与故障回收；节点下线不影响等待任务，任何节点都可 signal。
@@ -1021,7 +1021,7 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 - **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。（已实现：`docs/agent-embedding.md` §16 + `examples/40_verify_reflect_recipe.py`，组合 `submit_chain`、checkpoint 历史与 `rollback_checkpoint(reason=...)`、`NonRetryableError` 质量拒绝与 `report_failure(retryable=True)` 验证临时故障；示例断言纳入 `test_agent_practice_examples.py`，随 v1.14.0 发布）
 - **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。（已实现：`load_checkpoint(version=...)`（Pool/Scheduler/执行器上下文）、`list_checkpoints()` 升序摘要、`rollback_checkpoint(version, reason, delay)` 截断高版本并带原因回退重跑，`task.retry` 可选携带回退字段；三后端 `list_records` / `truncate` 与 SQLite 重启持久化覆盖；新增 11 项单测通过，随 v1.14.0 发布）
 
-**P2（按需）**：向量记忆 extras（`neotask[vector-pg]`）、HITL 等待元数据（`waiting_reason` / `prompt`）、agent 身份元数据（`agent_id` / `agent_version`）、链级 / Session 预算继承、MCP 适配 extras（`neotask[mcp]`，另议）。
+**P2（按需）**：已实现待发版：链级 / Session 预算继承（`submit_chain` 的 `chain_max_cost` / `chain_max_tokens`、parent-child 父任务预算锚点继承、`session_budgets` 配置、Memory / SQLite / Redis 作用域聚合与 `explain_task` 可选 `budget_scope`）、HITL 等待元数据（`waiting_reason` / `prompt`，含 `__signal__` / 事件 / 操作台展示）、agent 身份元数据（`agent_id` / `agent_version`，字段 / 三后端查询与迁移 / `list_tasks` / `explain_task` / 契约适配器映射）、MCP 工具适配（`neotask[mcp]`，`contrib.mcp` 执行器 / 进度 / 重试映射）、向量记忆 extras（`neotask[vector-pg]`，`contrib.vector_memory` 端口 / 内存后端 / PG 后端）。
 
 **非目标**：DAG / 多父 fan-in、跨进程共享限流、全局配额、任务级 `PAUSED`、`neotask.flow` 跨面能力、沙箱运行时进 core、领域 rubric / verify 规则。
 

@@ -34,6 +34,8 @@ class TaskQuery:
     task_group: Optional[str] = None
     metadata: Optional[Mapping[str, Any]] = None
     session_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    agent_version: Optional[str] = None
 
     def normalized_tags(self) -> List[str]:
         seen: Dict[str, None] = {}
@@ -65,6 +67,10 @@ class TaskQuery:
             return False
         if self.session_id is not None and task.session_id != self.session_id:
             return False
+        if self.agent_id is not None and task.agent_id != self.agent_id:
+            return False
+        if self.agent_version is not None and task.agent_version != self.agent_version:
+            return False
         if self.task_group is not None and task.group != self.task_group:
             return False
         statuses = self.normalized_statuses()
@@ -89,6 +95,8 @@ class TaskQuery:
             or self.task_group is not None
             or self.metadata
             or self.session_id is not None
+            or self.agent_id is not None
+            or self.agent_version is not None
         )
 
 

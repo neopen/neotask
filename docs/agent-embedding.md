@@ -19,6 +19,8 @@ v1.10–v1.12 的等待（含 `wait_any`）、上下文、进度、快照、限�
 pip install neotask              # 核心 SDK
 pip install "neotask[ui]"        # FastAPI / Web 操作台示例
 pip install "neotask[redis]"     # Redis 队列/锁/多进程
+pip install "neotask[mcp]"       # 可选：MCP 工具适配（contrib.mcp）
+pip install "neotask[vector-pg]"  # 可选：向量记忆 Postgres/pgvector 后端
 ```
 
 完整示例：
@@ -124,6 +126,15 @@ with TaskPool(call_model, TaskPoolConfig.memory()) as pool:
 - `explain_task` 仅在配置任一预算上限时附加可选 `budget` 段，`schema_version` 仍为 `1`；
   `BUDGET_EXCEEDED` 提供确定性建议；结果视图不新增预算字段。SQLite 老库自动补列，
   Memory / Redis 无需迁移。
+- 预算作用域（v1.14 P2）：链级通过 `submit_chain(..., chain_max_cost=..., chain_max_tokens=...)`
+  为全部步骤创建共享作用域；父任务带 `max_cost` / `max_tokens` 时，首次派生子任务起父任务成为
+  预算锚点（`budget_scope_id=parent.task_id`），父任务与后代汇总受同一上限约束；配置
+  `session_budgets`（`BudgetLimit` 或映射）后，匹配 `session_id` 的任务自动加入
+  `session:<session_id>` 作用域。作用域内全部任务（含终态任务与锚点，及已清理终态任务归档
+  在存储后端的用量）的累计成本 / Token 严格超过作用域上限时，金额按 4 位小数比较，上报该成本的任务以 `FAILED` + `BUDGET_EXCEEDED` /
+  `failure_reason="budget_exceeded"` 失败（错误文本 `Budget scope <id> exceeded: ...`），
+  仍保留成本、不重试、不进死信；任务级上限优先判定，`explain_task` 在配置作用域时附加
+  可选 `budget_scope` 段，`remaining_budget()` 仍只反映任务级预算。
 
 ### 重试分类（v1.13 C3）
 
@@ -259,6 +270,8 @@ neotask cluster status --redis-url ... --full --json
 
 ## 9. FastAPI 嵌入骨架
 
+把 `TaskPool` 生命周期提升到应用 lifespan，请求内只提交/查询，避免每次调用重复启停：
+
 ```python
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -267,16 +280,22 @@ from neotask import TaskPool, TaskPoolConfig
 
 @asynccontextmanager
 async def lifespan(app):
-    pool = TaskPool(handler, TaskPoolConfig.memory())
-    pool.start()
-    app.state.pool = pool
-    try:
+    async with TaskPool(handler, TaskPoolConfig.memory()) as pool:
+        app.state.pool = pool
         yield
-    finally:
-        pool.shutdown()
 
 
 app = FastAPI(lifespan=lifespan)
+```
+
+纯异步宿主也可以直接使用 `TaskEngine` 的异步上下文管理（同样自动 start/stop）：
+
+```python
+from neotask import EngineConfig, TaskEngine
+
+async with TaskEngine(EngineConfig(executor_func=handler)) as engine:
+    task_id = await engine.submit({"prompt": "hello"})
+    result = await engine.wait(task_id, timeout=30)
 ```
 
 完整可运行版本见 `examples/30_fastapi_embed.py`。
@@ -485,6 +504,12 @@ with pool.as_completed(task_ids, timeout=60) as stream:
 - 组合观测：`get_cost_summary(task_ids)` 聚合用量与费用，`explain_task(task_id)` 在配置预算时
   附带可选 `budget` 段与确定性越界建议。越界后 handler 若继续返回，完成写入会被终态守卫拒绝
   （日志中的 `Cannot complete task ... already in terminal state` 为预期竞态日志）。
+- 链级 / Session / 父子预算（v1.14 P2）：`pool.submit_chain(steps, chain_max_cost=1.0,
+  chain_max_tokens=50_000)` 为链上所有步骤共享汇总上限（步骤内 `max_cost` / `max_tokens`
+  仍是单步上限）；带预算的父任务首次派生子任务时自动成为预算锚点，父子汇总受父上限约束；
+  `TaskPoolConfig(session_budgets={"chat-7": {"max_cost": 1.0}})` 让同会话任务自动共享
+  `session:chat-7` 作用域。作用域汇总超限时仅当前上报成本的任务以 `BUDGET_EXCEEDED` 失败，
+  其他成员不会自动回滚；预算是协作式且汇总判定基于已持久化成本，高并发下为尽力约束。
 - 示例见 `examples/38_budget_guard.py`（SQLite 持久化、成本/Token 越界与预算内成功对比）。
 
 ### 15.3 重试分类：429/5xx、策略拒绝与校验失败分开
@@ -642,7 +667,8 @@ python examples/40_verify_reflect_recipe.py
   拒绝；两轮质量拒绝各触发一次 `rollback_checkpoint`（`task.retry` 携带
   `checkpoint_version` / `rollback_reason`）；第三轮通过，生产者 checkpoint 历史保留
   `[1, 2, 3]` 且 `v2` / `v3` 分别带上一轮反馈。
-- 预算与上限：验证子任务步骤可传 `max_cost` / `max_tokens`，链级预算继承仍属 P2；`max_rounds`
+- 预算与上限：验证子任务步骤可传 `max_cost` / `max_tokens`，链级汇总上限可用
+  `submit_chain(..., chain_max_cost=..., chain_max_tokens=...)`（v1.14 P2）；`max_rounds`
   由宿主控制，耗尽返回 `accepted=False`，不无限循环；生产任务成本不因回退清零。
 - 边界：`@with_verifier` 只是宿主侧组合示例，不进入核心 API；verify 提示词、rubric 与反思
   策略属于智能体/宿主；跨任务并发编排与多父 fan-in 仍归 2.0 / NeoFlow。
@@ -651,3 +677,59 @@ python examples/40_verify_reflect_recipe.py
 
 > 对齐 v1.13 C4：示例同样只使用公开 API、在 `main()` 内自断言，并由
 > `tests/unit/test_agent_practice_examples.py` 自动实跑；不新增核心字段、事件或错误码。
+
+## 17. MCP 工具适配（v1.14 P2，可选 contrib，不新增核心 API）
+
+`neotask.contrib.mcp` 把 MCP tool 调用包装为可调度、可重试、带进度上报的 NeoTask 任务。
+适配层不内置 tool schema、不发现工具、不托管 MCP Server；`session` 只需实现异步
+`call_tool(name, arguments=None, ...)`（官方 `mcp.ClientSession` 可直接使用）。
+
+```python
+from neotask import TaskPool, TaskPoolConfig
+from neotask.contrib.mcp import McpToolExecutor, submit_mcp_tool
+
+executor = McpToolExecutor(session)  # session: mcp.ClientSession 或兼容对象
+pool = TaskPool(executor=executor, config=TaskPoolConfig.memory())
+pool.start()
+task_id = submit_mcp_tool(
+    pool, "search", {"q": "helpenx"},
+    session_id="s1", agent_id="writer", agent_version="1.0.0",
+)
+result = pool.wait_for_result(task_id)
+# result == {"is_error": False, "content": [...], "structured_content": ...}
+```
+
+- 调度与重试：`submit_mcp_tool[_async]` 默认 `task_type="mcp.tool"`，其余参数透传
+  `pool.submit[_async]`；调用异常按 `max_retries` / 退避策略重试。`CallToolResult.isError=true`
+  记为业务失败 `mcp_tool_error`，默认不重试；`McpToolExecutor(session, tool_error_retryable=True)`
+  可让它进入自动重试链路。畸形 `__mcp__` data 抛不可重试的 `McpToolPayloadError`。
+- 进度：MCP `progress_callback(progress, total, message)` 转为 `task.progress`（有 `total` 时
+  归一化到 0..1）；旧客户端不接受 `progress_callback` 参数时自动跳过，不报错。
+- 结果：统一返回 `{is_error, content, structured_content}`，SDK 对象（如 `TextContent`）
+  转为可 JSON 序列化结构，便于任务结果视图与 Web 操作台查看。
+- 边界：仅用于异步执行器（`McpToolExecutor` 是 `TaskExecutor`，不要配 thread/process）；
+  `__mcp__` 是适配层任务数据保留键；认证、重连、工具目录与审批属于宿主 / NeoFlow。
+
+## 18. 向量记忆（v1.14 P2，可选 contrib，不新增核心 API）
+
+`neotask.contrib.vector_memory` 提供 `VectorMemoryStore` 端口、无额外依赖的
+`InMemoryVectorStore` 与 Postgres/pgvector 后端 `PgVectorMemoryStore`；调用方自行
+生成 embedding，存储层不做模型调用，也不进入核心任务线协议。
+
+```python
+from neotask.contrib.vector_memory import InMemoryVectorStore
+
+store = InMemoryVectorStore()
+await store.upsert("note-1", [0.1, 0.9], "会议纪要", {"owner": "writer"}, scope="session:s1", ttl=3600)
+matches = await store.search([0.1, 0.9], top_k=3, scope="session:s1", min_score=0.5)
+# matches == [{"id": "note-1", "score": 1.0, "text": "会议纪要", "metadata": {...}}]
+```
+
+- Postgres：`PgVectorMemoryStore(dsn, dimension=1536, table="neotask_vector_memory")`，
+  需要 `pip install "neotask[vector-pg]"` 与目标库 pgvector 扩展；首次 `ensure_ready()` 或
+  首个读写操作惰性建扩展/表（连接关闭后再次操作会重新初始化），vector 列维度固定，
+  `metadata` 为 JSONB，`scope=None` 对应 `""`。
+- 隔离与过期：不同 `scope` 完全隔离（`None` 不跨 scope）；TTL 到期记录在搜索/计数/删除时
+  惰性忽略；同一 store 维度固定；空/非有限/全零向量与不可 JSON 序列化 metadata 抛 `ValueError`。
+- 边界：`InMemoryVectorStore` 仅进程内有效；跨进程共享与重启持久化使用 PG 后端或注入自定义
+  `VectorMemoryStore`；embedding 模型、切块策略、记忆摘要与召回后 prompt 组装属于宿主 / 智能体。

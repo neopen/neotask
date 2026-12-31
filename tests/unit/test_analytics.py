@@ -50,6 +50,19 @@ async def _seed(repo, drafts):
 
 
 class TestQualityReportAggregation:
+    async def test_cost_sum_rounds_to_four_decimals(self):
+        repo = _make_repo()
+        draft = EventDraft
+        await _seed(repo, [
+            draft(EventType.CREATED, "t1", _created("etl", "s1", "")),
+            draft(EventType.COST_REPORTED, "t1", _cost(estimated_cost=0.1)),
+            draft(EventType.COST_REPORTED, "t1", _cost(estimated_cost=0.2)),
+            draft(EventType.COMPLETED, "t1", {"result": "ok"}),
+        ])
+        report = await build_quality_report(repo, min_samples=1)
+        assert report["overall"]["estimated_cost"] == 0.3
+        assert report["by_session"]["s1"]["estimated_cost"] == 0.3
+
     async def test_aggregates_dimensions_rates_and_costs(self):
         repo = _make_repo()
         draft = EventDraft

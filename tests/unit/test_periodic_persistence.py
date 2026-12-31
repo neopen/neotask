@@ -447,3 +447,38 @@ class TestSchedulerPersistenceDefaults:
         finally:
             scheduler2.shutdown(graceful=False)
 
+
+
+class TestPeriodicShutdownSummary:
+    def test_durable_periodic_shutdown_summary_is_informational(
+            self, caplog, tmp_path):
+        scheduler = TaskScheduler(
+            executor=_identity_executor,
+            config=SchedulerConfig.sqlite(str(tmp_path / "shutdown.db")),
+        )
+        try:
+            scheduler.start()
+            scheduler.submit_interval(
+                {"action": "report"},
+                interval_seconds=3600,
+                run_immediately=False,
+            )
+            with caplog.at_level(logging.INFO, logger="NeoTask"):
+                scheduler.shutdown(graceful=False)
+            summaries = [
+                record for record in caplog.records
+                if "Shutdown summary" in record.getMessage()
+                and "periodic" in record.getMessage()
+            ]
+            assert summaries, caplog.text
+            assert any(
+                record.levelno == logging.INFO
+                and "persisted" in record.getMessage()
+                for record in summaries
+            )
+            assert all(
+                "not executed" not in record.getMessage()
+                for record in summaries
+            )
+        finally:
+            scheduler.shutdown(graceful=False)

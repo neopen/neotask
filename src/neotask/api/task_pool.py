@@ -12,9 +12,9 @@ See LICENSE File For Details.
 
 import asyncio
 import inspect
-import queue
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
@@ -42,6 +42,7 @@ from neotask.common.exceptions import (
     UnsupportedFeatureError,
 )
 from neotask.common.logger import critical, debug, error, info, warning
+from neotask.core.cost import normalize_cost_amount, normalize_usage_count
 from neotask.core.dependency import (
     INJECT_PARENT_RESULT_KEY,
     DependencyManager,
@@ -72,7 +73,10 @@ from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.retry import RetryPolicy
 from neotask.models.task import BatchSubmitResult, Task, TaskPriority, TaskStatus
 from neotask.models.task_fields import (
+    normalize_budget_fields,
     normalize_submission_fields,
+    normalize_task_data,
+    normalize_ttl,
     resolve_group_alias,
     resolve_parent_trigger,
 )
@@ -127,11 +131,20 @@ class MetricsSubscription:
             pass
 
 
-class _SyncResultStream:
-    """同步迭代桥接：在 TaskPool 事件循环消费异步生成器，经线程安全队列回传。
+async def _stream_anext(agen: AsyncGenerator[Dict[str, Any], None]) -> Dict[str, Any]:
+    return await agen.__anext__()
 
-    ``close()`` 会取消后台生产者任务并等待异步生成器清理完成，避免提前退出时
-    遗留完成监听器或后台协程。
+
+async def _stream_aclose(agen: AsyncGenerator[Dict[str, Any], None]) -> None:
+    await agen.aclose()
+
+
+class _SyncResultStream:
+    """同步迭代桥接：在 TaskPool 事件循环逐项拉取异步生成器结果。
+
+    每次 ``__next__`` 通过 ``run_coroutine_threadsafe`` 驱动一次 ``__anext__``，
+    ``close()`` 在事件循环上直接 ``aclose()`` 生成器并等待清理完成，避免取消
+    后台任务时在部分 Python 版本上遗留完成监听器或后台协程。
     """
 
     def __init__(
@@ -148,12 +161,9 @@ class _SyncResultStream:
         self._timeout = timeout
         self._loop = loop
         self._loop_thread = loop_thread
-        self._queue: queue.Queue[tuple] = queue.Queue()
         self._lock = threading.Lock()
-        self._task: Optional[asyncio.Task] = None
-        self._started = False
+        self._agen: Optional[AsyncGenerator[Dict[str, Any], None]] = None
         self._closed = False
-        self._done = threading.Event()
 
     def __iter__(self) -> "_SyncResultStream":
         return self
@@ -170,80 +180,59 @@ class _SyncResultStream:
         except BaseException:
             pass
 
-    def _start(self) -> None:
-        self._started = True
+    def _ensure_agen(self) -> AsyncGenerator[Dict[str, Any], None]:
+        if self._agen is None:
+            self._agen = self._async_iter_factory(self._task_ids, self._timeout)
+        return self._agen
+
+    def __next__(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise StopIteration
+            agen = self._ensure_agen()
         loop = self._loop
         if loop is None or loop.is_closed():
             self._closed = True
-            self._done.set()
-            raise RuntimeError("TaskPool not started. Call start() first.")
-
-        def _schedule() -> None:
-            task = loop.create_task(self._consume())
-            with self._lock:
-                if self._closed:
-                    task.cancel()
-                else:
-                    self._task = task
-
+            raise RuntimeError("TaskPool stopped while consuming result stream")
         try:
-            loop.call_soon_threadsafe(_schedule)
+            future = asyncio.run_coroutine_threadsafe(_stream_anext(agen), loop)
         except RuntimeError as exc:
             self._closed = True
-            self._done.set()
-            raise RuntimeError("TaskPool stopped while starting result stream") from exc
-
-    async def _consume(self) -> None:
-        agen = self._async_iter_factory(self._task_ids, self._timeout)
+            raise RuntimeError(
+                "TaskPool stopped while consuming result stream"
+            ) from exc
         try:
-            async for view in agen:
-                if self._closed:
-                    break
-                self._queue.put(("item", view))
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            if not self._closed:
-                self._queue.put(("error", exc))
-        finally:
-            try:
-                await agen.aclose()
-            except BaseException:
-                pass
-            if not self._closed:
-                self._queue.put(("done", None))
-            self._done.set()
-
-    def __next__(self) -> Dict[str, Any]:
-        if self._closed:
-            raise StopIteration
-        if not self._started:
-            self._start()
-        kind, payload = self._queue.get()
-        if kind == "item":
-            return cast(Dict[str, Any], payload)
-        if kind == "error":
+            return cast(Dict[str, Any], future.result())
+        except StopAsyncIteration:
             self._closed = True
-            raise payload
-        self._closed = True
-        raise StopIteration
+            raise StopIteration from None
+        except BaseException:
+            self._closed = True
+            raise
 
     def close(self, wait: bool = True) -> None:
         with self._lock:
             self._closed = True
-            task = self._task
-        if task is None:
-            self._done.set()
+            agen = self._agen
+        if agen is None:
             return
         loop = self._loop
-        if loop is not None and not loop.is_closed():
-            try:
-                loop.call_soon_threadsafe(task.cancel)
-            except RuntimeError:
-                pass
+        if loop is None or loop.is_closed():
+            return
+        if (
+            self._loop_thread is not None
+            and threading.current_thread() is self._loop_thread
+        ):
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(_stream_aclose(agen), loop)
+        except RuntimeError:
+            return
         if wait:
-            timeout = 1.0 if loop is not None and loop.is_running() else 0.1
-            self._done.wait(timeout=timeout)
+            try:
+                future.result(timeout=1.0)
+            except Exception:
+                pass
 
 
 class TaskPool:
@@ -354,7 +343,8 @@ class TaskPool:
         self._dispatcher = TaskDispatcher(
             lifecycle_manager=self._lifecycle,
             queue_scheduler=self._queue_scheduler,
-            node_id=self._config.node_id
+            node_id=self._config.node_id,
+            session_budgets=self._config.session_budgets,
         )
         self._dependency_manager = DependencyManager(
             lifecycle_manager=self._lifecycle,
@@ -414,8 +404,8 @@ class TaskPool:
                     interval=self._config.reclaimer_interval,
                     task_timeout=int(self._config.task_timeout or 300),
                     max_retries=self._config.max_retries,
-                    enable_timeout_reclaim=True,
-                    enable_orphan_reclaim=True,
+                    enable_timeout_reclaim=False,
+                    enable_orphan_reclaim=False,
                     enable_stale_lock_reclaim=True,
                 ),
                 node_manager=None,
@@ -665,6 +655,8 @@ class TaskPool:
         old_status = str(data.get("old_status", "")).lower()
 
         with self._counter_lock:
+            if event.event_type != EventType.CREATED:
+                self._unenqueued_pending.discard(event.task_id)
             if event.event_type == EventType.CREATED:
                 self._pending_count += 1
             elif event.event_type == EventType.STARTED:
@@ -762,7 +754,9 @@ class TaskPool:
                 TaskStatus.PENDING, limit=batch_size, offset=offset
             )
             task_ids.extend(
-                task.task_id for task in tasks if not task.restore_pending
+                task.task_id
+                for task in tasks
+                if not task.restore_pending and task.parent_trigger != "success"
             )
             if len(tasks) < batch_size:
                 break
@@ -802,6 +796,24 @@ class TaskPool:
             coro.close()
             raise RuntimeError("TaskPool stopped while submitting coroutine") from exc
         return future.result()
+
+    async def _await_on_pool_loop(self, coro):
+        """把协程投递到任务池事件循环执行，供需要固定循环的异步 API 使用"""
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return await coro
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            return await coro
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+            raise
+        return await asyncio.wrap_future(future)
 
     # ========== 生命周期管理 ==========
 
@@ -1028,7 +1040,6 @@ class TaskPool:
                     info(f"Drained {drained} delayed task(s) for immediate execution")
 
             delayed_pending = await self._queue_scheduler.delayed_size()
-            unenqueued_pending = self._unenqueued_count()
 
             # 等待队列清空：仅单进程语义；多进程 local 模式只排空本进程在途任务
             if graceful and self._config.shutdown_drain_scope == "shared":
@@ -1100,13 +1111,18 @@ class TaskPool:
                 except Exception as e:
                     error(f"Error closing repo: {e}")
 
-            info("TaskPool shutdown complete")
+            with self._counter_lock:
+                unenqueued_ids = sorted(self._unenqueued_pending)
+            unenqueued_pending = len(unenqueued_ids)
 
             # 停机摘要：明确告知哪些任务不会被本次停机执行/自动恢复
             if unenqueued_pending:
+                sample = ", ".join(unenqueued_ids[:5])
+                more = " ..." if unenqueued_pending > 5 else ""
                 warning(
                     f"Shutdown summary: {unenqueued_pending} pending task(s) were created "
-                    "but never enqueued; restart recovery will not execute them"
+                    "but never enqueued; restart recovery will not execute them. "
+                    f"Call enqueue_task() or delete() before shutdown: {sample}{more}"
                 )
             if delayed_pending:
                 warning(
@@ -1114,6 +1130,8 @@ class TaskPool:
                     + ("; enable drain_delayed_on_shutdown to run them immediately"
                        if not self._config.drain_delayed_on_shutdown else "")
                 )
+
+            info("TaskPool shutdown complete")
 
         # 执行关闭
         loop = self._loop
@@ -1219,6 +1237,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1241,7 +1261,8 @@ class TaskPool:
         v1.7 新增 ``task_type`` / ``batch_id`` / ``tags`` / ``metadata``
         （结构化字段）、``max_retries`` / ``retry_delay``（单任务重试覆盖）
         与 ``idempotency_key`` / ``idempotency_ttl``（幂等提交）；v1.14 新增
-        ``session_id``（按会话查询与成本聚合）。
+        ``session_id``（按会话查询与成本聚合）与 ``agent_id`` /
+        ``agent_version``（智能体身份元数据，可按字段查询）。
         v1.8 新增 ``executor_options``（执行器透传选项，不透明 JSON）。
         v1.11 新增 ``parent_trigger`` / ``depends_on``：``depends_on=parent_id``
         等价于 ``parent_task_id=parent_id, parent_trigger="success"``，
@@ -1263,6 +1284,8 @@ class TaskPool:
                 task_type=task_type,
                 batch_id=batch_id,
                 session_id=session_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
                 tags=tags,
                 metadata=metadata,
                 max_retries=max_retries,
@@ -1296,6 +1319,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1326,6 +1351,8 @@ class TaskPool:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -1355,6 +1382,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1377,6 +1406,7 @@ class TaskPool:
                 tasks, priority, ttl, group,
                 max_cost=max_cost, max_tokens=max_tokens,
                 session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
             )
         )
 
@@ -1390,6 +1420,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1399,12 +1431,14 @@ class TaskPool:
             tasks, priority, ttl, group,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     _CHAIN_STEP_FIELDS = (
         "data", "priority", "ttl", "max_retries", "retry_delay",
         "retry_policy", "tags", "metadata", "executor_options",
         "max_cost", "max_tokens", "session_id",
+        "agent_id", "agent_version",
     )
 
     def submit_chain(
@@ -1419,14 +1453,20 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            chain_max_cost: Optional[float] = None,
+            chain_max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（同步）
 
         首段可选依赖 ``parent_task_id``，后续段依赖前一段；每段独立重试。
         ``inject_parent_result=True`` 时，父结果写入子任务
         ``data["__parent_result__"]``。幂等键只作用于首段；命中时沿已有
-        父子链返回 task_id 列表。
+        父子链返回 task_id 列表。``chain_max_cost`` / ``chain_max_tokens``
+        为整条链创建共享预算作用域的汇总上限，与步骤级 ``max_cost`` /
+        ``max_tokens`` 独立生效。
         """
         resolved_group = resolve_group_alias(group, rate_limit_key)
         self._check_group(resolved_group)
@@ -1441,7 +1481,11 @@ class TaskPool:
                 group=resolved_group,
                 max_cost=max_cost,
                 max_tokens=max_tokens,
+                chain_max_cost=chain_max_cost,
+                chain_max_tokens=chain_max_tokens,
                 session_id=session_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
             )
         )
 
@@ -1457,7 +1501,11 @@ class TaskPool:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            chain_max_cost: Optional[float] = None,
+            chain_max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（异步）；参数语义同 :meth:`submit_chain`。"""
         resolved_group = resolve_group_alias(group, rate_limit_key)
@@ -1485,6 +1533,8 @@ class TaskPool:
                 raise InvalidTaskFieldError(
                     f"steps[{index}].data", "must be a JSON object"
                 )
+            if "ttl" in step:
+                normalize_ttl(step["ttl"])
             normalized.append(dict(step))
 
         ttl_default = 3600
@@ -1492,13 +1542,23 @@ class TaskPool:
             self._config.idempotency_ttl
             if idempotency_ttl is None else idempotency_ttl
         )
-        existing = None
-        if idempotency_key is not None:
-            existing = await self._lifecycle.get_idempotency_record(
-                idempotency_key
+        chain_scope_id = ""
+        chain_scope_cost: Optional[float] = None
+        chain_scope_tokens: Optional[int] = None
+        if chain_max_cost is not None or chain_max_tokens is not None:
+            limits = normalize_budget_fields(
+                chain_max_cost,
+                chain_max_tokens,
+                cost_field="chain_max_cost",
+                tokens_field="chain_max_tokens",
             )
-            if existing is not None and existing.is_expired():
-                existing = None
+            chain_scope_cost = limits["max_cost"]
+            chain_scope_tokens = limits["max_tokens"]
+            # 幂等命中时 dispatch 返回既有任务，不会持久化新作用域；
+            # 幂等记录过期/清理后重新提交必须拥有独立作用域，避免继承旧链用量。
+            # 自动作用域 ID 不进入幂等摘要（链级上限仍参与摘要），否则并发
+            # 同键提交会因各自生成的作用域 ID 不同而误报幂等冲突。
+            chain_scope_id = f"chain:{uuid.uuid4().hex}"
 
         task_ids: List[str] = []
         previous = parent_task_id
@@ -1517,39 +1577,76 @@ class TaskPool:
                 "executor_options": step.get("executor_options"),
                 "max_cost": step.get("max_cost", max_cost),
                 "max_tokens": step.get("max_tokens", max_tokens),
+                "budget_scope_id": chain_scope_id or None,
+                "budget_scope_max_cost": chain_scope_cost,
+                "budget_scope_max_tokens": chain_scope_tokens,
                 "session_id": step.get("session_id", session_id),
+                "agent_id": step.get("agent_id", agent_id),
+                "agent_version": step.get("agent_version", agent_version),
                 "group": resolved_group,
             }
             if previous is not None:
                 kwargs["depends_on"] = previous
+            idempotency_outcome: Optional[Dict[str, bool]] = None
             if index == 0 and idempotency_key is not None:
                 kwargs["idempotency_key"] = idempotency_key
                 kwargs["idempotency_ttl"] = idempotency_ttl
+                idempotency_outcome = {}
+                kwargs["idempotency_outcome"] = idempotency_outcome
+                if chain_scope_id:
+                    kwargs["idempotency_ignore_budget_scope_id"] = True
             task_id = await self._dispatcher.dispatch(data=data, **kwargs)
             task_ids.append(task_id)
-            if index == 0 and existing is not None:
-                return await self._collect_chain(task_id)
+            if (
+                    index == 0
+                    and idempotency_outcome is not None
+                    and idempotency_outcome.get("duplicate")
+            ):
+                return await self._collect_chain(
+                    task_id, expected_count=len(normalized)
+                )
             previous = task_id
         return task_ids
 
-    async def _collect_chain(self, first_task_id: str) -> List[str]:
-        """沿父索引恢复已创建的链；每个父只跟随最早的依赖子任务。"""
-        task_ids = [first_task_id]
-        current = first_task_id
-        for _ in range(1000):
-            children = await self._task_repo.list_by_parent(
-                current, limit=100
-            )
-            chain = [
-                child for child in children
-                if child.parent_trigger == "success"
-            ]
-            if not chain:
-                break
-            chain.sort(key=lambda task: task.created_at)
-            current = chain[0].task_id
-            task_ids.append(current)
-        return task_ids
+    async def _collect_chain(
+            self,
+            first_task_id: str,
+            *,
+            expected_count: int = 0,
+            wait_timeout: float = 2.0,
+    ) -> List[str]:
+        """沿父索引恢复已创建的链；每个父只跟随最早的依赖子任务。
+
+        并发同键提交时，首段返回时原调用方可能仍在创建后续步骤，命中幂等
+        副本的调用方会短暂等待链补齐到请求的步骤数再返回。
+        """
+        deadline = (
+            time.monotonic() + wait_timeout
+            if expected_count > 1 else None
+        )
+        while True:
+            task_ids = [first_task_id]
+            current = first_task_id
+            for _ in range(1000):
+                children = await self._task_repo.list_by_parent(
+                    current, limit=100
+                )
+                chain = [
+                    child for child in children
+                    if child.parent_trigger == "success"
+                ]
+                if not chain:
+                    break
+                chain.sort(key=lambda task: task.created_at)
+                current = chain[0].task_id
+                task_ids.append(current)
+            if (
+                    deadline is None
+                    or len(task_ids) >= expected_count
+                    or time.monotonic() >= deadline
+            ):
+                return task_ids
+            await asyncio.sleep(0.01)
 
     def create_pending_task(
             self,
@@ -1562,6 +1659,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1586,6 +1685,7 @@ class TaskPool:
             self.create_pending_task_async(
                 data, task_id, priority, ttl, resume_from_checkpoint, group,
                 task_type=task_type, batch_id=batch_id, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
                 tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
@@ -1609,6 +1709,8 @@ class TaskPool:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -1625,6 +1727,8 @@ class TaskPool:
         group = resolve_group_alias(group, rate_limit_key)
         self._check_group(group)
         self._ensure_running()
+        data = normalize_task_data(data)
+        ttl = normalize_ttl(ttl)
         parent_task_id, parent_trigger = resolve_parent_trigger(
             parent_task_id=parent_task_id,
             parent_trigger=parent_trigger,
@@ -1637,6 +1741,8 @@ class TaskPool:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -1644,6 +1750,9 @@ class TaskPool:
             retry_policy=retry_policy,
             max_cost=max_cost,
             max_tokens=max_tokens,
+        )
+        fields = await self._dispatcher.resolve_budget_scope(
+            fields, parent_task_id
         )
         task = await self._lifecycle.create_task(
             data=data,
@@ -1739,6 +1848,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（同步）
 
@@ -1756,6 +1867,7 @@ class TaskPool:
                 partial_on_error=partial_on_error, group=group,
                 max_cost=max_cost, max_tokens=max_tokens,
                 session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
             )
         )
 
@@ -1770,6 +1882,8 @@ class TaskPool:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> Union[List[str], BatchSubmitResult]:
         """批量提交任务（异步，默认全有或全无）"""
         group = resolve_group_alias(group, rate_limit_key)
@@ -1780,6 +1894,7 @@ class TaskPool:
             partial_on_error=partial_on_error, group=group,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     # ========== 任务等待 API ==========
@@ -2092,7 +2207,9 @@ class TaskPool:
             raise UnsupportedFeatureError(
                 "durable events", "disabled in configuration"
             )
-        await self._event_dispatcher.register(name, handler, start_from)
+        await self._await_on_pool_loop(
+            self._event_dispatcher.register(name, handler, start_from)
+        )
 
     def unregister_event_consumer(self, name: str) -> None:
         """注销消费者（同步）；保留持久位点"""
@@ -2104,7 +2221,9 @@ class TaskPool:
             raise UnsupportedFeatureError(
                 "durable events", "disabled in configuration"
             )
-        await self._event_dispatcher.unregister(name)
+        await self._await_on_pool_loop(
+            self._event_dispatcher.unregister(name)
+        )
 
     def reset_event_consumer(self, name: str, sequence: int) -> None:
         """显式回退/前跳消费者位点（同步）"""
@@ -2118,7 +2237,9 @@ class TaskPool:
             raise UnsupportedFeatureError(
                 "durable events", "disabled in configuration"
             )
-        await self._event_dispatcher.reset(name, sequence)
+        await self._await_on_pool_loop(
+            self._event_dispatcher.reset(name, sequence)
+        )
 
     def list_dead_letters(
             self,
@@ -2262,18 +2383,24 @@ class TaskPool:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（同步）
 
         ``status`` 可传 ``TaskStatus`` 或小写状态名；不传时按状态轮询取样。
-        ``session_id``（v1.14）非空时仅返回该会话任务。
+        ``session_id``（v1.14）非空时仅返回该会话任务；``agent_id`` /
+        ``agent_version`` 非空时按智能体身份过滤。
         ``waiting`` 任务可借此查询（例如 Web UI 展示等待中的任务）。
 
         Raises:
             ValueError: ``status`` 不是合法状态名
         """
         return self._run_coroutine(
-            self.list_tasks_async(status, limit, offset, session_id=session_id)
+            self.list_tasks_async(
+                status, limit, offset, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
+            )
         )
 
     async def list_tasks_async(
@@ -2283,6 +2410,8 @@ class TaskPool:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（异步）
 
@@ -2293,11 +2422,13 @@ class TaskPool:
             status = TaskStatus(status)
         if limit <= 0:
             return []
-        if session_id is None:
+        if session_id is None and agent_id is None and agent_version is None:
             tasks = await self._lifecycle.list_tasks(status, limit, offset)
         else:
             query = TaskQuery(
                 session_id=session_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
                 status=[status] if status is not None else None,
             )
             tasks = await self._lifecycle.query_tasks(
@@ -2645,10 +2776,10 @@ class TaskPool:
     ) -> bool:
         """累加任务成本并发布 ``task.cost_reported``（异步）"""
         cost: Dict[str, Any] = {
-            "tokens_in": int(tokens_in or 0),
-            "tokens_out": int(tokens_out or 0),
-            "api_calls": int(api_calls or 0),
-            "estimated_cost": float(estimated_cost or 0.0),
+            "tokens_in": normalize_usage_count(tokens_in, field="tokens_in"),
+            "tokens_out": normalize_usage_count(tokens_out, field="tokens_out"),
+            "api_calls": normalize_usage_count(api_calls, field="api_calls"),
+            "estimated_cost": normalize_cost_amount(estimated_cost) or 0.0,
         }
         if currency:
             cost["currency"] = currency

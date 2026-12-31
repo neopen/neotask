@@ -339,7 +339,11 @@ class LoopBoundRedisClient:
             else:  # pragma: no cover - 兼容 redis-py < 5.0
                 await client.close()
 
-        await run_on_loop(_close_client, loop=loop)
+        try:
+            await run_on_loop(_close_client, loop=loop)
+        except DedicatedLoopError:
+            # loop 已退出：连接随守护线程释放，不阻塞停机
+            pass
 
     async def _await_drained(self, generation: int) -> None:
         """等待指定代次的在途命令全部完成，超时则报错而不是带病关闭。"""

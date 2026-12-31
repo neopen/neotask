@@ -53,6 +53,8 @@ def build_result_view(task: Task) -> Dict[str, Any]:
         "task_type": task.task_type,
         "batch_id": task.batch_id,
         "session_id": task.session_id,
+        "agent_id": task.agent_id,
+        "agent_version": task.agent_version,
         "tags": list(task.tags or []),
         "metadata": dict(task.metadata or {}),
         "parent_task_id": task.parent_task_id,

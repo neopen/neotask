@@ -32,7 +32,7 @@ from typing import (
 
 from neotask.api.task_pool import MetricsSubscription, TaskPool, TaskPoolConfig
 from neotask.common.exceptions import InvalidTaskFieldError, UnknownGroupError
-from neotask.common.logger import debug, warning
+from neotask.common.logger import debug, info, warning
 from neotask.event.bus import EventBus
 from neotask.models.config import SchedulerConfig, StorageType
 from neotask.models.retry import RetryPolicy
@@ -129,6 +129,7 @@ class TaskScheduler:
             enable_checkpoint=self._config.enable_checkpoint,
             checkpoint_keep_versions=self._config.checkpoint_keep_versions,
             blackboard_max_entries=self._config.blackboard_max_entries,
+            session_budgets=dict(self._config.session_budgets),
             waiting_timeout=self._config.waiting_timeout,
             waiting_scan_interval=self._config.waiting_scan_interval,
             event_store=self._config.event_store,
@@ -447,18 +448,8 @@ class TaskScheduler:
         if self._scheduler_thread is not None and not self._scheduler_thread.is_alive():
             self._scheduler_thread = None
 
-        # 停机摘要所需数据必须在停止组件前采集
-        delayed_pending = 0
-        try:
-            delayed_pending = self._run_async(self._pool._queue_scheduler.delayed_size())
-            if self._time_wheel:
-                delayed_pending += self._run_async(self._time_wheel.size())
-        except Exception:
-            pass
-        if self._config.drain_delayed_on_shutdown:
-            # 配置为停机前立即执行时，这些延迟任务会在下面被转入队列并执行
-            delayed_pending = 0
-
+        # 停机摘要所需数据必须在停止组件前采集；延迟队列由 TaskPool 在停机
+        # 尾部统一汇总，这里只报告仍在运行的周期调度，避免重复告警
         periodic_pending = 0
         if self._periodic_manager:
             try:
@@ -468,11 +459,22 @@ class TaskScheduler:
                 pass
             self._run_async(self._periodic_manager.stop())
 
-        if delayed_pending or periodic_pending:
-            warning(
-                f"Shutdown summary: {delayed_pending} delayed task(s) not triggered, "
-                f"{periodic_pending} periodic schedule(s) not executed"
+        if periodic_pending:
+            periodic_durable = (
+                self._config.enable_periodic_manager
+                and self._config.enable_persistence
+                and self._config.storage_type != StorageType.MEMORY
             )
+            if periodic_durable:
+                info(
+                    f"Shutdown summary: {periodic_pending} periodic schedule(s) "
+                    "remain persisted and will continue after restart"
+                )
+            else:
+                warning(
+                    f"Shutdown summary: {periodic_pending} periodic schedule(s) "
+                    "are memory-only and will not continue after process exit"
+                )
 
         if self._time_wheel:
             # 未到期的任务交还延时队列：时间轮是纯内存结构，直接 stop 会把它们
@@ -604,6 +606,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -628,6 +632,8 @@ class TaskScheduler:
             task_type: 业务类型（v1.7）
             batch_id: 业务批次 ID（v1.7）
             session_id: 会话 ID（v1.14）
+            agent_id: 智能体 ID（v1.14 P2）
+            agent_version: 智能体版本（v1.14 P2）
             tags: 业务标签（v1.7）
             metadata: 业务元数据（v1.7）
             max_retries: 单任务重试次数覆盖（v1.7）
@@ -648,6 +654,7 @@ class TaskScheduler:
             return self._run_async(self._submit_delayed_via_time_wheel(
                 data, delay_seconds, task_id, priority, ttl, group,
                 task_type=task_type, batch_id=batch_id, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
                 tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
@@ -663,6 +670,7 @@ class TaskScheduler:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -684,6 +692,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -707,6 +717,7 @@ class TaskScheduler:
             return await self._submit_delayed_via_time_wheel(
                 data, delay_seconds, task_id, priority, ttl, group,
                 task_type=task_type, batch_id=batch_id, session_id=session_id,
+                agent_id=agent_id, agent_version=agent_version,
                 tags=tags,
                 metadata=metadata, max_retries=max_retries,
                 retry_delay=retry_delay,
@@ -722,6 +733,7 @@ class TaskScheduler:
             task_type=task_type,
             batch_id=batch_id,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata,
             max_retries=max_retries,
@@ -743,6 +755,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -774,6 +788,7 @@ class TaskScheduler:
             data, delay_seconds, task_id, priority, ttl, group,
             rate_limit_key=rate_limit_key,
             task_type=task_type, batch_id=batch_id, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
@@ -793,6 +808,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -811,6 +828,7 @@ class TaskScheduler:
             data, delay_seconds, task_id, priority, ttl, group,
             rate_limit_key=rate_limit_key,
             task_type=task_type, batch_id=batch_id, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay, idempotency_key=idempotency_key,
@@ -830,6 +848,8 @@ class TaskScheduler:
             task_type: Optional[str] = None,
             batch_id: Optional[str] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
             tags: Optional[Iterable[str]] = None,
             metadata: Optional[Mapping[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -846,6 +866,7 @@ class TaskScheduler:
         created_id = await self._pool.create_pending_task_async(
             data, task_id, priority, ttl, group=group,
             task_type=task_type, batch_id=batch_id, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
             tags=tags,
             metadata=metadata, max_retries=max_retries,
             retry_delay=retry_delay,
@@ -1195,6 +1216,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> str:
         """提交即时任务
 
@@ -1227,6 +1250,7 @@ class TaskScheduler:
             retry_policy=retry_policy,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def submit_async(
@@ -1246,6 +1270,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> str:
         """提交即时任务（异步版本）"""
         return await self._pool.submit_async(
@@ -1257,6 +1283,7 @@ class TaskScheduler:
             retry_policy=retry_policy,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def submit_chain(
@@ -1271,7 +1298,11 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            chain_max_cost: Optional[float] = None,
+            chain_max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（同步）；语义见 :meth:`TaskPool.submit_chain`。"""
         return self._pool.submit_chain(
@@ -1284,7 +1315,10 @@ class TaskScheduler:
             rate_limit_key=rate_limit_key,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            chain_max_cost=chain_max_cost,
+            chain_max_tokens=chain_max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def submit_chain_async(
@@ -1299,7 +1333,11 @@ class TaskScheduler:
             rate_limit_key: Optional[str] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            chain_max_cost: Optional[float] = None,
+            chain_max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """按顺序提交依赖链（异步）；语义见 :meth:`TaskPool.submit_chain`。"""
         return await self._pool.submit_chain_async(
@@ -1312,7 +1350,10 @@ class TaskScheduler:
             rate_limit_key=rate_limit_key,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            chain_max_cost=chain_max_cost,
+            chain_max_tokens=chain_max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def submit_many(
@@ -1325,6 +1366,8 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（同步）
 
@@ -1337,6 +1380,7 @@ class TaskScheduler:
             tasks, priority, ttl, group, rate_limit_key,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def submit_many_async(
@@ -1349,12 +1393,15 @@ class TaskScheduler:
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[str]:
         """批量提交即时任务（异步版本）"""
         return await self._pool.submit_many_async(
             tasks, priority, ttl, group, rate_limit_key,
             max_cost=max_cost, max_tokens=max_tokens,
             session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def wait_for_result(self, task_id: str, timeout: float = 300) -> Any:
@@ -1635,6 +1682,8 @@ class TaskScheduler:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（同步）
 
@@ -1642,7 +1691,8 @@ class TaskScheduler:
             ValueError: ``status`` 不是合法状态名
         """
         return self._pool.list_tasks(
-            status, limit, offset, session_id=session_id
+            status, limit, offset, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     async def list_tasks_async(
@@ -1652,6 +1702,8 @@ class TaskScheduler:
             offset: int = 0,
             *,
             session_id: Optional[str] = None,
+            agent_id: Optional[str] = None,
+            agent_version: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """按状态列出任务（异步）
 
@@ -1659,7 +1711,8 @@ class TaskScheduler:
             ValueError: ``status`` 不是合法状态名
         """
         return await self._pool.list_tasks_async(
-            status, limit, offset, session_id=session_id
+            status, limit, offset, session_id=session_id,
+            agent_id=agent_id, agent_version=agent_version,
         )
 
     def cancel(self, task_id: str) -> bool:

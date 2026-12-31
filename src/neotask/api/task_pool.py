@@ -729,6 +729,8 @@ class TaskPool:
             self._waiting_count = max(0, self._waiting_count - 1)
         elif status == TaskStatus.FAILED.value:
             self._failed_count = max(0, self._failed_count - 1)
+        elif status == TaskStatus.CANCELLED.value:
+            self._cancelled_count = max(0, self._cancelled_count - 1)
         elif status == TaskStatus.SUCCESS.value:
             self._completed_count = max(0, self._completed_count - 1)
 

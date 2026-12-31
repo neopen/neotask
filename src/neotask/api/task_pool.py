@@ -734,6 +734,27 @@ class TaskPool:
         elif status == TaskStatus.SUCCESS.value:
             self._completed_count = max(0, self._completed_count - 1)
 
+    async def _sync_counters_from_storage(self) -> None:
+        """以存储口径校正启动时的任务计数器。
+
+        事件驱动的计数器在进程重启后从 0 开始，持久化后端里已有的
+        completed/failed/pending 等任务不会重新产生生命周期事件，导致
+        get_stats/get_metrics 的 ``*_count`` 与权威统计不一致。启动恢复
+        完成后（含依赖 reconcile）调用一次，把基线对齐到存储现状。
+        """
+        try:
+            stats = await self._lifecycle.get_task_stats()
+        except Exception as exc:
+            debug(f"Counter sync from storage failed: {exc}")
+            return
+        with self._counter_lock:
+            self._pending_count = stats.pending
+            self._running_count = stats.running
+            self._waiting_count = stats.waiting
+            self._completed_count = stats.completed
+            self._failed_count = stats.failed
+            self._cancelled_count = stats.cancelled
+
     def _remember_unenqueued(self, task_id: str) -> None:
         with self._counter_lock:
             self._unenqueued_pending.add(task_id)
@@ -887,6 +908,7 @@ class TaskPool:
                     )
                     await self._restore_unenqueued_pending()
                     await self._dependency_manager.reconcile()
+                await self._sync_counters_from_storage()
                 await self._worker_pool.start()
                 await self._supervisor.start()
 

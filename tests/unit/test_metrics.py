@@ -651,6 +651,27 @@ class TestTaskPoolMetrics:
         finally:
             pool.shutdown()
 
+    def test_restart_syncs_event_counters_from_sqlite(self, tmp_path):
+        """进程重启后事件计数应同步到存储口径，而非归零（P4 回归）"""
+        path = str(tmp_path / "restart_counters.db")
+        config = TaskPoolConfig.sqlite(path)
+
+        with TaskPool(lambda x: x, config=config) as pool:
+            task_id = pool.submit({"n": 1})
+            assert pool.wait_for_result(task_id, timeout=10) == {"n": 1}
+
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_stats()["completed_count"] < 1:
+                time.sleep(0.01)
+            assert pool.get_stats()["completed_count"] == 1
+
+        with TaskPool(lambda x: x, config=config) as pool:
+            deadline = time.time() + 3
+            while time.time() < deadline and pool.get_stats()["completed_count"] < 1:
+                time.sleep(0.01)
+            assert pool.get_stats()["completed_count"] == 1
+            assert pool.get_stats()["completed"] == 1
+
     def test_on_metrics_pushes_and_cancels(self):
         pool = TaskPool(lambda x: x)
         received = []

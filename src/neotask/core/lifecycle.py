@@ -2351,7 +2351,16 @@ class TaskLifecycleManager:
 
         # 检查是否已经是终态
         if task.status.is_terminal():
-            warning(f"Cannot fail task {task_id}: already in terminal state {task.status.value}")
+            if (
+                    task.status == TaskStatus.FAILED
+                    and task.failure_reason == "budget_exceeded"
+            ):
+                debug(
+                    f"Cannot fail task {task_id}: already failed by "
+                    "budget enforcement"
+                )
+            else:
+                warning(f"Cannot fail task {task_id}: already in terminal state {task.status.value}")
             return False
 
         allowed = [TaskStatus.RUNNING]

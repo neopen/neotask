@@ -32,7 +32,7 @@ from typing import (
 
 from neotask.api.task_pool import MetricsSubscription, TaskPool, TaskPoolConfig
 from neotask.common.exceptions import InvalidTaskFieldError, UnknownGroupError
-from neotask.common.logger import debug, warning
+from neotask.common.logger import debug, info, warning
 from neotask.event.bus import EventBus
 from neotask.models.config import SchedulerConfig, StorageType
 from neotask.models.retry import RetryPolicy
@@ -460,9 +460,21 @@ class TaskScheduler:
             self._run_async(self._periodic_manager.stop())
 
         if periodic_pending:
-            warning(
-                f"Shutdown summary: {periodic_pending} periodic schedule(s) not executed"
+            periodic_durable = (
+                self._config.enable_periodic_manager
+                and self._config.enable_persistence
+                and self._config.storage_type != StorageType.MEMORY
             )
+            if periodic_durable:
+                info(
+                    f"Shutdown summary: {periodic_pending} periodic schedule(s) "
+                    "remain persisted and will continue after restart"
+                )
+            else:
+                warning(
+                    f"Shutdown summary: {periodic_pending} periodic schedule(s) "
+                    "are memory-only and will not continue after process exit"
+                )
 
         if self._time_wheel:
             # 未到期的任务交还延时队列：时间轮是纯内存结构，直接 stop 会把它们

@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/3/27 23:55
 """
 
+import asyncio
 import json
 import time
 import uuid
@@ -47,6 +48,7 @@ from neotask.common.exceptions import (
     TaskAlreadyExistsError,
     UnsupportedFeatureError,
 )
+from neotask.common.logger import warning
 from neotask.core.cost import round_cost
 from neotask.models.event import EventDraft
 from neotask.models.idempotency import (
@@ -590,6 +592,18 @@ return cjson.encode(ids)
 
 _SAVE_IF_ABSENT_LUA = _plain_script(_SAVE_IF_ABSENT_LUA_BODY)
 _SAVE_LUA = _plain_script(_SAVE_LUA_BODY)
+
+#: 预算作用域成本写入互斥：释放时仅删除自己持有的 token，避免锁过期后误删他人锁。
+_SCOPE_LOCK_RELEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+_SCOPE_LOCK_TTL_MS = 10_000
+_SCOPE_LOCK_WAIT_SECONDS = 15.0
+_SCOPE_LOCK_POLL_SECONDS = 0.005
+
 _SUBMIT_LUA = _plain_script(_SUBMIT_LUA_BODY)
 _SUBMIT_BATCH_LUA = _plain_script(_SUBMIT_BATCH_LUA_BODY)
 _SUBMIT_IDEMPOTENT_LUA = _plain_script(_SUBMIT_IDEMPOTENT_LUA_BODY)
@@ -1636,6 +1650,70 @@ class RedisTaskRepository(TaskRepository):
             except (KeyError, TypeError, ValueError):
                 continue
         return tasks
+
+    @staticmethod
+    def _scope_lock_key(scope_id: str) -> str:
+        """作用域成本写入互斥键（仅成本上报期间短暂存在）"""
+        return redis_key(f"budget-scope-lock:{scope_id}")
+
+    async def _release_scope_lock(
+            self,
+            client: Any,
+            lock_key: str,
+            token: str,
+    ) -> None:
+        script = getattr(self, "_scope_lock_release_script", None)
+        if script is None:
+            script = client.register_script(_SCOPE_LOCK_RELEASE_LUA)
+            self._scope_lock_release_script = script
+        await script(keys=[lock_key], args=[token])
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """在作用域互斥保护下写入成本字段并返回聚合（跨实例串行化）。
+
+        未设作用域时直接走 ``save_fields``；设了作用域时用 Redis SET NX PX
+        互斥键把「写成本 + 汇总作用域」串成一个临界区，避免多个实例并发上报
+        时所有任务都看到对方已落库的成本而全部误判超限。
+        """
+        if not scope_id:
+            saved = await self.save_fields(task, fields, events=events)
+            return saved, None
+        client = await self._get_client()
+        lock_key = self._scope_lock_key(scope_id)
+        token = uuid.uuid4().hex
+        acquired = False
+        deadline = time.monotonic() + _SCOPE_LOCK_WAIT_SECONDS
+        while True:
+            acquired = bool(
+                await client.set(
+                    lock_key, token, nx=True, px=_SCOPE_LOCK_TTL_MS
+                )
+            )
+            if acquired or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(_SCOPE_LOCK_POLL_SECONDS)
+        if not acquired:
+            warning(
+                f"Budget scope lock timeout for scope '{scope_id}'; "
+                "proceeding without cross-instance serialization"
+            )
+        try:
+            saved = await self.save_fields(task, fields, events=events)
+            summary = await self.budget_scope_cost_summary(scope_id)
+            return saved, summary
+        finally:
+            if acquired:
+                try:
+                    await self._release_scope_lock(client, lock_key, token)
+                except Exception:
+                    pass
 
     async def budget_scope_cost_summary(
             self,

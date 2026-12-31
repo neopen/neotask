@@ -769,6 +769,28 @@ class TaskRepository(ABC):
         """写入预算作用域归档台账；默认忽略，内置后端覆盖持久化。"""
         return 0
 
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """持久化成本字段，并返回同一原子视图内的预算作用域聚合。
+
+        ``scope_id`` 非空时，内置后端保证「写入本次成本」与「按作用域汇总」
+        之间不会被同一作用域内其它任务的成本写入穿插（memory 锁 / SQLite
+        事务 / Redis 分布式互斥），供预算判定避免并发过度击杀。返回值
+        ``(saved, scope_summary)``；``scope_id`` 为空时 summary 为 ``None``。
+        默认实现退化为先写后查（非原子，仅供自定义后端兜底）。
+        """
+        saved = await self.save_fields(task, fields, events=events)
+        summary = None
+        if scope_id:
+            summary = await self.budget_scope_cost_summary(scope_id)
+        return saved, summary
+
     async def budget_scope_cost_summary(
             self,
             scope_id: str,

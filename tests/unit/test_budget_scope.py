@@ -12,10 +12,12 @@ See LICENSE File For Details.
 
 import asyncio
 import math
+import uuid
 from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
+from fixtures.test_redis import TEST_REDIS_URL
 
 from neotask import (
     BudgetLimit,
@@ -1058,3 +1060,127 @@ class TestBudgetScopeSubmission:
             assert "budget_scope" not in pool.explain_task(plain)
         finally:
             pool.shutdown(graceful=False)
+
+
+class TestBudgetScopeConcurrency:
+    """同一作用域并发上报成本时不得因「先落库再汇总」而集体误杀。"""
+
+    async def _assert_three_of_four_succeed(self, manager, task_ids):
+        await asyncio.gather(*(
+            manager.apply_cost(task_id, {"tokens_in": 30})
+            for task_id in task_ids
+        ))
+        tasks = [
+            await manager.get_task(task_id, refresh=True)
+            for task_id in task_ids
+        ]
+        failed = [task for task in tasks if task.status == TaskStatus.FAILED]
+        succeeded = [task for task in tasks if task.status != TaskStatus.FAILED]
+        assert len(failed) == 1, [task.status.value for task in tasks]
+        assert failed[0].failure_reason == "budget_exceeded"
+        assert len(succeeded) == 3
+
+    async def test_memory_concurrent_costs_do_not_overkill(self):
+        manager = TaskLifecycleManager(MemoryTaskRepository())
+        scope_id = f"mem-{uuid.uuid4().hex[:8]}"
+        task_ids = [f"{scope_id}-{i}" for i in range(4)]
+        for task_id in task_ids:
+            await manager.create_task(
+                {"n": task_id}, task_id=task_id,
+                budget_scope_id=scope_id,
+                budget_scope_max_tokens=100,
+            )
+        await self._assert_three_of_four_succeed(manager, task_ids)
+        summary = await manager._task_repo.budget_scope_cost_summary(scope_id)
+        assert summary["tokens_in"] == 120
+
+    async def test_sqlite_concurrent_costs_do_not_overkill(self, tmp_path):
+        repo = SQLiteTaskRepository(str(tmp_path / "scope-concurrent.db"))
+        manager = TaskLifecycleManager(repo)
+        scope_id = f"sqlite-{uuid.uuid4().hex[:8]}"
+        task_ids = [f"{scope_id}-{i}" for i in range(4)]
+        try:
+            for task_id in task_ids:
+                await manager.create_task(
+                    {"n": task_id}, task_id=task_id,
+                    budget_scope_id=scope_id,
+                    budget_scope_max_tokens=100,
+                )
+            await self._assert_three_of_four_succeed(manager, task_ids)
+            summary = await repo.budget_scope_cost_summary(scope_id)
+            assert summary["tokens_in"] == 120
+        finally:
+            await repo.close()
+
+    async def test_redis_concurrent_costs_do_not_overkill(self):
+        from neotask.storage.redis import RedisTaskRepository
+
+        repo = RedisTaskRepository(TEST_REDIS_URL)
+        manager = TaskLifecycleManager(repo)
+        scope_id = f"redis-{uuid.uuid4().hex[:8]}"
+        task_ids = [f"{scope_id}-{i}" for i in range(4)]
+        try:
+            try:
+                await repo.ensure_ready()
+            except Exception:
+                pytest.skip("Redis not available")
+            for task_id in task_ids:
+                await manager.create_task(
+                    {"n": task_id}, task_id=task_id,
+                    budget_scope_id=scope_id,
+                    budget_scope_max_tokens=100,
+                )
+            await self._assert_three_of_four_succeed(manager, task_ids)
+            summary = await repo.budget_scope_cost_summary(scope_id)
+            assert summary["tokens_in"] == 120
+        finally:
+            try:
+                await repo.delete_batch(task_ids)
+            except Exception:
+                pass
+            await repo.close()
+
+    async def test_redis_cross_instance_concurrent_costs_do_not_overkill(self):
+        from neotask.storage.redis import RedisTaskRepository
+
+        repo_a = RedisTaskRepository(TEST_REDIS_URL)
+        repo_b = RedisTaskRepository(TEST_REDIS_URL)
+        manager_a = TaskLifecycleManager(repo_a)
+        manager_b = TaskLifecycleManager(repo_b)
+        scope_id = f"dual-{uuid.uuid4().hex[:8]}"
+        task_ids = [f"{scope_id}-{i}" for i in range(3)]
+        try:
+            try:
+                await repo_a.ensure_ready()
+                await repo_b.ensure_ready()
+            except Exception:
+                pytest.skip("Redis not available")
+            for task_id in task_ids:
+                await manager_a.create_task(
+                    {"n": task_id}, task_id=task_id,
+                    budget_scope_id=scope_id,
+                    budget_scope_max_cost=0.25,
+                )
+            await asyncio.gather(
+                manager_a.apply_cost(task_ids[0], {"estimated_cost": 0.1}),
+                manager_b.apply_cost(task_ids[1], {"estimated_cost": 0.1}),
+                manager_a.apply_cost(task_ids[2], {"estimated_cost": 0.1}),
+            )
+            tasks = [
+                await manager_a.get_task(task_id, refresh=True)
+                for task_id in task_ids
+            ]
+            failed = [task for task in tasks if task.status == TaskStatus.FAILED]
+            succeeded = [
+                task for task in tasks if task.status != TaskStatus.FAILED
+            ]
+            assert len(failed) == 1, [task.status.value for task in tasks]
+            assert failed[0].failure_reason == "budget_exceeded"
+            assert len(succeeded) == 2
+        finally:
+            try:
+                await repo_a.delete_batch(task_ids)
+            except Exception:
+                pass
+            await repo_a.close()
+            await repo_b.close()

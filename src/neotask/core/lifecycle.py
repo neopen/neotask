@@ -1698,20 +1698,41 @@ class TaskLifecycleManager:
             return False
 
         self._merge_cost(task, cost)
-        await self._task_repo.save_fields(
-            task,
-            ("estimated_cost", "cost_tracking"),
-            events=self._event_drafts(
-                EventType.COST_REPORTED, task_id, dict(cost)
-            ),
+        terminal = task.status.is_terminal()
+        snapshot = build_task_budget_snapshot(task)
+        needs_scope_summary = (
+            not terminal
+            and not snapshot["exceeded"]
+            and bool(task.budget_scope_id)
+            and (
+                task.budget_scope_max_cost is not None
+                or task.budget_scope_max_tokens is not None
+            )
         )
+        scope_summary: Optional[Dict[str, Any]] = None
+        if isinstance(self._task_repo, TaskRepository):
+            _saved, scope_summary = await self._task_repo.save_cost_fields(
+                task,
+                ("estimated_cost", "cost_tracking"),
+                scope_id=task.budget_scope_id if needs_scope_summary else "",
+                events=self._event_drafts(
+                    EventType.COST_REPORTED, task_id, dict(cost)
+                ),
+            )
+        else:
+            await self._task_repo.save_fields(
+                task,
+                ("estimated_cost", "cost_tracking"),
+                events=self._event_drafts(
+                    EventType.COST_REPORTED, task_id, dict(cost)
+                ),
+            )
         if self._cache_enabled:
             self._cache_put(task_id, task)
 
         await self._emit_event(EventType.COST_REPORTED, task_id, cost)
 
-        if not task.status.is_terminal():
-            snapshot = build_task_budget_snapshot(task)
+        if not terminal:
             if snapshot["exceeded"]:
                 await self.fail_task(
                     task_id,
@@ -1728,13 +1749,13 @@ class TaskLifecycleManager:
                     ),
                     lock_fence=lock_fence,
                 )
-            elif task.budget_scope_id and (
-                task.budget_scope_max_cost is not None
-                or task.budget_scope_max_tokens is not None
-            ):
-                scope_summary = await self._task_repo.budget_scope_cost_summary(
-                    task.budget_scope_id
-                )
+            elif needs_scope_summary:
+                if scope_summary is None:
+                    scope_summary = (
+                        await self._task_repo.budget_scope_cost_summary(
+                            task.budget_scope_id
+                        )
+                    )
                 scope_snapshot = build_budget_snapshot(
                     estimated_cost=float(
                         scope_summary.get("estimated_cost") or 0.0

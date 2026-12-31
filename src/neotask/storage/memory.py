@@ -572,22 +572,43 @@ class MemoryTaskRepository(TaskRepository):
                 self._budget_scope_retired[str(scope_id)] = summary
             return len(entries)
 
+    def _budget_scope_cost_summary_locked(self, scope_id: str) -> Dict[str, Any]:
+        """在已持锁状态下聚合预算作用域，并合并已清理任务的归档用量。"""
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        retired = self._budget_scope_retired.get(scope_id)
+        if retired:
+            merge_cost_summary(summary, retired)
+        for task in self._tasks.values():
+            if task_matches_budget_scope(task, scope_id):
+                record_task_cost(summary, task)
+        return summary
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """在同一锁区间内写入成本字段并返回作用域聚合，避免并发看到半成品。"""
+        with self._lock:
+            saved = await self.save_fields(task, fields, events=events)
+            summary = (
+                self._budget_scope_cost_summary_locked(scope_id)
+                if scope_id else None
+            )
+            return saved, summary
+
     async def budget_scope_cost_summary(
             self,
             scope_id: str,
     ) -> Dict[str, Any]:
         """内存后端直接遍历字典聚合，并合并已清理任务的归档用量。"""
-        summary = new_cost_summary()
-        if not scope_id:
-            return summary
         with self._lock:
-            retired = self._budget_scope_retired.get(scope_id)
-            if retired:
-                merge_cost_summary(summary, retired)
-            for task in self._tasks.values():
-                if task_matches_budget_scope(task, scope_id):
-                    record_task_cost(summary, task)
-        return summary
+            return self._budget_scope_cost_summary_locked(scope_id)
 
     async def cost_summary(
             self, task_ids=None, *, session_id: Optional[str] = None

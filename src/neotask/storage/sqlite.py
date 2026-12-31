@@ -1945,16 +1945,30 @@ class SQLiteTaskRepository(TaskRepository):
 
         return int(await self._conn.run_transaction(_transaction))
 
-    async def budget_scope_cost_summary(
+    async def _budget_scope_cost_summary_on(
             self,
+            conn: Any,
             scope_id: str,
     ) -> Dict[str, Any]:
-        """预算作用域聚合：归档台账 + 作用域成员/旧式锚点任务。"""
-        await self._ensure_init()
+        """在给定连接/事务上聚合预算作用域（事务内调用可看到未提交写入）。"""
         if not scope_id:
             return new_cost_summary()
-        summary = await self._budget_scope_retired_summary(scope_id)
-        conn: Any = self._conn
+        cursor = await conn.execute(
+            "SELECT summary FROM budget_scope_retired WHERE scope_id = ?",
+            (scope_id,),
+        )
+        try:
+            retired_row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        summary = new_cost_summary()
+        if retired_row:
+            try:
+                retired = json.loads(retired_row[0])
+            except (TypeError, ValueError):
+                retired = None
+            if isinstance(retired, dict):
+                merge_cost_summary(summary, retired)
         if is_reserved_budget_scope_id(scope_id):
             where = "WHERE (budget_scope_id = ?)"
             params: Tuple[Any, ...] = (scope_id,)
@@ -2000,6 +2014,55 @@ class SQLiteTaskRepository(TaskRepository):
             if isinstance(detail, dict):
                 merge_cost_detail(summary, detail)
         return summary
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """写入成本字段并在同一写事务内返回作用域聚合（BEGIN IMMEDIATE 串行化）。"""
+        if not scope_id:
+            saved = await self.save_fields(task, fields, events=events)
+            return saved, None
+        await self._ensure_init()
+        columns = [name for name in fields if name in _TASK_COLUMNS]
+        if not columns:
+            return False, None
+        params = [
+            _serialize_field(name, getattr(task, name, None))
+            for name in columns
+        ]
+        self._append_timeout_column(task, columns, params)
+        params.append(task.task_id)
+        statement = (
+            f"UPDATE tasks SET {', '.join(f'{name} = ?' for name in columns)} "
+            "WHERE task_id = ?"
+        )
+
+        async def _transaction(db: Any) -> Tuple[bool, Optional[Dict[str, Any]]]:
+            cursor = await db.execute(statement, params)
+            changed = cursor.rowcount
+            await cursor.close()
+            if changed > 0 and events:
+                await self._append_events_in_transaction(db, events)
+            summary = await self._budget_scope_cost_summary_on(db, scope_id)
+            return bool(changed > 0), summary
+
+        return await self._conn.run_transaction(_transaction)
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """预算作用域聚合：归档台账 + 作用域成员/旧式锚点任务。"""
+        await self._ensure_init()
+        if not scope_id:
+            return new_cost_summary()
+        conn: Any = self._conn
+        return await self._budget_scope_cost_summary_on(conn, scope_id)
 
     async def cost_summary(
             self,

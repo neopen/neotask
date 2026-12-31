@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from neotask.flow.adapters import WebhookConfig, WebhookEventSink, WebhookInstanceRegistry
+from neotask.flow.adapters.webhook import _is_blocked_address
 from neotask.flow.errors import (
     RegistryRejectedError,
     RegistryUnavailableError,
@@ -176,6 +177,45 @@ class TestWebhookConfig:
     async def test_ssrf_private_network_blocked_by_default(self):
         sink = WebhookEventSink(
             url="https://127.0.0.1/hook",
+            timeout_seconds=1.0,
+        )
+        result = await sink.publish([_event()], target_id="t1")
+        assert result.permanent["evt_1"] == TargetErrorCode.CLIENT_ERROR
+        assert not result.retryable
+        assert not result.acked_event_ids
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            "::ffff:100.100.100.200",
+        ],
+    )
+    def test_cgnat_addresses_blocked_even_for_private_network_config(self, address):
+        assert _is_blocked_address(address, allow_private_networks=False)
+        assert _is_blocked_address(address, allow_private_networks=True)
+
+    @pytest.mark.parametrize("address", ["2001:db8::1", "198.18.0.1", "192.0.0.8"])
+    def test_other_non_global_addresses_blocked_by_default(self, address):
+        assert _is_blocked_address(address, allow_private_networks=False)
+
+    @pytest.mark.parametrize("address", ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"])
+    def test_public_addresses_allowed(self, address):
+        assert not _is_blocked_address(address, allow_private_networks=False)
+
+    @pytest.mark.asyncio
+    async def test_ssrf_cgnat_metadata_endpoint_blocked_by_default(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *args, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.100.100.200", 443))
+            ],
+        )
+        sink = WebhookEventSink(
+            url="https://metadata.example.test/hook",
             timeout_seconds=1.0,
         )
         result = await sink.publish([_event()], target_id="t1")

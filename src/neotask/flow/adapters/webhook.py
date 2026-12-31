@@ -120,6 +120,10 @@ def _is_blocked_address(address: str, *, allow_private_networks: bool) -> bool:
         return not allow_private_networks
     if ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
         return True
+    # CGNAT（100.64.0.0/10，含云厂商元数据 100.100.100.200）等共享地址段
+    # is_private 为 False，只能靠 is_global 拦截，否则可绕过 SSRF 防护。
+    if not ip.is_global:
+        return True
     return False
 
 

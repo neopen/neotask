@@ -1,6 +1,6 @@
 # NeoTask 演进路线：1.x 本地能力与 2.x 执行面接入
 
-> **基线（2026-12-27）**：NeoTask `1.13.1`（`releases/release_1.x` 维护线）、`main` `1.13.0`、`2.0.0rc1`（`releases/release_2.x`）、HelpenX Shared Contracts `0.4.0`、NeoFlow `v0.3.1`
+> **基线（2027-01-01）**：NeoTask `1.15.1`（`main` 与 `releases/release_1.x` 维护线）、`2.0.0rc1`（`releases/release_2.x`，core 已合并 1.15.1 基线）、HelpenX Shared Contracts `0.4.0`、NeoFlow `v0.3.1`
 > **关联文档**：[版本演进规划](./neotask-roadmap.md)、[执行契约](./neotask-execution-contract.md)、[沙箱实施计划](./neotask-sandbox-plan.md)、NeoFlow 演进路线（`neoflow/docs/evolution-roadmap.md`）、数字员工能力分析（helpenx 仓库 `NeoFlow与NeoTask数字员工能力嵌入路线图.md`）
 > **定位**：规划文档，不改变已发布版本号；契约字段名均为示意，跨面字段须先走 contracts 仓库评审。
 
@@ -24,20 +24,22 @@
 
 | 线 | 定位 | 当前 | 新功能 |
 |---|---|---|---|
-| 1.x（`main` → `release_1.x`） | 独立本地执行 SDK | 1.13.0 / 维护 1.13.1 | 经产品决定**开放 v1.14 新功能 minor**；1.13.x 补丁线继续只收 `fix/docs/chore/ci` |
-| 2.x（`releases/release_2.x`） | 1.x + 可选 `neotask[flow]` + `PAUSED` | 2.0.0rc1 | flow 侧对齐 NeoFlow 窗口（§3）；core 修复与 1.x 保持同步 |
+| 1.x（`main` → `release_1.x`） | 独立本地执行 SDK | 1.15.1（`main` 与维护线） | v1.14 / v1.15 新功能 minor 已发布（2026-12-27 / 2026-12-31）；后续新功能另立 minor 计划 |
+| 2.x（`releases/release_2.x`） | 1.x + 可选 `neotask[flow]` + `PAUSED` | 2.0.0rc1（core 已合并 1.15.1 基线） | flow 侧对齐 NeoFlow 窗口（§3）；core 通过合并 `releases/release_1.x` 与 1.x 保持同步 |
 | `neotask-sandbox` | 可选伴随组件，独立版本线 | 1.0 规划中 | 沙箱资源核心 / 池化（§4） |
-| extras | 协议/存储适配 | 现有 `redis/monitor/ui/metrics/flow` | `memory-*`、`vector-*`、`analytics`、`mcp`（按需立项） |
+| extras | 协议/存储适配 | `redis/monitor/ui/metrics/flow`、`memory-redis/memory-sqlite`、`mcp`、`vector-pg` | `full` 不含 `mcp` / `vector-pg`（各自按需安装） |
 
-**开 1.14 前的治理动作**：
+**v1.14 / v1.15 发布治理（已完成）**：
 
-- 明确 1.14.0 从 `main` 出、并回流 `releases/release_1.x` 的发布路径（当前 1.x workflow 为 `always-bump-patch`，需支持一次 minor 发布）；
-- 更新 [CONTRIBUTING.md](../CONTRIBUTING.md)「维护线发布（1.x）」里“避免 feat”的措辞：1.13.x 补丁线不变，1.14 起按 minor 承载新功能；
-- 1.14 与 2.x core 共享同一实现，2.x 合并/继承后不重复造第二套。
+- 1.14.0 从 `main` 发布（2026-12-27，tag `v1.14.0`）并回流 `releases/release_1.x`；1.15.0 / 1.15.1 在主分支与维护线发布（2026-12-31），`release_1.x` 维护 `always-bump-patch` 补丁线；
+- [CONTRIBUTING.md](../CONTRIBUTING.md)「维护线发布（1.x）」已同步当前基线（1.15.x）与 2.x 手动发布流程；
+- 1.14 / 1.15 与 2.x core 共享同一实现：2.0 core 已合并 1.15.1 基线（`PAUSED`、`neotask.flow` 为 2.x 专属），不重复造第二套。
 
 ---
 
-## 2. v1.14 候选范围（1.x 本地数字员工底座）
+## 2. v1.14 候选范围（1.x 本地数字员工底座，已交付）
+
+> **状态（2027-01-01）**：本节 P0 / P1 / P2 已随 v1.14.0 / v1.15.0 / v1.15.1 全部交付，并随 `release_1.x` 合并进入 2.0 core；以下保留为能力基线与判定依据。
 
 ### 2.1 P0
 
@@ -57,15 +59,15 @@
 | **验证 / 反思配方** | `@with_verifier` 用 `submit_chain` + checkpoint + `NonRetryableError` / `report_failure(retryable=)` 组合；不新增 core API | 文档 + `examples/`（对齐 v1.13 C4 实践） |
 | **Checkpoint 历史版本读取 / 回退** | 仓储已有 `load(task_id, version)`，公开 `load_checkpoint()` 只读最新版；补按版本读取 / 列出，resume 可附带回退原因，支撑 verify 回退循环 | core 公开 API；仍是任务级、不跨节点 |
 
-### 2.3 P2（先冻结边界，按需实现）
+### 2.3 P2（已随 v1.15.0 发布）
 
 | 功能 | 说明 |
 |---|---|
-| 向量记忆后端 | `neotask[vector-pg]` 等 extras；不进 core，与 `BlackboardPort` 同期定义端口 |
-| HITL 等待请求元数据 | 可选 `waiting_reason` / `prompt` 随任务/事件记录，供 1.x 操作台展示；deadline 复用 `waiting_timeout`，不含审批状态机 |
-| Agent 身份元数据 | 可选 `agent_id` / `agent_version` 字段与查询维度，与 2.x flow 映射对齐；不做能力匹配 |
-| 链级 / Session 预算继承 | 现有 budget guard 为任务级；`submit_chain` / parent-child 下父预算汇总约束子任务，确认需求后立项 |
-| MCP 工具适配 | extras `neotask[mcp]`，把 MCP tool 包装为可调度、可重试、有进度上报的 neotask 任务；不进 core（规则 7：不内置 tool schema） |
+| 向量记忆后端 | `neotask[vector-pg]` extra：`contrib.vector_memory` 端口、内存后端与 Postgres/pgvector 后端；不进 core |
+| HITL 等待请求元数据 | 可选 `waiting_reason` / `prompt` 随任务/事件记录，供 1.x 操作台展示；deadline 复用 `waiting_timeout`，不含审批状态机（v1.15.0 已实现） |
+| Agent 身份元数据 | 可选 `agent_id` / `agent_version` 字段与查询维度，与 2.x flow 映射对齐；不做能力匹配（v1.15.0 已实现） |
+| 链级 / Session 预算继承 | `submit_chain` 的 `chain_max_cost` / `chain_max_tokens`、父任务预算锚点继承、`session_budgets` 配置、三后端作用域聚合与 `explain_task` 可选 `budget_scope`（v1.15.0 已实现） |
+| MCP 工具适配 | extras `neotask[mcp]`：`contrib.mcp` 执行器与提交助手、进度/错误重试映射；不进 core（规则 7：不内置 tool schema，v1.15.0 已实现） |
 
 ---
 
@@ -81,7 +83,7 @@
 | v0.9 | 预算 / 配额维度 | contract `budget` 映射为任务级 `max_cost` / `max_tokens` 并上报费用 |
 | v1.0 | Evals 只读投影 | `evaluation` 结果按契约上报（契约 schema 评审后） |
 
-> 2.x core 同步继承 1.14 的 core 改动（BlackboardPort、Session、evaluation、C4b），不重复实现。
+> 2.x core 已合并 1.15.1 基线（BlackboardPort、Session、Evals、checkpoint 历史/回退、只读 Analytics、C4b、预算作用域、HITL 元数据、Agent 身份、MCP/向量 extras）；后续 1.x 修复继续通过 `releases/release_1.x` → `releases/release_2.x` 合并同步，不重复实现。
 
 ---
 

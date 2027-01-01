@@ -59,8 +59,9 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.11.0 | 单父任务依赖与执行策略          | 已发布（2026-12-16，release #102，见 v1.11 计划） |
 | v1.12.0 | 生产预设、事件驱动等待与扩展配方 | 已发布（2026-12-18），见 v1.12 计划 |
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
-| v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 规划中，见 [evolution-roadmap.md](./evolution-roadmap.md) |
-| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 待发布：C1–C6 已实现（四端口、Redis Streams 与 HTTPS Webhook 适配器、多目标出站、任务级暂停/恢复、指标/结构化日志、混沌/性能/示例/升级指南，2026-12-22）；真实 NeoFlow 0.3 联调通过（成功/取消/Lease/Checkpoint/Inventory/pause-resume，5 例） |
+| v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 已发布（2026-12-27），见 [evolution-roadmap.md](./evolution-roadmap.md) |
+| v1.15.0 | 1.x 数字员工底座 P2（预算作用域 / HITL 元数据 / Agent 身份 / MCP / 向量 extras / engine async with / 契约预算透传） | 已发布（2026-12-31），补丁 1.15.1（2026-12-31）；2.0 core 已继承 |
+| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 待发布：C1–C6 已实现（四端口、Redis Streams 与 HTTPS Webhook 适配器、多目标出站、任务级暂停/恢复、指标/结构化日志、混沌/性能/示例/升级指南，2026-12-22）；真实 NeoFlow 0.3 联调通过（成功/取消/Lease/Checkpoint/Inventory/pause-resume，5 例）；core 已合并 1.15.1 基线 |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
 > 见第七点七 / 七点八节。
@@ -1003,25 +1004,25 @@ C4 智能体实践文档与示例均已交付并同步文档；全维度验收�
 - **延后项**：跨进程共享速率限制（单节点边界之外，归 2.0 / 伴随包评估）、SQLite C4b 写批处理
   （另立计划）、多父 fan-in / DAG（2.0 / NeoFlow）；强制中断、产物存储与 LLM 网关不在 v1.13 范围。
 
-## 七点六之五、v1.14.0 — 1.x 本地数字员工底座（规划中）
+## 七点六之五、v1.14.0 — 1.x 本地数字员工底座（已发布 2026-12-27，2.0 core 已继承）
 
 > 完整规划与判定标准见 [evolution-roadmap.md](./evolution-roadmap.md)。
 > 定位：在 1.x 独立 SDK 范围内补本地数字员工能力；不依赖 NeoFlow / `neotask.flow` / `PAUSED`，不扩张单节点边界，线协议只做可选增量。
 
 **P0**
 
-- **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。
-- **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。
-- **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。
+- **Blackboard 端口化 + 外部后端**：抽 `BlackboardPort` 并打通 `TaskPool` / `TaskScheduler` 注入路径；extras 提供 `neotask[memory-redis]`、`neotask[memory-sqlite]`（`memory-pg` 可选）；命名空间（task / group / session）、`max_entries` 与淘汰策略、并发写语义。（端口与三后端已实现，随 v1.14.0 发布）
+- **Session 维度**：可选 `session_id`，支持按 session 查询与聚合（`list_tasks` / `get_cost_summary`）；与 Blackboard 的 session 命名空间联动。（已实现三后端与迁移，随 v1.14.0 发布）
+- **SQLite C4b 写批处理 / group commit**：按 v1.12 剖析结论实现。（已实现：`StorageConfig` / `TaskPoolConfig` / `SchedulerConfig` / `EngineConfig` 可选 `sqlite_group_commit`，默认关闭；批次失败整批回滚并按序逐条重放；交错 A/B 基准 300 任务/16 workers/8 并发提交/1ms 窗口吞吐 +41.0%、p95 -80.8ms，单测 22 项通过，详见 [sqlite-group-commit 报告](./neotask-v1.14-sqlite-group-commit.md)，随 v1.14.0 发布）
 
 **P1**
 
-- **Evals 写读链路**：`report_evaluation()` / `get_evaluation_summary()`、可选 evaluation 字段与事件透传、`explain_task` 展示；不解释分数、不参与调度。
-- **只读 Analytics**：extras `neotask[analytics]` 消费 Durable Events / Outbox，按 task_type / session / group 聚合成功率、重试率、token 成本。
-- **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。
-- **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。
+- **Evals 写读链路**：`report_evaluation()` / `get_evaluation_summary()`、可选 evaluation 字段与事件透传、`explain_task` 展示；不解释分数、不参与调度。（已实现：Task/结果视图/explain 可选 `evaluation`、`task.evaluation_reported` 事件、Pool/Scheduler 上报与汇总 API、Memory/SQLite/Redis 持久化与旧 SQLite 补列；单测 17 项通过，随 v1.14.0 发布）
+- **只读 Analytics**：消费 Durable Events / Outbox，按 task_type / session / group 聚合成功率、重试率、token 成本。（已实现：`neotask.contrib.analytics.build_quality_report` + `neotask analytics` CLI（无新增依赖），只读消费持久化事件，按 task_type/session/group 输出成功率、重试率、token 成本与 `cold_start` 冷启动标记（默认 20 样本）；`task.cost_reported` 自 v1.14 起随成本写入同事务持久化；新增 17 项单测通过，随 v1.14.0 发布）
+- **验证 / 反思配方**：`@with_verifier` 以 `submit_chain` + checkpoint + 重试分类组合，文档 + 示例，不改 core。（已实现：`docs/agent-embedding.md` 验证 / 反思配方一节 + `examples/42_verify_reflect_recipe.py`（2.x 编号；1.x 为 40），组合 `submit_chain`、checkpoint 历史与 `rollback_checkpoint(reason=...)`、`NonRetryableError` 质量拒绝与 `report_failure(retryable=True)` 验证临时故障；示例断言纳入 `test_agent_practice_examples.py`，随 v1.14.0 发布）
+- **Checkpoint 历史版本读取 / 回退**：暴露按版本读取 / 列出，resume 可附带回退原因。（已实现：`load_checkpoint(version=...)`（Pool/Scheduler/执行器上下文）、`list_checkpoints()` 升序摘要、`rollback_checkpoint(version, reason, delay)` 截断高版本并带原因回退重跑，`task.retry` 可选携带回退字段；三后端 `list_records` / `truncate` 与 SQLite 重启持久化覆盖；新增 11 项单测通过，随 v1.14.0 发布）
 
-**P2（按需）**：向量记忆 extras（`neotask[vector-pg]`）、HITL 等待元数据（`waiting_reason` / `prompt`）、agent 身份元数据（`agent_id` / `agent_version`）、链级 / Session 预算继承、MCP 适配 extras（`neotask[mcp]`，另议）。
+**P2（已随 v1.15.0 发布，2.0 core 已继承）**：链级 / Session 预算继承（`submit_chain` 的 `chain_max_cost` / `chain_max_tokens`、parent-child 父任务预算锚点继承、`session_budgets` 配置、Memory / SQLite / Redis 作用域聚合与 `explain_task` 可选 `budget_scope`）、HITL 等待元数据（`waiting_reason` / `prompt`，含 `__signal__` / 事件 / 操作台展示）、agent 身份元数据（`agent_id` / `agent_version`，字段 / 三后端查询与迁移 / `list_tasks` / `explain_task` / 契约适配器映射）、MCP 工具适配（`neotask[mcp]`，`contrib.mcp` 执行器 / 进度 / 重试映射）、向量记忆 extras（`neotask[vector-pg]`，`contrib.vector_memory` 端口 / 内存后端 / PG 后端）。
 
 **非目标**：DAG / 多父 fan-in、跨进程共享限流、全局配额、任务级 `PAUSED`、`neotask.flow` 跨面能力、沙箱运行时进 core、领域 rubric / verify 规则。
 

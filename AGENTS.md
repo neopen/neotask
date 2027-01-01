@@ -4,9 +4,15 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project overview
 
-NeoTask is a pure-Python async task queue (v1.14.0 released 2026-12-27, including Blackboard backends, session dimension, evals, checkpoint history/rollback, read-only analytics, SQLite group commit and agent practices/examples; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`). Storage backends: memory, SQLite, Redis.
+NeoTask is a pure-Python async task queue (1.x line, latest release 1.15.1 on 2026-12-31, including Blackboard backends, session dimension, evals, checkpoint history/rollback, read-only analytics, SQLite group commit, budget scopes, HITL metadata, agent identity, MCP/vector-memory extras and agent practices/examples; requires Python >= 3.10). Two mandatory dependencies: `aiosqlite` and `croniter`; `redis`, `psutil`, `colorama` (Windows console colors), and the FastAPI Web UI are optional extras (`neotask[redis]`, `neotask[monitor]`, `neotask[color]`, `neotask[ui]`, `neotask[memory-redis]`, `neotask[memory-sqlite]`, `neotask[mcp]`, `neotask[vector-pg]`). Storage backends: memory, SQLite, Redis.
 
 **Package layout**: `src/neotask/` (install with `pip install -e .`).
+
+## Release flow
+
+- `main` is the 1.x development trunk and does **not** auto-release: the former `release-please.yml`, `.github/release-please-config.json` and `.github/.release-please-manifest.json` were removed from `main` so 1.x patches are not released twice.
+- 1.x releases (patch line) are produced only from `releases/release_1.x` via `release-please-1x.yml` (target branch `releases/release_1.x`, `versioning: always-bump-patch`, config and manifest live on that branch). Keep maintenance commits to `fix:` / `docs:` / `chore:` / `ci:` and avoid `feat:`.
+- 2.x releases are prepared manually on `releases/release_2.x` (version bump in `pyproject.toml` / `src/neotask/__init__.py` / `.github/.release-please-manifest.json`, `CHANGELOG.md`, release notes, `vX.Y.Z` tag and GitHub Release). Publishing a Release triggers `publish-pypi.yml`, which checks out the tag ref and embeds the pinned Shared Contracts bundle.
 
 ## Commands
 

@@ -596,34 +596,29 @@ Fixes #123
 - **MINOR**: 向下兼容的新功能
 - **PATCH**: 向下兼容的 Bug 修复
 
-### 自动发布（推荐，仅维护者）
+### 1.x 发布（`releases/release_1.x` 维护线，自动）
 
-`main` 分支启用了 [release-please](https://github.com/googleapis/release-please)，版本号与 Release 均由机器人生成：
+`main` 仅作为 1.x 开发主干，**不启用自动发布**（原 `main` 上的 `release-please` 工作流与配置已移除，避免重复生成 1.15.x 发布）。1.x 的版本发布统一在 `releases/release_1.x` 维护线完成：
 
-1. 向 `main` 合并符合 [Conventional Commits](https://www.conventionalcommits.org/) 的提交（`fix:` → PATCH，`feat:` → MINOR，`feat!:` / `BREAKING CHANGE` → MAJOR；默认按 PATCH）
-2. `.github/workflows/release-please.yml` 创建或更新 Release PR，自动修改 `pyproject.toml`、`src/neotask/__init__.py`、`CHANGELOG.md` 与 `.github/.release-please-manifest.json`
-3. 合并 Release PR 后自动创建 `vX.Y.Z` 标签和 GitHub Release
-4. Release 发布后 `.github/workflows/publish-pypi.yml` 自动构建并发布到 PyPI（也可通过 `workflow_dispatch` 指定 tag 手动发布）；构建前会从 `https://contracts.helpenx.com` 拉取并校验固定版本的 Shared Contracts 契约包，随 wheel/sdist 内嵌发布
+1. 向 `releases/release_1.x` 提交（或从 `main` 合并）符合 [Conventional Commits](https://www.conventionalcommits.org/) 的 `fix:` / `docs:` / `chore:` / `ci:` 提交；**避免 `feat:` 进入补丁版本**，新功能只进入最新版本线
+2. `.github/workflows/release-please-1x.yml`（仅存在于 `releases/release_1.x`）以 `target-branch: releases/release_1.x` 运行，读取该分支的 `.github/release-please-config.json`（`versioning: always-bump-patch`）与 `.github/.release-please-manifest.json`，创建 Release PR 并更新 `pyproject.toml`、`src/neotask/__init__.py`、`CHANGELOG.md`
+3. 合并 Release PR 后自动创建 `vX.Y.Z` 标签与 GitHub Release；`.github/workflows/publish-pypi.yml` 按 Release 对应的 tag 检出源码，从 `https://contracts.helpenx.com` 拉取并校验固定版本 Shared Contracts 契约包（站点不可用时回退 GitHub Release 归档）后构建并发布到 PyPI
 
-> 开发分支无需手动改版本号，保持与 `main` 已发布版本一致即可，由 Release PR 统一提升。
+> `main` 不维护版本号升版（版本元数据可能落后于 `releases/release_1.x` 已发布版本），请以 `releases/release_1.x` 的 manifest / `CHANGELOG.md` 与 PyPI 实际版本为准。
 
-### 维护线发布（1.x）
+### 2.x 版本线发布（`releases/release_2.x`，手动）
 
-`main` 始终跟随最新版本线；1.x 维护线固定在 `releases/release_1.x` 分支独立发布：
-
-1. 每个 1.x minor 在 `main` 发布后回流 `releases/release_1.x`（当前维护基线为 1.14.0）；日常修复直接提交到维护线。`.github/workflows/release-please-1x.yml` 以 `target-branch: releases/release_1.x` 运行，配置 `versioning: always-bump-patch`，只产出补丁版本（如 `1.14.1`）
-2. 1.x 维护线提交以 `fix:` / `docs:` / `chore:`（以及 `ci:`）为主，**避免 `feat:` 进入补丁版本**；新功能只进入最新版本线
-3. 合并 Release PR 后自动创建 `vX.Y.Z` 标签与 GitHub Release；`.github/workflows/publish-pypi.yml` 按 Release 对应的 tag 检出源码后构建并发布到 PyPI
+`releases/release_2.x` 承载 2.x 版本线（当前 2.0.0，core 继承 1.x 1.15.1 基线，另有 `PAUSED` 与 `neotask.flow`），不启用 release-please，发布走下方「手动发布」流程。
 
 ### 手动发布（兜底）
 
-仅在 release-please 不可用时使用：
+仅在 release-please 不可用（或 2.x 版本线发布）时使用：
 
 ```bash
 # 1. 更新版本号
-# 在 pyproject.toml 和 src/neotask/__init__.py 中
+# 在 pyproject.toml 和 src/neotask/__init__.py 中（2.x 同时更新 .github/.release-please-manifest.json）
 
-# 2. 更新 CHANGELOG.md
+# 2. 更新 CHANGELOG.md 与发布说明
 # 记录所有变更
 
 # 3. 提交变更
@@ -632,8 +627,8 @@ git commit -am "chore: bump version to 1.0.5"
 # 4. 创建标签
 git tag -a v1.0.5 -m "Release v1.0.5"
 
-# 5. 推送
-git push origin main
+# 5. 推送分支与标签（按版本线替换 <branch>，2.x 为 releases/release_2.x）
+git push origin <branch>
 git push origin v1.0.5
 
 # 6. 手工创建 GitHub Release（触发 publish-pypi 工作流），或本地构建后上传

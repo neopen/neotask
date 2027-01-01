@@ -126,6 +126,7 @@ class TestSchedulerAndEngineSubmissionGuard:
                     {"data": {"n": 1}, "max_cost": 1.0, "ttl": 0}
                 ])
             assert excinfo.value.field == "ttl"
+            with pytest.raises(InvalidTaskFieldError) as excinfo:
                 await engine.submit_batch([{"n": 1}], session_id=123)
             assert excinfo.value.field == "session_id"
         finally:

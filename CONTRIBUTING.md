@@ -611,9 +611,13 @@ Fixes #123
 
 `main` 始终跟随最新版本线；1.x 维护线固定在 `releases/release_1.x` 分支独立发布：
 
-1. 每个 1.x minor 在 `main` 发布后回流 `releases/release_1.x`（当前维护基线为 1.14.0）；日常修复直接提交到维护线。`.github/workflows/release-please-1x.yml` 以 `target-branch: releases/release_1.x` 运行，配置 `versioning: always-bump-patch`，只产出补丁版本（如 `1.14.1`）
+1. 每个 1.x minor 在 `main` 发布后回流 `releases/release_1.x`（当前维护基线为 1.15.x，最新 1.15.1）；日常修复直接提交到维护线。`.github/workflows/release-please-1x.yml`（仅存在于 `main` 与 `releases/release_1.x`）以 `target-branch: releases/release_1.x` 运行，配置 `versioning: always-bump-patch`，只产出补丁版本（如 `1.15.1`）
 2. 1.x 维护线提交以 `fix:` / `docs:` / `chore:`（以及 `ci:`）为主，**避免 `feat:` 进入补丁版本**；新功能只进入最新版本线
 3. 合并 Release PR 后自动创建 `vX.Y.Z` 标签与 GitHub Release；`.github/workflows/publish-pypi.yml` 按 Release 对应的 tag 检出源码后构建并发布到 PyPI
+
+### 2.x 版本线发布
+
+`releases/release_2.x` 承载 2.x 版本线（2.0 core 继承 1.x 基线能力，另有 `PAUSED` 与 `neotask.flow`），不启用 release-please，发布走下方「手动发布」流程：提升 `pyproject.toml` / `src/neotask/__init__.py` / `.github/.release-please-manifest.json` 版本号，更新 `CHANGELOG.md` 与发布说明，打 `vX.Y.Z` 标签并创建 GitHub Release，由 `publish-pypi.yml` 发布到 PyPI。
 
 ### 手动发布（兜底）
 

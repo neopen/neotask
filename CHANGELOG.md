@@ -6,6 +6,36 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [2.0.0](https://github.com/neopen/neotask/compare/v2.0.0rc1...v2.0.0) (2027-01-01)
+
+> 正式版本（GA）：2.0.0 在 2.0.0rc1 的可选 NeoFlow 执行面接入与任务级 `PAUSED` 基础上，合入 1.x 的 v1.14 / v1.15 / v1.15.1 全部底层能力与修复，core 与 1.15.1 基线对齐。`pip install neotask` 默认解析到 2.0.0；仍使用 1.x 维护线请固定 `pip install "neotask>=1.14,<2"`。
+
+### Features (新功能)
+
+* **2.0 core 继承 1.x（1.15.1）基线能力**：将 `releases/release_1.x` 合并进 `releases/release_2.x`，包含 Blackboard 端口化与 Memory/SQLite/Redis 三后端、Session 维度查询与成本聚合、Evals 评估上报与汇总、checkpoint 历史版本读取与带原因回退、只读 Analytics 质量报表与 `neotask analytics` CLI、SQLite 可选组提交、链级/父子/Session 预算作用域继承、HITL 等待元数据（`waiting_reason` / `prompt`）、Agent 身份元数据（`agent_id` / `agent_version`）、MCP 工具适配（`neotask[mcp]`）、向量记忆（`neotask[vector-pg]`）、`TaskEngine` 异步上下文管理、持久化 `task.cost_reported` 事件与契约预算透传
+* **2.x 独有能力保持不变**：`TaskStatus.PAUSED` 与任务级暂停/恢复（`pause_task` / `resume_task`，恢复时注入最近检查点）、可选 `neotask.flow` 执行面子包（四端口、Redis Streams 与 HTTPS Webhook 适配器、多目标出站、实例注册与执行协调主动端口、可观测性与示例 40/41）
+* **示例与文档编号对齐**：1.x 验证 / 反思配方示例在 2.x 为 `examples/42_verify_reflect_recipe.py`（40/41 为 2.x Flow 示例）；文档补充 2.0 core 继承 1.15.1 基线说明
+
+### Bug Fixes (问题修复)
+
+* **flow:** Webhook 出站拦截 CGNAT（`100.64.0.0/10`，含云元数据 `100.100.100.200`）等非全局地址，修复 SSRF 绕过
+* **counter:** 内部计数器在 emit 内同步记账消除统计滞后；已取消任务的删除/重试正确扣减 cancelled 计数；重启后以存储口径校正计数器（含 `paused_count`）
+* **submit:** 统一校验任务 data 为字符串键的 JSON 对象且 ttl 为正整数（上限 64 位有符号整型）；`submit_chain` 与 `TaskEngine.submit_batch` 先整体校验再创建，无半条链/半批任务
+* **wait:** `wait_for_result` 失败与取消抛出结构化 `TaskFailedError` / `TaskCancelledError`
+* **sqlite:** 取消 BEGIN 已开启时回滚事务，避免连接被污染
+* **webui:** 拒绝写请求前读完请求体，避免缺 token / 非法 Content-Type 时连接被重置
+* **cli:** 只读命令拒绝不存在的 SQLite 路径且不新建空库
+* **reclaimer:** 单机内存池关闭无节点视图的 timeout/orphan 回收告警
+* **task:** `TaskStatus.from_value` 在 2.x 正确解析 `paused`（合并 1.x 时保留 2.x 语义）
+* **test/ci/docs:** 稳定 MCP 进度事件断言；`release_2.x` 移除仅 1.x 维护线使用的 `release-please-1x` 工作流，CI/发布工作流采用契约站点不可用时回退 GitHub Release 归档；路线图与 CONTRIBUTING 同步 1.15.1 基线
+
+### Compatibility (兼容性)
+
+* 1.x 与 2.x 共用 Shared Contracts `0.4.0` 基线；2.x 可读取 1.x 任务/结果/事件，2.x 非 `PAUSED`、非 flow 数据可被 1.x 读取，1.x 仍明确拒绝读取 `PAUSED`
+* 安装约束：1.x 维护线固定 `neotask>=1.14,<2`，2.x 固定 `neotask>=2,<3`（2.0.0 为当前默认 `pip install neotask` 目标）
+* 从 2.0.0rc1 升级：直接 `pip install -U "neotask>=2,<3"`（或 `neotask[flow]`）；无数据迁移
+* 从 1.x 升级：core 能力向后兼容；`PAUSED` 与 `neotask.flow` 为 2.x 增量能力，回退到 1.x 前需排空或迁移 `PAUSED` 状态及 flow 执行中的任务
+
 ## [2.0.0rc1](https://github.com/neopen/neotask/compare/v1.13.0...v2.0.0rc1) (2026-12-26)
 
 > 预发布版本（RC）：`pip install neotask` 默认仍解析到 1.x；验证请使用 `pip install --pre "neotask>=2,<3"` 或 `pip install neotask==2.0.0rc1`。

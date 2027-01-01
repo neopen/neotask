@@ -1,6 +1,6 @@
 # NeoTask 演进路线：1.x 本地能力与 2.x 执行面接入
 
-> **基线（2027-01-01）**：NeoTask `1.15.1`（`main` 与 `releases/release_1.x` 维护线）、`2.0.0rc1`（`releases/release_2.x`，core 已合并 1.15.1 基线）、HelpenX Shared Contracts `0.4.0`、NeoFlow `v0.3.1`
+> **基线（2027-01-01）**：NeoTask `1.15.1`（`main` 与 `releases/release_1.x` 维护线）、`2.0.0`（`releases/release_2.x`，core 已合并 1.15.1 基线）、HelpenX Shared Contracts `0.4.0`、NeoFlow `v0.3.1`
 > **关联文档**：[版本演进规划](./neotask-roadmap.md)、[执行契约](./neotask-execution-contract.md)、[沙箱实施计划](./neotask-sandbox-plan.md)、NeoFlow 演进路线（`neoflow/docs/evolution-roadmap.md`）、数字员工能力分析（helpenx 仓库 `NeoFlow与NeoTask数字员工能力嵌入路线图.md`）
 > **定位**：规划文档，不改变已发布版本号；契约字段名均为示意，跨面字段须先走 contracts 仓库评审。
 
@@ -25,7 +25,7 @@
 | 线 | 定位 | 当前 | 新功能 |
 |---|---|---|---|
 | 1.x（`main` → `release_1.x`） | 独立本地执行 SDK | 1.15.1（`main` 与维护线） | v1.14 / v1.15 新功能 minor 已发布（2026-12-27 / 2026-12-31）；后续新功能另立 minor 计划 |
-| 2.x（`releases/release_2.x`） | 1.x + 可选 `neotask[flow]` + `PAUSED` | 2.0.0rc1（core 已合并 1.15.1 基线） | flow 侧对齐 NeoFlow 窗口（§3）；core 通过合并 `releases/release_1.x` 与 1.x 保持同步 |
+| 2.x（`releases/release_2.x`） | 1.x + 可选 `neotask[flow]` + `PAUSED` | 2.0.0（core 已合并 1.15.1 基线） | flow 侧对齐 NeoFlow 窗口（§3）；core 通过合并 `releases/release_1.x` 与 1.x 保持同步 |
 | `neotask-sandbox` | 可选伴随组件，独立版本线 | 1.0 规划中 | 沙箱资源核心 / 池化（§4） |
 | extras | 协议/存储适配 | `redis/monitor/ui/metrics/flow`、`memory-redis/memory-sqlite`、`mcp`、`vector-pg` | `full` 不含 `mcp` / `vector-pg`（各自按需安装） |
 

@@ -61,7 +61,7 @@ PenShot 集成所需的可靠事件、幂等提交和结构化查询能力见
 | v1.13.0 | 流式回收、预算护栏、重试分类与智能体实践 | 已发布（2026-12-20），见 v1.13 计划与测试报告 |
 | v1.14.0 | 1.x 本地数字员工底座（BlackboardPort / Session / Evals / C4b） | 已发布（2026-12-27），见 [evolution-roadmap.md](./evolution-roadmap.md) |
 | v1.15.0 | 1.x 数字员工底座 P2（预算作用域 / HITL 元数据 / Agent 身份 / MCP / 向量 extras / engine async with / 契约预算透传） | 已发布（2026-12-31），补丁 1.15.1（2026-12-31）；2.0 core 已继承 |
-| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 待发布：C1–C6 已实现（四端口、Redis Streams 与 HTTPS Webhook 适配器、多目标出站、任务级暂停/恢复、指标/结构化日志、混沌/性能/示例/升级指南，2026-12-22）；真实 NeoFlow 0.3 联调通过（成功/取消/Lease/Checkpoint/Inventory/pause-resume，5 例）；core 已合并 1.15.1 基线 |
+| v2.0.0 | NeoFlow 执行面接入（DAG 契约消费） | 已发布（2027-01-01）：C1–C6（四端口、Redis Streams 与 HTTPS Webhook 适配器、多目标出站、任务级暂停/恢复、指标/结构化日志、混沌/性能/示例/升级指南）；真实 NeoFlow 0.3 联调通过（成功/取消/Lease/Checkpoint/Inventory/pause-resume，5 例）；core 已合并 1.15.1 基线 |
 
 > 沙箱不再占用核心 minor：作为可选伴随组件 `neotask-sandbox` 独立发布（1.0 起），
 > 见第七点七 / 七点八节。

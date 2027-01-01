@@ -366,7 +366,7 @@ pip install neotask[full]
 
 PyPI 发布包已内嵌固定版本的 HelpenX Shared Contracts `v0.4.0` 契约包（发布构建时从 `https://contracts.helpenx.com` 拉取并校验），安装后 `load_contract_bundle()` 可离线使用。源码运行时若未生成契约包，会在首次加载时从站点拉取固定版本到本地缓存；设置 `NEOTASK_CONTRACTS_DIR` 可覆盖为外部目录。详见 [HelpenX 契约适配层](https://task.helpenx.com/docs/v2.0/helpenx-contract-adapter/#contract-bundle)。
 
-版本线约束：长期维护的 1.x 建议固定 `pip install "neotask>=1.14,<2"`，2.x 固定 `pip install --pre "neotask>=2,<3"`（当前为 2.0.0rc1 预发布）。两条版本线共用同一固定版本的 Shared Contracts 基线（`0.4.0`）；2.0 core 已继承 1.x（1.15.1）基线能力，`PAUSED` 与 `neotask.flow` 属于 2.x 独立能力，详见 [1.x / 2.x 跨版本兼容](https://task.helpenx.com/docs/v2.0/helpenx-contract-adapter/#version-compatibility)。
+版本线约束：长期维护的 1.x 建议固定 `pip install "neotask>=1.14,<2"`，2.x 固定 `pip install "neotask>=2,<3"`（当前为 2.0.0，`pip install neotask` 默认即解析到 2.x）。两条版本线共用同一固定版本的 Shared Contracts 基线（`0.4.0`）；2.0 core 已继承 1.x（1.15.1）基线能力，`PAUSED` 与 `neotask.flow` 属于 2.x 独立能力，详见 [1.x / 2.x 跨版本兼容](https://task.helpenx.com/docs/v2.0/helpenx-contract-adapter/#version-compatibility)。
 
 
 

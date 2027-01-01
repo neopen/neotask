@@ -250,6 +250,17 @@ class TestLifecycleBudgetEnforcement:
         assert task.cost_tracking["api_calls"] == 1
         assert task.retry_count == 0
 
+    async def test_budget_failure_complete_is_debug_not_warning(self, caplog):
+        manager = await self._running_manager(max_cost=0.25)
+        with caplog.at_level(logging.WARNING, logger="NeoTask"):
+            assert await manager.apply_cost(
+                "budget-task", {"estimated_cost": 0.5}
+            ) is True
+            assert await manager.complete_task(
+                "budget-task", {"ok": True}
+            ) is False
+        assert "Cannot complete task" not in caplog.text
+
     async def test_tokens_strictly_over_limit_fails(self):
         manager = await self._running_manager(max_cost=None, max_tokens=10)
 
@@ -1127,9 +1138,11 @@ class TestDurableEventsOrdering:
         assert [record.event_type for record in records] == [
             EventType.CREATED,
             EventType.STARTED,
+            EventType.COST_REPORTED,
             EventType.FAILED,
         ]
-        assert [record.sequence for record in records] == [1, 2, 3]
+        assert [record.sequence for record in records] == [1, 2, 3, 4]
+        assert records[2].data["estimated_cost"] == pytest.approx(0.75)
         failed_data = records[-1].data
         assert failed_data["error_info"]["code"] == (
             TaskErrorCode.BUDGET_EXCEEDED
@@ -1170,10 +1183,12 @@ class TestDurableEventsOrdering:
         assert [record.event_type for record in records] == [
             EventType.CREATED,
             EventType.STARTED,
+            EventType.COST_REPORTED,
             EventType.FAILED,
         ]
-        assert [record.sequence for record in records] == [1, 2, 3]
-        assert latest_sequence == 3
+        assert [record.sequence for record in records] == [1, 2, 3, 4]
+        assert latest_sequence == 4
+        assert records[2].data["tokens_in"] == 6
         failed_data = records[-1].data
         assert failed_data["error_info"]["code"] == (
             TaskErrorCode.BUDGET_EXCEEDED
@@ -1183,6 +1198,33 @@ class TestDurableEventsOrdering:
         assert task.estimated_cost == pytest.approx(0.3)
         assert task.cost_tracking["tokens_in"] == 6
         assert task.cost_tracking["tokens_out"] == 5
+
+
+class TestBudgetFailureLogging:
+    async def test_retry_budget_termination_suppresses_conflicting_warning(
+            self, caplog):
+        async def failing_with_cost(data):
+            report_cost(estimated_cost=0.07)
+            raise RuntimeError("transient boom")
+
+        config = TaskPoolConfig.memory()
+        config.worker_concurrency = 1
+        config.max_retries = 2
+        config.retry_delay = 0.01
+        pool = TaskPool(executor=failing_with_cost, config=config)
+        pool.start()
+        try:
+            with caplog.at_level(logging.WARNING, logger="NeoTask"):
+                task_id = await pool.submit_async({"n": 1}, max_cost=0.1)
+                await _wait_task(pool, task_id)
+            task = await pool._lifecycle.get_task(task_id, refresh=True)
+            assert task.status == TaskStatus.FAILED
+            assert task.failure_reason == "budget_exceeded"
+            assert task.retry_count == 1
+            assert "cannot be retried" not in caplog.text
+            assert "already finalized by another executor" not in caplog.text
+        finally:
+            pool.shutdown(graceful=False)
 
 
 class TestSingleNodeReclaimerLogging:

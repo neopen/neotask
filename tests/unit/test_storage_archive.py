@@ -15,9 +15,11 @@ import json
 import sys
 from pathlib import Path
 
+from neotask.core.lifecycle import TaskLifecycleManager
 from neotask.models.config import StorageConfig
 from neotask.models.task import Task, TaskStatus
 from neotask.storage.factory import StorageFactory
+from neotask.storage.sqlite import SQLiteTaskRepository
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -118,6 +120,54 @@ def test_snapshot_and_restore_sqlite_round_trip(tmp_path):
                 close = getattr(repo, "close", None)
                 if close is not None:
                     await close()
+
+    asyncio.run(verify())
+
+
+def test_archive_preserves_retired_budget_scope_ledger(tmp_path):
+    source = str(tmp_path / "source.db")
+    target = str(tmp_path / "target.db")
+
+    async def seed():
+        repo = SQLiteTaskRepository(source)
+        try:
+            manager = TaskLifecycleManager(repo)
+            await manager.create_task(
+                {"n": 1},
+                task_id="done",
+                budget_scope_id="scope-archive",
+                budget_scope_max_cost=1.0,
+            )
+            await manager.apply_cost("done", {"estimated_cost": 0.7})
+            await repo.delete("done")
+        finally:
+            await repo.close()
+
+    asyncio.run(seed())
+    archive = asyncio.run(
+        storage_archive.snapshot_storage(StorageConfig.sqlite(source))
+    )
+    assert archive["counts"]["budget_scope_retired"] == 1
+    assert archive["budget_scope_retired"]["scope-archive"][
+        "estimated_cost"
+    ] == 0.7
+
+    report = asyncio.run(
+        storage_archive.restore_archive(
+            StorageConfig.sqlite(target), archive, apply=True
+        )
+    )
+    assert report["budget_scope_retired"] == 1
+    assert report["saved_budget_scope_retired"] == 1
+
+    async def verify():
+        repo = SQLiteTaskRepository(target)
+        try:
+            summary = await repo.budget_scope_cost_summary("scope-archive")
+            assert summary["task_count"] == 1
+            assert summary["estimated_cost"] == 0.7
+        finally:
+            await repo.close()
 
     asyncio.run(verify())
 

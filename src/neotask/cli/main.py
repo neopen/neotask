@@ -18,6 +18,7 @@ _HELP = """NeoTask CLI
 用法：
   neotask webui --executor M:F    启动单节点任务操作台（查看任务、signal/cancel/retry）
   neotask events [参数...]        只读查看持久化事件（sqlite / redis 事件存储）
+  neotask analytics [参数...]     只读本地质量报表（按 task_type/session/group 聚合）
   neotask deadletters [操作...]   巡检 / 重放 / 清理事件或任务死信
   neotask diagnose [参数...]      导出脱敏诊断信息包（JSON）
   neotask worker [参数...]        单机多进程受管启动（workers > 1 仅 Redis）
@@ -86,6 +87,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from neotask.cli.commands.events import main as events_main
 
         return events_main(args[1:])
+
+    if args[0] in ("analytics", "--analytics"):
+        # 延迟导入：只读消费持久化事件生成质量报表
+        from neotask.cli.commands.analytics import main as analytics_main
+
+        return analytics_main(args[1:])
 
     if args[0] in ("deadletters", "--deadletters", "dlq"):
         from neotask.cli.commands.deadletters import main as dlq_main

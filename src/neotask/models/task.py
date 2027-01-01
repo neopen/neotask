@@ -43,12 +43,17 @@ class TaskStatus(str, Enum):
 
     @classmethod
     def from_value(cls, value: Any) -> "TaskStatus":
-        """按小写值或成员名还原状态，未知/缺失时回退到 ``PENDING``"""
+        """按小写值或成员名还原状态；未知/缺失回退到 ``PENDING``。
+
+        ``PAUSED`` 属于 NeoTask 2.0 状态，1.x 明确拒绝读取而不是回退为 ``PENDING``。
+        """
         if isinstance(value, cls):
             return value
         text = str(value or "").strip()
         if not text:
             return cls.PENDING
+        if text.upper() == "PAUSED":
+            raise ValueError("PAUSED requires NeoTask 2.0; NeoTask 1.x cannot read paused tasks")
         try:
             return cls(text.lower())
         except ValueError:
@@ -145,6 +150,11 @@ class Task:
     task_type: str = ""
     #: v1.7 批次 ID（可索引）
     batch_id: str = ""
+    #: v1.14 会话 ID（可索引）；空串表示未归属会话
+    session_id: str = ""
+    #: v1.14 P2 智能体身份（可索引）；空串表示未归属智能体
+    agent_id: str = ""
+    agent_version: str = ""
     #: v1.7 业务标签（语义为集合，顺序不参与查询）
     tags: List[str] = field(default_factory=list)
     #: v1.7 任意 JSON 元数据；只有白名单键承诺索引查询
@@ -169,10 +179,16 @@ class Task:
     estimated_cost: float = 0.0
     #: 成本明细 ``{tokens_in, tokens_out, api_calls, currency}``，落库为 JSON 文本
     cost_tracking: Dict[str, Any] = field(default_factory=dict)
+    #: v1.14 评估结果 ``{score, labels, evaluator}``；None 表示未评估
+    evaluation: Optional[Dict[str, Any]] = None
     #: v1.13 预算护栏：成本上限（严格大于触发）；None 表示不限
     max_cost: Optional[float] = None
     #: v1.13 预算护栏：累计 token 上限（tokens_in + tokens_out 严格大于触发）
     max_tokens: Optional[int] = None
+    #: v1.14 P2 预算作用域：同域任务汇总成本/Token 受域上限约束；空串表示未加入
+    budget_scope_id: str = ""
+    budget_scope_max_cost: Optional[float] = None
+    budget_scope_max_tokens: Optional[int] = None
     #: 排队等待时长（毫秒）= started_at - created_at
     queue_wait_ms: Optional[float] = None
     #: 执行时长（毫秒）= completed_at - started_at
@@ -207,6 +223,9 @@ class Task:
             "task_group": self.group or "",
             "task_type": self.task_type or "",
             "batch_id": self.batch_id or "",
+            "session_id": self.session_id or "",
+            "agent_id": self.agent_id or "",
+            "agent_version": self.agent_version or "",
             "tags": list(self.tags or []),
             "metadata": dict(self.metadata or {}),
             "max_retries": self.max_retries,
@@ -219,8 +238,12 @@ class Task:
             "parent_trigger": self.parent_trigger or "none",
             "estimated_cost": self.estimated_cost,
             "cost_tracking": json.dumps(self.cost_tracking) if self.cost_tracking else "",
+            "evaluation": dict(self.evaluation) if self.evaluation else None,
             "max_cost": self.max_cost,
             "max_tokens": self.max_tokens,
+            "budget_scope_id": self.budget_scope_id or "",
+            "budget_scope_max_cost": self.budget_scope_max_cost,
+            "budget_scope_max_tokens": self.budget_scope_max_tokens,
             "queue_wait_ms": self.queue_wait_ms,
             "duration_ms": self.duration_ms,
             "restore_pending": self.restore_pending,
@@ -258,6 +281,9 @@ class Task:
         if self.result is not None:
             clone.result = copy.deepcopy(self.result)
         clone.cost_tracking = copy.deepcopy(self.cost_tracking)
+        clone.evaluation = (
+            copy.deepcopy(self.evaluation) if self.evaluation else None
+        )
         clone.tags = list(self.tags or [])
         clone.metadata = copy.deepcopy(self.metadata or {})
         clone.error_info = (
@@ -330,6 +356,9 @@ class Task:
             group=data.get("task_group") or None,
             task_type=data.get("task_type") or "",
             batch_id=data.get("batch_id") or "",
+            session_id=data.get("session_id") or "",
+            agent_id=data.get("agent_id") or "",
+            agent_version=data.get("agent_version") or "",
             tags=_parse_json_field(data.get("tags"), list) or [],
             metadata=_parse_json_field(data.get("metadata"), dict) or {},
             max_retries=(
@@ -351,8 +380,16 @@ class Task:
             parent_trigger=data.get("parent_trigger") or "none",
             estimated_cost=float(data.get("estimated_cost") or 0.0),
             cost_tracking=parse_json(data.get("cost_tracking")) or {},
+            evaluation=_parse_json_field(data.get("evaluation"), dict),
             max_cost=parse_optional_float(data.get("max_cost")),
             max_tokens=parse_optional_int(data.get("max_tokens")),
+            budget_scope_id=data.get("budget_scope_id") or "",
+            budget_scope_max_cost=parse_optional_float(
+                data.get("budget_scope_max_cost")
+            ),
+            budget_scope_max_tokens=parse_optional_int(
+                data.get("budget_scope_max_tokens")
+            ),
             queue_wait_ms=(
                 float(data["queue_wait_ms"])
                 if data.get("queue_wait_ms") is not None else None

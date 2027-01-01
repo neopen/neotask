@@ -25,6 +25,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -53,24 +54,33 @@ from neotask.models.idempotency import (
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskStatus
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRecord,
     CheckpointRepository,
     EventRepository,
     QueueRepository,
     TaskRepository,
+    finalize_evaluation_summary,
+    merge_cost_summary,
     new_cost_summary,
+    new_evaluation_summary,
+    normalize_blackboard_scope,
     recent_task_sort_key,
     record_task_cost,
+    record_task_evaluation,
+    task_budget_scope_keys,
+    task_matches_budget_scope,
+    validate_blackboard_key,
+    validate_blackboard_max_entries,
     waiting_timeout_at,
 )
-
 
 #: 写回存储时需从调用方对象隔离的可变容器字段。其余字段（状态枚举、时间戳、
 #: 字符串、标量）不可变或按不可变对待，直接共享引用即可。整对象 ``clone()`` 会
 #: 对每个容器走一遍 ``copy.deepcopy``，而无缓存持有旧容器引用时属于纯浪费；
 #: 只在写入字段命中这些容器时才做一次深拷贝。
 _MUTABLE_CONTAINER_FIELDS = frozenset({
-    "data", "result", "cost_tracking", "metadata", "tags",
+    "data", "result", "cost_tracking", "evaluation", "metadata", "tags",
     "error_info", "executor_options",
 })
 
@@ -107,6 +117,8 @@ class MemoryTaskRepository(TaskRepository):
         self._children: Dict[str, List[str]] = {}
         # v1.7 幂等记录：与任务同锁区间读写，作用域为本仓储
         self._idempotency: Dict[str, IdempotencyRecord] = {}
+        # 已清理终态任务的预算作用域用量归档，避免清理后作用域预算被绕过
+        self._budget_scope_retired: Dict[str, Dict[str, Any]] = {}
         # 仓储可能被 TaskPool 内部循环与调用方循环同时访问，使用线程锁；
         # RLock 允许在同一锁区间内追加共享锁的事件仓储（v1.6 原子写入）
         self._lock = threading.RLock()
@@ -123,6 +135,13 @@ class MemoryTaskRepository(TaskRepository):
         ids = self._children.setdefault(parent, [])
         if task.task_id not in ids:
             ids.append(task.task_id)
+
+    def _retire_scope_costs_locked(self, task: Task) -> None:
+        for scope_id in task_budget_scope_keys(task):
+            summary = self._budget_scope_retired.setdefault(
+                scope_id, new_cost_summary()
+            )
+            record_task_cost(summary, task)
 
     def _remove_child_locked(
             self, task_id: str, parent: Optional[str]
@@ -392,6 +411,7 @@ class MemoryTaskRepository(TaskRepository):
             if task_id in self._tasks:
                 task = self._tasks[task_id]
                 await self._append_events_locked(events)
+                self._retire_scope_costs_locked(task)
                 self._remove_child_locked(task_id, task.parent_task_id)
                 del self._tasks[task_id]
                 self._start_claims.pop(task_id, None)
@@ -519,7 +539,80 @@ class MemoryTaskRepository(TaskRepository):
             )
         return children[offset:offset + limit]
 
-    async def cost_summary(self, task_ids=None) -> Dict:
+    async def _budget_scope_retired_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        summary = new_cost_summary()
+        with self._lock:
+            retired = self._budget_scope_retired.get(scope_id)
+            if retired:
+                merge_cost_summary(summary, retired)
+        return summary
+
+    async def export_budget_scope_retired(
+            self,
+    ) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            result: Dict[str, Dict[str, Any]] = {}
+            for scope_id, retired in self._budget_scope_retired.items():
+                summary = new_cost_summary()
+                merge_cost_summary(summary, retired)
+                result[scope_id] = summary
+            return result
+
+    async def import_budget_scope_retired(
+            self,
+            entries: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        with self._lock:
+            for scope_id, payload in entries.items():
+                summary = new_cost_summary()
+                merge_cost_summary(summary, payload)
+                self._budget_scope_retired[str(scope_id)] = summary
+            return len(entries)
+
+    def _budget_scope_cost_summary_locked(self, scope_id: str) -> Dict[str, Any]:
+        """在已持锁状态下聚合预算作用域，并合并已清理任务的归档用量。"""
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        retired = self._budget_scope_retired.get(scope_id)
+        if retired:
+            merge_cost_summary(summary, retired)
+        for task in self._tasks.values():
+            if task_matches_budget_scope(task, scope_id):
+                record_task_cost(summary, task)
+        return summary
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """在同一锁区间内写入成本字段并返回作用域聚合，避免并发看到半成品。"""
+        with self._lock:
+            saved = await self.save_fields(task, fields, events=events)
+            summary = (
+                self._budget_scope_cost_summary_locked(scope_id)
+                if scope_id else None
+            )
+            return saved, summary
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """内存后端直接遍历字典聚合，并合并已清理任务的归档用量。"""
+        with self._lock:
+            return self._budget_scope_cost_summary_locked(scope_id)
+
+    async def cost_summary(
+            self, task_ids=None, *, session_id: Optional[str] = None
+    ) -> Dict:
         """内存后端直接遍历字典聚合，无需反序列化"""
         summary = new_cost_summary()
         with self._lock:
@@ -531,8 +624,29 @@ class MemoryTaskRepository(TaskRepository):
                     if task_id in self._tasks
                 ]
             for task in tasks:
+                if session_id is not None and task.session_id != session_id:
+                    continue
                 record_task_cost(summary, task)
         return summary
+
+    async def evaluation_summary(
+            self, task_ids=None, *, session_id: Optional[str] = None
+    ) -> Dict:
+        """内存后端直接遍历字典聚合评估结果"""
+        summary = new_evaluation_summary()
+        with self._lock:
+            if task_ids is None:
+                tasks = list(self._tasks.values())
+            else:
+                tasks = [
+                    self._tasks[task_id] for task_id in task_ids
+                    if task_id in self._tasks
+                ]
+            for task in tasks:
+                if session_id is not None and task.session_id != session_id:
+                    continue
+                record_task_evaluation(summary, task)
+        return finalize_evaluation_summary(summary)
 
     async def update_status(
             self,
@@ -592,6 +706,7 @@ class MemoryTaskRepository(TaskRepository):
             for task_id in task_ids:
                 task = self._tasks.get(task_id)
                 if task is not None:
+                    self._retire_scope_costs_locked(task)
                     self._remove_child_locked(
                         task_id, task.parent_task_id
                     )
@@ -742,6 +857,27 @@ class MemoryCheckpointRepository(CheckpointRepository):
                 if record.version == version:
                     return copy.deepcopy(record)
         return None
+
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        with self._lock:
+            records = self._records.get(task_id) or []
+            return copy.deepcopy(records)
+
+    async def truncate(self, task_id: str, version: int) -> int:
+        version = int(version)
+        with self._lock:
+            records = self._records.get(task_id)
+            if not records:
+                return 0
+            kept = [record for record in records if record.version <= version]
+            removed = len(records) - len(kept)
+            if not removed:
+                return 0
+            if kept:
+                self._records[task_id] = kept
+            else:
+                self._records.pop(task_id, None)
+            return removed
 
     async def prune(self, task_id: str, keep: int) -> int:
         keep = max(0, int(keep))
@@ -1527,14 +1663,15 @@ class MemoryQueueRepository(QueueRepository):
 
 
 class MemoryContextStore:
-    """进程内 Blackboard：``key -> (value, expires_at)``
+    """进程内 Blackboard：``key -> (value, expires_at)``（v1.14 起属 BlackboardStore）
 
-    仅 Memory 后端提供。TTL 采用惰性过期（读取时判定）+ 写入时顺带清扫，
-    不启动后台线程，符合「本地轻量上下文」的定位。
+    TTL 采用惰性过期（读取时判定）+ 写入时顺带清扫，不启动后台线程。
+    ``max_entries`` 达到上限时按 LRU 淘汰最久未使用的键（None 表示不限）。
     """
 
-    def __init__(self):
-        self._data: Dict[str, Tuple[Any, Optional[float]]] = {}
+    def __init__(self, max_entries: Optional[int] = None):
+        self._max_entries = validate_blackboard_max_entries(max_entries)
+        self._data: OrderedDict[str, Tuple[Any, Optional[float]]] = OrderedDict()
         # 过期时间最小堆：(expires_at, key)。写入 TTL 键时入堆，惰性清理时
         # 只弹出已到期项，避免每次写入都全量扫描所有键（旧实现为 O(n)）。
         self._expiry: List[Tuple[float, str]] = []
@@ -1550,7 +1687,7 @@ class MemoryContextStore:
         expiry = self._expiry
         data = self._data
         while expiry and expiry[0][0] <= now:
-            deadline, name = heapq.heappop(expiry)
+            _, name = heapq.heappop(expiry)
             item = data.get(name)
             # 只删除仍处于该过期时刻的条目：键可能已被覆盖为更长 TTL 或无 TTL，
             # 此时旧堆条目属于陈旧记录，直接丢弃即可。
@@ -1561,10 +1698,16 @@ class MemoryContextStore:
         """写入或覆盖一个键；``ttl`` 为秒，None 表示不过期"""
         expires_at = time.time() + float(ttl) if ttl is not None else None
         with self._lock:
-            self._data[key] = (copy.deepcopy(value), expires_at)
+            data = self._data
+            self._purge_expired_locked()
+            if key in data:
+                del data[key]
+            if self._max_entries is not None:
+                while len(data) >= self._max_entries:
+                    data.popitem(last=False)
+            data[key] = (copy.deepcopy(value), expires_at)
             if expires_at is not None:
                 heapq.heappush(self._expiry, (expires_at, key))
-            self._purge_expired_locked()
         return True
 
     def get(self, key: str) -> Any:
@@ -1577,6 +1720,7 @@ class MemoryContextStore:
             if self._is_expired(expires_at):
                 self._data.pop(key, None)
                 return None
+            self._data.move_to_end(key)
             return copy.deepcopy(value)
 
     def delete(self, key: str) -> bool:
@@ -1589,3 +1733,58 @@ class MemoryContextStore:
         with self._lock:
             self._purge_expired_locked()
             return len(self._data)
+
+
+class MemoryBlackboardStore(BlackboardStore):
+    """BlackboardStore 的进程内实现（包装 MemoryContextStore 并支持 scope）"""
+
+    #: 进程内实现可安全提供同步 API（任务执行线程内也可调用）
+    supports_sync = True
+
+    def __init__(self, max_entries: Optional[int] = None):
+        self._store = MemoryContextStore(max_entries=max_entries)
+
+    @staticmethod
+    def _composed(key: str, scope: Optional[str]) -> str:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        # 长度前缀保证任意 scope / key 组合都不会碰撞（scope 为空即全局命名空间）
+        return f"{len(scope_text)}:{scope_text}{key}"
+
+    def set_sync(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        return self._store.set(self._composed(key, scope), value, ttl)
+
+    def get_sync(self, key: str, *, scope: Optional[str] = None) -> Any:
+        return self._store.get(self._composed(key, scope))
+
+    def delete_sync(self, key: str, *, scope: Optional[str] = None) -> bool:
+        return self._store.delete(self._composed(key, scope))
+
+    def count_sync(self) -> int:
+        return self._store.count()
+
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        return self.set_sync(key, value, ttl, scope=scope)
+
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        return self.get_sync(key, scope=scope)
+
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        return self.delete_sync(key, scope=scope)
+
+    async def count(self) -> int:
+        return self.count_sync()

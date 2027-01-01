@@ -13,7 +13,58 @@ See LICENSE File For Details.
 """
 
 import contextvars
+import math
 from typing import Any, Dict, Optional
+
+from neotask.common.exceptions import InvalidTaskFieldError
+
+#: 成本金额保留小数位（避免二进制浮点累加误差误触发预算上限）
+COST_DECIMAL_PLACES = 4
+
+
+def round_cost(value: Any) -> float:
+    """把成本金额归一化为固定 4 位小数；非有限值保持原样。"""
+    number = float(value or 0.0)
+    if not math.isfinite(number):
+        return number
+    rounded = round(number, COST_DECIMAL_PLACES)
+    return 0.0 if rounded == 0 else rounded
+
+
+def normalize_cost_amount(
+        value: Any,
+        *,
+        field: str = "estimated_cost",
+) -> Optional[float]:
+    """校验并归一化成本金额；拒绝布尔、负数、NaN/Inf 与错误类型。"""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidTaskFieldError(field, "must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise InvalidTaskFieldError(field, "must be finite")
+    if number < 0:
+        raise InvalidTaskFieldError(field, "must be >= 0")
+    return round_cost(number)
+
+
+def normalize_usage_count(value: Any, *, field: str) -> int:
+    """校验并归一化 Token / API 调用次数；拒绝负数、NaN/Inf 与非整数。"""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise InvalidTaskFieldError(field, "must be an integer")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise InvalidTaskFieldError(field, "must be an integer")
+        value = int(value)
+    if not isinstance(value, int):
+        raise InvalidTaskFieldError(field, "must be an integer")
+    if value < 0:
+        raise InvalidTaskFieldError(field, "must be >= 0")
+    return value
+
 
 # 当前任务绑定的成本累加器；由 WorkerPool 在执行任务前设置。
 _current_cost_recorder: "contextvars.ContextVar[Optional[CostRecorder]]" = (
@@ -48,12 +99,18 @@ class CostRecorder:
             currency: Optional[str] = None,
     ) -> None:
         """累加一次上报"""
+        normalized_in = normalize_usage_count(tokens_in, field="tokens_in")
+        normalized_out = normalize_usage_count(tokens_out, field="tokens_out")
+        normalized_calls = normalize_usage_count(api_calls, field="api_calls")
+        normalized_cost = normalize_cost_amount(estimated_cost)
         self._reported = True
-        self._totals["tokens_in"] += int(tokens_in or 0)
-        self._totals["tokens_out"] += int(tokens_out or 0)
-        self._totals["api_calls"] += int(api_calls or 0)
-        if estimated_cost is not None:
-            self._totals["estimated_cost"] += float(estimated_cost)
+        self._totals["tokens_in"] += normalized_in
+        self._totals["tokens_out"] += normalized_out
+        self._totals["api_calls"] += normalized_calls
+        if normalized_cost is not None:
+            self._totals["estimated_cost"] = round_cost(
+                round_cost(self._totals["estimated_cost"]) + normalized_cost
+            )
 
         if currency:
             current = self._totals["currency"]

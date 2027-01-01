@@ -1123,11 +1123,24 @@ class WorkerPool:
         async def checkpoint_save(state: Dict[str, Any]) -> bool:
             return await self._lifecycle.save_checkpoint(task_id, state) > 0
 
-        async def checkpoint_load() -> Optional[Dict[str, Any]]:
-            return await self._lifecycle.load_checkpoint(task_id)
+        async def checkpoint_load(
+                version: Optional[int] = None,
+        ) -> Optional[Dict[str, Any]]:
+            return await self._lifecycle.load_checkpoint(task_id, version)
 
-        async def signal_suspend(signal: str, timeout: Optional[float]) -> bool:
-            return await self._lifecycle.suspend_for_signal(task_id, signal, timeout)
+        async def signal_suspend(
+                signal: str,
+                timeout: Optional[float],
+                waiting_reason: Optional[str] = None,
+                prompt: Optional[str] = None,
+        ) -> bool:
+            return await self._lifecycle.suspend_for_signal(
+                task_id,
+                signal,
+                timeout,
+                waiting_reason=waiting_reason,
+                prompt=prompt,
+            )
 
         async def signal_consume(signal: str) -> bool:
             return await self._lifecycle.consume_signal(task_id, signal)
@@ -1244,6 +1257,21 @@ class WorkerPool:
             if is_debug_enabled():
                 debug(f"Failed to update progress for task {task_id}: {e}")
 
+    async def _stop_if_budget_terminated(self, task_id: str) -> bool:
+        """成本落库已因预算越界终结任务时返回 True，避免继续重试/误报终态冲突。"""
+        current = await self._lifecycle.get_task(task_id, refresh=True)
+        if (
+                current is not None
+                and current.status == TaskStatus.FAILED
+                and current.failure_reason == "budget_exceeded"
+        ):
+            debug(
+                f"Task {task_id} already terminated by budget enforcement; "
+                "skipping retry/failure handling"
+            )
+            return True
+        return False
+
     async def _handle_task_failure(
             self,
             task_id: str,
@@ -1291,6 +1319,8 @@ class WorkerPool:
             retry_cost_applied = await self._persist_cost(
                 task_id, cost, lock_fence=lock_fence
             )
+            if await self._stop_if_budget_terminated(task_id):
+                return
 
             # 更新重试计数，重置状态为 PENDING（CAS：任务已被取消/完成时不再重试）
             if not await self._lifecycle.prepare_retry(
@@ -1367,6 +1397,8 @@ class WorkerPool:
             cost_applied = await self._persist_cost(
                 task_id, cost, lock_fence=lock_fence
             )
+            if await self._stop_if_budget_terminated(task_id):
+                return
             failed = await self._lifecycle.fail_task(
                 task_id, error_msg, cost=cost, cost_applied=cost_applied,
                 error_info=error_info,

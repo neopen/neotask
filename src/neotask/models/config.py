@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/4/1 18:23
 """
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Mapping, Optional, Literal, Union
@@ -47,6 +48,26 @@ class StorageType(str, Enum):
             raise ValueError(f"Unknown storage type: {value}") from exc
 
 
+def _validate_group_commit(max_batch: Any, window_ms: Any) -> None:
+    if (
+            isinstance(max_batch, bool)
+            or not isinstance(max_batch, int)
+            or max_batch < 1
+    ):
+        raise ValueError(
+            "sqlite_group_commit_max_batch must be a positive integer"
+        )
+    if (
+            isinstance(window_ms, bool)
+            or not isinstance(window_ms, (int, float))
+            or not math.isfinite(float(window_ms))
+            or float(window_ms) < 0
+    ):
+        raise ValueError(
+            "sqlite_group_commit_window_ms must be a non-negative finite number"
+        )
+
+
 @dataclass
 class StorageConfig:
     """存储配置"""
@@ -60,10 +81,19 @@ class StorageConfig:
     sqlite_wal: bool = True                 # 启用 WAL，读写并发
     sqlite_synchronous: str = "NORMAL"      # WAL 下避免每次提交 fsync
     sqlite_busy_timeout: float = 30.0       # 写锁冲突等待时间（秒）
+    # SQLite 写批处理（group commit，v1.14 C4b）：默认关闭；开启后并发
+    # run_transaction 合并为一次 BEGIN/COMMIT（失败时整批回滚并逐条重放）。
+    sqlite_group_commit: bool = False
+    sqlite_group_commit_max_batch: int = 16     # 单批最多合并事务数（>=1）
+    sqlite_group_commit_window_ms: float = 1.0  # 合并窗口（毫秒，>=0；0 立即提交）
     persist_queue: bool = True              # 队列是否落盘；关闭后由任务表重建
 
     def __post_init__(self) -> None:
         self.type = StorageType.coerce(self.type)
+        _validate_group_commit(
+            self.sqlite_group_commit_max_batch,
+            self.sqlite_group_commit_window_ms,
+        )
 
     @classmethod
     def memory(cls) -> "StorageConfig":
@@ -93,6 +123,9 @@ class StorageConfig:
             synchronous: str = "NORMAL",
             busy_timeout: float = 30.0,
             persist_queue: bool = True,
+            group_commit: bool = False,
+            group_commit_max_batch: int = 16,
+            group_commit_window_ms: float = 1.0,
     ) -> "StorageConfig":
 
         """创建SQLite存储配置"""
@@ -103,6 +136,9 @@ class StorageConfig:
             sqlite_synchronous=synchronous,
             sqlite_busy_timeout=busy_timeout,
             persist_queue=persist_queue,
+            sqlite_group_commit=group_commit,
+            sqlite_group_commit_max_batch=group_commit_max_batch,
+            sqlite_group_commit_window_ms=group_commit_window_ms,
         )
 
 
@@ -306,6 +342,80 @@ def coerce_group_limits(
 
 
 @dataclass
+class BudgetLimit:
+    """Session 级预算上限（v1.14 P2）。
+
+    配置在 ``TaskPoolConfig.session_budgets`` / ``SchedulerConfig.session_budgets`` /
+    ``EngineConfig.session_budgets``，键为 ``session_id``；该会话下的任务提交时
+    自动加入对应预算作用域并按会话汇总约束。至少配置一个非 None 上限。
+    """
+
+    max_cost: Optional[float] = None
+    max_tokens: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.max_cost is None and self.max_tokens is None:
+            raise ValueError("budget limit requires max_cost or max_tokens")
+        if self.max_cost is not None:
+            if isinstance(self.max_cost, bool) or not isinstance(
+                self.max_cost, (int, float)
+            ):
+                raise ValueError("max_cost must be a number")
+            cost = float(self.max_cost)
+            if not math.isfinite(cost) or cost < 0:
+                raise ValueError("max_cost must be finite and >= 0")
+            object.__setattr__(self, "max_cost", cost)
+        if self.max_tokens is not None:
+            if isinstance(self.max_tokens, bool) or not isinstance(
+                self.max_tokens, int
+            ):
+                raise ValueError("max_tokens must be an integer")
+            if self.max_tokens < 0:
+                raise ValueError("max_tokens must be >= 0")
+
+
+def coerce_budget_limit(value: Any) -> BudgetLimit:
+    """把 ``BudgetLimit`` 或同名字典归一化为 ``BudgetLimit``。"""
+    if isinstance(value, BudgetLimit):
+        return value
+    if isinstance(value, Mapping):
+        unknown = sorted(set(value) - {"max_cost", "max_tokens"})
+        if unknown:
+            raise ValueError(f"unsupported budget limit keys: {unknown}")
+        try:
+            return BudgetLimit(**value)
+        except TypeError as exc:
+            raise TypeError(f"Invalid budget limit: {value!r}") from exc
+    raise TypeError(
+        f"budget limit must be BudgetLimit or mapping, got {type(value)!r}"
+    )
+
+
+def coerce_session_budgets(
+        value: Optional[Mapping[str, Any]],
+) -> Dict[str, BudgetLimit]:
+    """归一化会话预算映射；拒绝非映射、空/超长 session_id 与未知字段。"""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("session_budgets must be a mapping of session_id to budget limit")
+    if not value:
+        return {}
+    limits: Dict[str, BudgetLimit] = {}
+    for session_id, spec in value.items():
+        if (
+            not isinstance(session_id, str)
+            or not session_id.strip()
+            or len(session_id) > 128
+        ):
+            raise ValueError(
+                "session budget key must be a non-empty string of at most 128 characters"
+            )
+        limits[session_id] = coerce_budget_limit(spec)
+    return limits
+
+
+@dataclass
 class EventStoreConfig:
     """持久化事件配置（v1.6，默认关闭）。
 
@@ -399,6 +509,10 @@ class TaskPoolConfig:
     redis_url: Optional[str] = None
     redis_max_connections: int = 50  # Redis 仓储/锁客户端连接池上限
     persist_queue: bool = True  # SQLite 下是否持久化队列；关闭后重启由任务表重建
+    # SQLite 组提交（v1.14 C4b）：默认关闭；开启后并发事务合并提交
+    sqlite_group_commit: bool = False
+    sqlite_group_commit_max_batch: int = 16
+    sqlite_group_commit_window_ms: float = 1.0
 
     # 执行器配置
     executor_type: Union[str, ExecutorType] = ExecutorType.ASYNC
@@ -474,6 +588,13 @@ class TaskPoolConfig:
     # 等待超时扫描间隔（秒）；<=0 关闭后台扫描（仍可手动调用清理接口）
     waiting_scan_interval: float = 30.0
 
+    # 共享上下文（Blackboard，v1.14）：全局条目上限；None 表示不限制。
+    # 达到上限时按最近访问时间淘汰最久未使用的键（跨全部 scope 生效）。
+    blackboard_max_entries: Optional[int] = None
+    #: v1.14 P2 Session 级预算：session_id -> BudgetLimit/字典；匹配会话的任务自动
+    #: 加入预算作用域并按会话汇总执行 max_cost/max_tokens 上限
+    session_budgets: Dict[str, BudgetLimit] = field(default_factory=dict)
+
     # 预取配置
     enable_prefetch: bool = True
     prefetch_min_threshold: int = 5
@@ -523,6 +644,7 @@ class TaskPoolConfig:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
         self.event_store = coerce_event_store(self.event_store)
+        self.session_budgets = coerce_session_budgets(self.session_budgets)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
@@ -531,6 +653,19 @@ class TaskPoolConfig:
             raise ValueError("idempotency_ttl must be >= 0")
         if self.error_traceback_max_bytes < 0:
             raise ValueError("error_traceback_max_bytes must be >= 0")
+        if self.blackboard_max_entries is not None:
+            if (
+                isinstance(self.blackboard_max_entries, bool)
+                or not isinstance(self.blackboard_max_entries, int)
+                or self.blackboard_max_entries < 1
+            ):
+                raise ValueError(
+                    "blackboard_max_entries must be a positive integer or None"
+                )
+        _validate_group_commit(
+            self.sqlite_group_commit_max_batch,
+            self.sqlite_group_commit_window_ms,
+        )
         self.metadata_index_keys = [
             str(key) for key in self.metadata_index_keys if str(key).strip()
         ]
@@ -644,6 +779,10 @@ class SchedulerConfig:
     redis_url: Optional[str] = None
     redis_max_connections: int = 50  # Redis 仓储/锁客户端连接池上限
     persist_queue: bool = True  # SQLite 下是否持久化队列；关闭后重启由任务表重建
+    # SQLite 组提交（v1.14 C4b）：默认关闭；开启后并发事务合并提交
+    sqlite_group_commit: bool = False
+    sqlite_group_commit_max_batch: int = 16
+    sqlite_group_commit_window_ms: float = 1.0
 
     # Worker配置
     worker_concurrency: int = 10
@@ -698,6 +837,11 @@ class SchedulerConfig:
     # 等待超时扫描间隔（秒）；<=0 关闭后台扫描
     waiting_scan_interval: float = 30.0
 
+    # 共享上下文（Blackboard，v1.14）：全局条目上限；None 表示不限制
+    blackboard_max_entries: Optional[int] = None
+    #: v1.14 P2 Session 级预算：session_id -> BudgetLimit/字典
+    session_budgets: Dict[str, BudgetLimit] = field(default_factory=dict)
+
     # 持久化配置
     # 默认开启：sqlite/redis 下周期任务会跨重启恢复；memory 模式下仍只存在内存中，
     # 注册周期任务时会输出一次明确的降级警告。
@@ -722,6 +866,7 @@ class SchedulerConfig:
         self.storage_type = StorageType.coerce(self.storage_type)
         self.group_limits = coerce_group_limits(self.group_limits)
         self.event_store = coerce_event_store(self.event_store)
+        self.session_budgets = coerce_session_budgets(self.session_budgets)
         if self.group_limit_default is not None:
             self.group_limit_default = coerce_group_limit(self.group_limit_default)
         if self.rate_limit_defer_interval <= 0:
@@ -730,6 +875,19 @@ class SchedulerConfig:
             raise ValueError("idempotency_ttl must be >= 0")
         if self.error_traceback_max_bytes < 0:
             raise ValueError("error_traceback_max_bytes must be >= 0")
+        if self.blackboard_max_entries is not None:
+            if (
+                isinstance(self.blackboard_max_entries, bool)
+                or not isinstance(self.blackboard_max_entries, int)
+                or self.blackboard_max_entries < 1
+            ):
+                raise ValueError(
+                    "blackboard_max_entries must be a positive integer or None"
+                )
+        _validate_group_commit(
+            self.sqlite_group_commit_max_batch,
+            self.sqlite_group_commit_window_ms,
+        )
         self.metadata_index_keys = [
             str(key) for key in self.metadata_index_keys if str(key).strip()
         ]

@@ -25,9 +25,15 @@ from neotask import (
     TaskPoolConfig,
     TaskStatus,
     wait_for_signal,
+    wait_for_signal_sync,
 )
 from neotask.core.engine import EngineConfig, TaskEngine
 from neotask.core.lifecycle import TaskLifecycleManager
+from neotask.core.signal import (
+    WAITING_PROMPT_MAX_LENGTH,
+    WAITING_REASON_MAX_LENGTH,
+    normalize_waiting_metadata,
+)
 from neotask.event.bus import EventBus
 
 
@@ -144,6 +150,28 @@ class TestSignalContext:
     async def test_signal_data_key_reserved(self):
         assert SIGNAL_DATA_KEY == "__signal__"
 
+    def test_waiting_metadata_normalization(self):
+        assert normalize_waiting_metadata() == {
+            "waiting_reason": None,
+            "prompt": None,
+        }
+        assert normalize_waiting_metadata("  需要人工审批  ", " 请确认退款金额 ") == {
+            "waiting_reason": "需要人工审批",
+            "prompt": "请确认退款金额",
+        }
+        assert normalize_waiting_metadata("   ", "") == {
+            "waiting_reason": None,
+            "prompt": None,
+        }
+        with pytest.raises(ValueError, match="waiting_reason"):
+            normalize_waiting_metadata(123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="prompt"):
+            normalize_waiting_metadata(prompt=["bad"])  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="at most 128"):
+            normalize_waiting_metadata("r" * (WAITING_REASON_MAX_LENGTH + 1))
+        with pytest.raises(ValueError, match="at most 1024"):
+            normalize_waiting_metadata(prompt="p" * (WAITING_PROMPT_MAX_LENGTH + 1))
+
 
 # ========== Memory 后端端到端 ==========
 
@@ -201,6 +229,122 @@ class TestSignalMemory:
             assert final_stats["waiting"] == 0
             assert final_stats["waiting_count"] == 0
             assert final_stats["completed"] == 1
+        finally:
+            pool.shutdown()
+
+    async def test_wait_metadata_recorded_on_task_and_event(self):
+        async def detailed_handler(data):
+            payload = await wait_for_signal(
+                "approval",
+                waiting_reason="  需要人工审批  ",
+                prompt="请确认退款金额",
+            )
+            return {"approved": payload}
+
+        events = []
+        pool = TaskPool(executor=detailed_handler, config=TaskPoolConfig.memory())
+        pool.event_bus.subscribe_global(lambda event: events.append(event))
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert _wait_until(lambda: _status_of(pool, task_id) == "waiting")
+
+            info = pool.get_task(task_id)
+            entry = _task_data(info)[SIGNAL_DATA_KEY]
+            assert entry["waiting_reason"] == "需要人工审批"
+            assert entry["prompt"] == "请确认退款金额"
+
+            waiting_event = next(
+                event for event in events
+                if event.task_id == task_id
+                and event.event_type == EventType.WAITING
+            )
+            assert waiting_event.data["waiting_reason"] == "需要人工审批"
+            assert waiting_event.data["prompt"] == "请确认退款金额"
+
+            assert pool.signal(task_id, {"ok": True}) is True
+            assert pool.wait_for_result(task_id, timeout=10) == {
+                "approved": {"ok": True}
+            }
+        finally:
+            pool.shutdown()
+
+    async def test_sync_wait_metadata_recorded_in_thread_executor(self):
+        def sync_handler(data):
+            payload = wait_for_signal_sync(
+                "approval",
+                waiting_reason="线程等待",
+                prompt="请在线程执行器确认",
+            )
+            return {"approved": payload}
+
+        config = TaskPoolConfig(executor_type="thread", worker_concurrency=1)
+        pool = TaskPool(executor=sync_handler, config=config)
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert _wait_until(lambda: _status_of(pool, task_id) == "waiting")
+            entry = _task_data(pool.get_task(task_id))[SIGNAL_DATA_KEY]
+            assert entry["waiting_reason"] == "线程等待"
+            assert entry["prompt"] == "请在线程执行器确认"
+            assert pool.signal(task_id, "ok") is True
+            assert pool.wait_for_result(task_id, timeout=10) == {
+                "approved": "ok"
+            }
+        finally:
+            pool.shutdown()
+
+    async def test_wait_without_metadata_keeps_event_shape(self):
+        events = []
+        pool = TaskPool(executor=_approval_handler, config=TaskPoolConfig.memory())
+        pool.event_bus.subscribe_global(lambda event: events.append(event))
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert _wait_until(lambda: _status_of(pool, task_id) == "waiting")
+            waiting_event = next(
+                event for event in events
+                if event.task_id == task_id
+                and event.event_type == EventType.WAITING
+            )
+            assert "waiting_reason" not in waiting_event.data
+            assert "prompt" not in waiting_event.data
+            assert pool.signal(task_id, "go") is True
+            assert pool.wait_for_result(task_id, timeout=10) == {"approved": "go"}
+        finally:
+            pool.shutdown()
+
+    async def test_sequential_waits_with_same_signal_name(self):
+        async def two_stage(data):
+            first = await wait_for_signal("approval")
+            second = await wait_for_signal("approval")
+            return {"first": first, "second": second}
+
+        pool = TaskPool(executor=two_stage, config=TaskPoolConfig.memory())
+        try:
+            pool.start()
+            task_id = pool.submit({})
+            assert _wait_until(lambda: _status_of(pool, task_id) == "waiting")
+
+            assert pool.signal(task_id, "first-payload") is True
+            assert _wait_until(
+                lambda: (
+                    _status_of(pool, task_id) == "waiting"
+                    and _task_data(pool.get_task(task_id))[SIGNAL_DATA_KEY].get(
+                        "sequence"
+                    ) == 2
+                )
+            )
+            assert pool.signal(task_id, "second-payload") is True
+            assert pool.wait_for_result(task_id, timeout=10) == {
+                "first": "first-payload",
+                "second": "second-payload",
+            }
+            entry = _task_data(pool.get_task(task_id))[SIGNAL_DATA_KEY]
+            assert [item["payload"] for item in entry["history"]] == [
+                "first-payload",
+                "second-payload",
+            ]
         finally:
             pool.shutdown()
 

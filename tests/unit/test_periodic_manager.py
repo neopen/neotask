@@ -221,6 +221,24 @@ class TestPeriodicTaskManager:
                 await asyncio.sleep(0.02)
             assert task["status"] == PeriodicTaskStatus.COMPLETED.value
 
+    async def test_completed_task_not_counted_as_active(self, periodic_manager):
+        task_id = await periodic_manager.create_interval(
+            interval_seconds=0.05,
+            task_data={"action": "test"},
+            max_runs=1,
+        )
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            task = await periodic_manager.get_task(task_id)
+            if task["status"] == PeriodicTaskStatus.COMPLETED.value:
+                break
+            await asyncio.sleep(0.02)
+        assert task["status"] == PeriodicTaskStatus.COMPLETED.value
+        stats = await periodic_manager.get_stats()
+        assert stats["total_tasks"] == 1
+        assert stats["active_tasks"] == 0
+        assert stats["paused_tasks"] == 0
+
     async def test_execute_periodic_task(self, periodic_manager, mock_task_pool):
         """测试执行周期任务"""
         task_id = await periodic_manager.create_interval(

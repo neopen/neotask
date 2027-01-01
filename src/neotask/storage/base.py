@@ -11,6 +11,7 @@ See LICENSE File For Details.
 """
 
 import asyncio
+import math
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -22,11 +23,13 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
 )
 
+from neotask.core.cost import round_cost
 from neotask.core.signal import SIGNAL_DATA_KEY
 from neotask.models.event import (
     EventDeadLetter,
@@ -116,13 +119,158 @@ def record_cost_values(
 
     summary["tasks_with_cost"] += 1
     merge_cost_detail(summary, cost)
-    summary["estimated_cost"] += float(estimated_cost or 0.0)
+    summary["estimated_cost"] = round_cost(
+        float(summary.get("estimated_cost") or 0.0)
+        + float(estimated_cost or 0.0)
+    )
 
 
 def record_task_cost(summary: Dict[str, Any], task: Task) -> None:
     """累加单个任务的成本（``task_count`` 计入所有任务）"""
     summary["task_count"] += 1
     record_cost_values(summary, task.cost_tracking, task.estimated_cost)
+
+
+def merge_cost_summary(
+        summary: Dict[str, Any],
+        other: Optional[Mapping[str, Any]],
+) -> None:
+    """把一份成本汇总并入 ``summary``（含任务计数与币种合并）。"""
+    if not other:
+        return
+    for key in (
+        "task_count",
+        "tasks_with_cost",
+        "tokens_in",
+        "tokens_out",
+        "api_calls",
+    ):
+        summary[key] = int(summary.get(key) or 0) + int(other.get(key) or 0)
+    summary["estimated_cost"] = round_cost(
+        float(summary.get("estimated_cost") or 0.0)
+        + float(other.get("estimated_cost") or 0.0)
+    )
+    currency = str(other.get("currency") or "")
+    if currency:
+        current = str(summary.get("currency") or "")
+        if not current:
+            summary["currency"] = currency
+        elif current != currency:
+            summary["currency"] = "MIXED"
+
+
+#: 系统生成的作用域前缀：这些命名空间不允许依赖 ``task_id == scope_id`` 的
+#: 旧式锚点回退，避免用户自定义 task_id 与作用域 ID 碰撞时被计入汇总。
+_RESERVED_BUDGET_SCOPE_PREFIXES = ("session:", "chain:")
+
+
+def is_reserved_budget_scope_id(scope_id: str) -> bool:
+    """作用域 ID 是否属于系统保留命名空间。"""
+    return isinstance(scope_id, str) and scope_id.startswith(
+        _RESERVED_BUDGET_SCOPE_PREFIXES
+    )
+
+
+def task_matches_budget_scope(task: Task, scope_id: str) -> bool:
+    """任务是否属于预算作用域（显式成员或兼容旧父任务锚点）。"""
+    if not scope_id:
+        return False
+    if task.budget_scope_id == scope_id:
+        return True
+    return (
+        task.task_id == scope_id
+        and not is_reserved_budget_scope_id(scope_id)
+    )
+
+
+def task_budget_scope_keys(task: Task) -> Tuple[str, ...]:
+    """任务被清理时需要归档成本的作用域键。"""
+    if task.budget_scope_id:
+        return (task.budget_scope_id,)
+    if (
+        task.task_id
+        and not is_reserved_budget_scope_id(task.task_id)
+        and (task.max_cost is not None or task.max_tokens is not None)
+    ):
+        return (task.task_id,)
+    return ()
+
+
+def new_evaluation_summary() -> Dict[str, Any]:
+    """评估汇总的空模板（``average_score`` / ``min_score`` / ``max_score`` 无评估时为 None）"""
+    return {
+        "task_count": 0,
+        "evaluated_count": 0,
+        "average_score": None,
+        "min_score": None,
+        "max_score": None,
+        "label_counts": {},
+        "evaluator_counts": {},
+    }
+
+
+def merge_evaluation_detail(
+        summary: Dict[str, Any],
+        evaluation: Optional[Dict[str, Any]],
+) -> None:
+    """把单个已评估任务的评估结果累加进汇总（不修改 ``task_count``）"""
+    if not isinstance(evaluation, dict) or not evaluation:
+        return
+    raw_score = evaluation.get("score")
+    if (
+            isinstance(raw_score, bool)
+            or not isinstance(raw_score, (int, float))
+    ):
+        return
+    try:
+        score = float(raw_score)
+    except (OverflowError, ValueError):
+        return
+    if not math.isfinite(score):
+        return
+
+    evaluated = int(summary.get("evaluated_count") or 0) + 1
+    previous_avg = summary.get("average_score")
+    if previous_avg is None:
+        summary["average_score"] = score
+    else:
+        summary["average_score"] = float(previous_avg) + (
+            score - float(previous_avg)
+        ) / evaluated
+    summary["evaluated_count"] = evaluated
+    min_score = summary.get("min_score")
+    max_score = summary.get("max_score")
+    summary["min_score"] = score if min_score is None else min(float(min_score), score)
+    summary["max_score"] = score if max_score is None else max(float(max_score), score)
+
+    labels = evaluation.get("labels")
+    if isinstance(labels, (list, tuple)):
+        label_counts = summary.setdefault("label_counts", {})
+        seen_labels = set()
+        for label in labels:
+            if not isinstance(label, str) or not label or label in seen_labels:
+                continue
+            seen_labels.add(label)
+            label_counts[label] = int(label_counts.get(label) or 0) + 1
+    evaluator = evaluation.get("evaluator")
+    if isinstance(evaluator, str) and evaluator:
+        evaluator_counts = summary.setdefault("evaluator_counts", {})
+        evaluator_counts[evaluator] = int(evaluator_counts.get(evaluator) or 0) + 1
+
+
+def record_task_evaluation(summary: Dict[str, Any], task: Task) -> None:
+    """累加单个任务的评估结果（``task_count`` 计入所有任务）"""
+    summary["task_count"] += 1
+    merge_evaluation_detail(summary, task.evaluation)
+
+
+def finalize_evaluation_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """稳定输出评估汇总：计数键排序，保证跨后端与重复查询结果一致"""
+    summary["label_counts"] = dict(sorted((summary.get("label_counts") or {}).items()))
+    summary["evaluator_counts"] = dict(
+        sorted((summary.get("evaluator_counts") or {}).items())
+    )
+    return summary
 
 
 _TERMINAL_STATUSES = (
@@ -567,18 +715,24 @@ class TaskRepository(ABC):
         return matched[offset:offset + limit]
 
     async def cost_summary(
-            self, task_ids: Optional[List[str]] = None
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """聚合任务成本。
 
         ``task_ids=None`` 时聚合全部任务；SQLite 后端下推为 SQL 聚合。
+        传入 ``session_id`` 时仅统计该会话任务（与 ``task_ids`` 同时给出取交集）。
         币种混用时结果中的 ``currency`` 为 ``MIXED``。
         """
         summary = new_cost_summary()
         if task_ids is not None:
             for task_id in task_ids:
                 task = await self.get(task_id)
-                if task:
+                if task and (
+                    session_id is None or task.session_id == session_id
+                ):
                     record_task_cost(summary, task)
             return summary
 
@@ -587,11 +741,117 @@ class TaskRepository(ABC):
             while True:
                 tasks = await self.list_by_status(status, limit=1000, offset=offset)
                 for task in tasks:
+                    if session_id is not None and task.session_id != session_id:
+                        continue
                     record_task_cost(summary, task)
                 if len(tasks) < 1000:
                     break
                 offset += len(tasks)
         return summary
+
+    async def _budget_scope_retired_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """已清理终态任务归档的作用域用量（默认空；内置后端覆盖持久化）。"""
+        return new_cost_summary()
+
+    async def export_budget_scope_retired(
+            self,
+    ) -> Dict[str, Dict[str, Any]]:
+        """导出已清理终态任务的预算作用域归档台账（默认空）。"""
+        return {}
+
+    async def import_budget_scope_retired(
+            self,
+            entries: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        """写入预算作用域归档台账；默认忽略，内置后端覆盖持久化。"""
+        return 0
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """持久化成本字段，并返回同一原子视图内的预算作用域聚合。
+
+        ``scope_id`` 非空时，内置后端保证「写入本次成本」与「按作用域汇总」
+        之间不会被同一作用域内其它任务的成本写入穿插（memory 锁 / SQLite
+        事务 / Redis 分布式互斥），供预算判定避免并发过度击杀。返回值
+        ``(saved, scope_summary)``；``scope_id`` 为空时 summary 为 ``None``。
+        默认实现退化为先写后查（非原子，仅供自定义后端兜底）。
+        """
+        saved = await self.save_fields(task, fields, events=events)
+        summary = None
+        if scope_id:
+            summary = await self.budget_scope_cost_summary(scope_id)
+        return saved, summary
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """聚合预算作用域内的成本与 Token 用量。
+
+        作用域成员为 ``budget_scope_id == scope_id`` 的任务；旧式父任务锚点
+        （``task_id == scope_id``，非 ``session:`` / ``chain:`` 保留前缀）也计入。
+        已被清理的终态成员成本从后端归档台账中并入，避免清理后预算被绕过。
+        """
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        merge_cost_summary(
+            summary, await self._budget_scope_retired_summary(scope_id)
+        )
+        for status in TaskStatus:
+            offset = 0
+            while True:
+                tasks = await self.list_by_status(status, limit=1000, offset=offset)
+                for task in tasks:
+                    if task_matches_budget_scope(task, scope_id):
+                        record_task_cost(summary, task)
+                if len(tasks) < 1000:
+                    break
+                offset += len(tasks)
+        return summary
+
+    async def evaluation_summary(
+            self,
+            task_ids: Optional[List[str]] = None,
+            *,
+            session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """聚合任务评估结果。
+
+        ``task_ids=None`` 时聚合全部任务；传入 ``session_id`` 时仅统计该会话任务
+        （与 ``task_ids`` 同时给出取交集）。多个后端返回同一稳定结构。
+        """
+        summary = new_evaluation_summary()
+        if task_ids is not None:
+            for task_id in task_ids:
+                task = await self.get(task_id)
+                if task and (
+                    session_id is None or task.session_id == session_id
+                ):
+                    record_task_evaluation(summary, task)
+            return finalize_evaluation_summary(summary)
+
+        for status in TaskStatus:
+            offset = 0
+            while True:
+                tasks = await self.list_by_status(status, limit=1000, offset=offset)
+                for task in tasks:
+                    if session_id is not None and task.session_id != session_id:
+                        continue
+                    record_task_evaluation(summary, task)
+                if len(tasks) < 1000:
+                    break
+                offset += len(tasks)
+        return finalize_evaluation_summary(summary)
 
     async def update_progress(
             self,
@@ -861,6 +1121,16 @@ class CheckpointRepository(ABC):
         pass
 
     @abstractmethod
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        """按版本号升序返回任务的全部 checkpoint 记录"""
+        pass
+
+    @abstractmethod
+    async def truncate(self, task_id: str, version: int) -> int:
+        """删除版本号大于 ``version`` 的 checkpoint，返回删除数量"""
+        pass
+
+    @abstractmethod
     async def prune(self, task_id: str, keep: int) -> int:
         """只保留版本号最大的 ``keep`` 个 checkpoint，返回淘汰数量"""
         pass
@@ -1034,6 +1304,82 @@ class EventRepository(ABC):
     async def close(self) -> None:
         """Release underlying resources; no-op by default."""
         return None
+
+
+class BlackboardStore(ABC):
+    """Blackboard 共享上下文端口（v1.14）。
+
+    所有实现均为异步；``scope`` 为可选命名空间（如 ``session:abc`` /
+    ``group:g1`` / ``task:123``），``None`` 表示默认全局命名空间。
+    外部后端只支持 JSON 可序列化的值。
+    """
+
+    #: 是否额外提供同步 set_sync/get_sync/delete_sync/count_sync（Memory 为 True）
+    supports_sync = False
+
+    async def ensure_ready(self) -> None:
+        """确保存储结构就绪（默认无操作）"""
+        return None
+
+    @abstractmethod
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        """写入或覆盖一个键；``ttl`` 为秒，None 表示不过期"""
+        pass
+
+    @abstractmethod
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        """读取一个键；不存在或已过期返回 None"""
+        pass
+
+    @abstractmethod
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        """删除一个键，返回是否命中"""
+        pass
+
+    @abstractmethod
+    async def count(self) -> int:
+        """统计未过期键的数量（跨全部 scope）"""
+        pass
+
+    async def close(self) -> None:
+        """释放连接等资源（默认无操作）"""
+        return None
+
+
+def validate_blackboard_key(key: str) -> str:
+    """校验 Blackboard 键：非空字符串"""
+    if not isinstance(key, str) or not key:
+        raise ValueError("blackboard key must be a non-empty string")
+    return key
+
+
+def normalize_blackboard_scope(scope: Optional[str]) -> str:
+    """把可选 scope 归一化为内部存储值；None 表示默认命名空间"""
+    if scope is None:
+        return ""
+    if not isinstance(scope, str) or not scope:
+        raise ValueError("blackboard scope must be a non-empty string or None")
+    return scope
+
+
+def validate_blackboard_max_entries(
+        max_entries: Optional[int],
+) -> Optional[int]:
+    """校验 Blackboard 全局条目上限；None 表示不限制"""
+    if max_entries is None:
+        return None
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int):
+        raise ValueError("max_entries must be a positive integer or None")
+    if max_entries < 1:
+        raise ValueError("max_entries must be >= 1")
+    return max_entries
 
 
 class QueueRepository(ABC):

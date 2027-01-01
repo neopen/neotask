@@ -51,16 +51,24 @@ from neotask.common.exceptions import (
 from neotask.common.logger import debug, info, is_debug_enabled, warning
 from neotask.core.budget import (
     budget_exceeded_message,
+    budget_scope_exceeded_message,
+    build_budget_snapshot,
     build_task_budget_snapshot,
 )
-from neotask.core.checkpoint import CHECKPOINT_DATA_KEY
+from neotask.core.checkpoint import CHECKPOINT_DATA_KEY, CHECKPOINT_ROLLBACK_KEY
+from neotask.core.cost import (
+    normalize_cost_amount,
+    normalize_usage_count,
+    round_cost,
+)
 from neotask.core.future import FutureManager, TaskFuture
-from neotask.core.signal import SIGNAL_DATA_KEY
+from neotask.core.signal import SIGNAL_DATA_KEY, normalize_waiting_metadata
 from neotask.event.bus import EventBus, TaskEvent
 from neotask.models.event import EventDraft
 from neotask.models.idempotency import IdempotencyRecord, IdempotencySubmitResult
 from neotask.models.query import TaskQuery
 from neotask.models.task import Task, TaskPriority, TaskStats, TaskStatus
+from neotask.models.task_fields import normalize_checkpoint_rollback_reason
 from neotask.storage.base import CheckpointRepository, TaskRepository
 from neotask.utils.async_utils import run_uninterruptibly
 
@@ -202,6 +210,9 @@ class TaskLifecycleManager:
             group: Optional[str] = None,
             task_type: str = "",
             batch_id: str = "",
+            session_id: str = "",
+            agent_id: str = "",
+            agent_version: str = "",
             tags: Optional[List[str]] = None,
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -211,6 +222,9 @@ class TaskLifecycleManager:
             executor_options: Optional[Dict[str, Any]] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            budget_scope_id: str = "",
+            budget_scope_max_cost: Optional[float] = None,
+            budget_scope_max_tokens: Optional[int] = None,
     ) -> Task:
         """创建任务"""
         task_id = task_id or self._generate_task_id()
@@ -232,6 +246,9 @@ class TaskLifecycleManager:
             group=group,
             task_type=task_type,
             batch_id=batch_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=list(tags or []),
             metadata=dict(metadata or {}),
             max_retries=max_retries,
@@ -241,6 +258,9 @@ class TaskLifecycleManager:
             executor_options=dict(executor_options) if executor_options else None,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            budget_scope_id=budget_scope_id,
+            budget_scope_max_cost=budget_scope_max_cost,
+            budget_scope_max_tokens=budget_scope_max_tokens,
         )
 
         if not await self._task_repo.save_if_absent(
@@ -272,6 +292,9 @@ class TaskLifecycleManager:
             group: Optional[str] = None,
             task_type: str = "",
             batch_id: str = "",
+            session_id: str = "",
+            agent_id: str = "",
+            agent_version: str = "",
             tags: Optional[List[str]] = None,
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -281,6 +304,9 @@ class TaskLifecycleManager:
             executor_options: Optional[Dict[str, Any]] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            budget_scope_id: str = "",
+            budget_scope_max_cost: Optional[float] = None,
+            budget_scope_max_tokens: Optional[int] = None,
     ) -> Tuple[Task, Optional[bool]]:
         """创建任务并尝试一次原子入队（提交快路径）
 
@@ -306,6 +332,9 @@ class TaskLifecycleManager:
             group=group,
             task_type=task_type,
             batch_id=batch_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            agent_version=agent_version,
             tags=list(tags or []),
             metadata=dict(metadata or {}),
             max_retries=max_retries,
@@ -315,6 +344,9 @@ class TaskLifecycleManager:
             executor_options=dict(executor_options) if executor_options else None,
             max_cost=max_cost,
             max_tokens=max_tokens,
+            budget_scope_id=budget_scope_id,
+            budget_scope_max_cost=budget_scope_max_cost,
+            budget_scope_max_tokens=budget_scope_max_tokens,
         )
 
         created_data = task.to_dict()
@@ -445,6 +477,9 @@ class TaskLifecycleManager:
             parent_trigger: str = "none",
             task_type: str = "",
             batch_id: str = "",
+            session_id: str = "",
+            agent_id: str = "",
+            agent_version: str = "",
             tags: Optional[List[str]] = None,
             metadata: Optional[Dict[str, Any]] = None,
             max_retries: Optional[int] = None,
@@ -454,6 +489,9 @@ class TaskLifecycleManager:
             executor_options: Optional[Dict[str, Any]] = None,
             max_cost: Optional[float] = None,
             max_tokens: Optional[int] = None,
+            budget_scope_id: str = "",
+            budget_scope_max_cost: Optional[float] = None,
+            budget_scope_max_tokens: Optional[int] = None,
     ) -> List[Task]:
         """构造一批任务对象（纯内存操作，不落库）
 
@@ -485,6 +523,9 @@ class TaskLifecycleManager:
                 parent_trigger=parent_trigger or "none",
                 task_type=task_type,
                 batch_id=batch_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                agent_version=agent_version,
                 tags=list(tags or []),
                 metadata=dict(metadata or {}),
                 max_retries=max_retries,
@@ -494,6 +535,9 @@ class TaskLifecycleManager:
                 executor_options=dict(executor_options) if executor_options else None,
                 max_cost=max_cost,
                 max_tokens=max_tokens,
+                budget_scope_id=budget_scope_id,
+                budget_scope_max_cost=budget_scope_max_cost,
+                budget_scope_max_tokens=budget_scope_max_tokens,
             ))
         return tasks
 
@@ -1586,13 +1630,20 @@ class TaskLifecycleManager:
         if not cost:
             return
 
+        count_fields = ("tokens_in", "tokens_out", "api_calls")
+        normalized_counts = {
+            key: normalize_usage_count(cost.get(key), field=key)
+            for key in count_fields
+        }
+        normalized_cost = normalize_cost_amount(cost.get("estimated_cost"))
+
         detail = dict(task.cost_tracking or {})
-        for key in ("tokens_in", "tokens_out", "api_calls"):
-            detail[key] = int(detail.get(key) or 0) + int(cost.get(key) or 0)
-        task.estimated_cost = (
-            float(task.estimated_cost or 0.0)
-            + float(cost.get("estimated_cost") or 0.0)
-        )
+        for key in count_fields:
+            detail[key] = int(detail.get(key) or 0) + normalized_counts[key]
+        if normalized_cost is not None:
+            task.estimated_cost = round_cost(
+                float(task.estimated_cost or 0.0) + normalized_cost
+            )
 
         currency = str(cost.get("currency") or "")
         current = str(detail.get("currency") or "")
@@ -1602,6 +1653,33 @@ class TaskLifecycleManager:
             elif current != currency:
                 detail["currency"] = "MIXED"
         task.cost_tracking = detail
+
+    async def ensure_budget_scope_anchor(self, task: Task) -> bool:
+        """把带任务级预算上限的父任务升级为预算作用域锚点。
+
+        父任务首次派生子任务时调用：锚点自身仍保留原任务级上限，同时把
+        作用域 ID 设为自身 task_id，并把原上限复制为域上限；子任务继承后，
+        父任务与全部子任务（按 ``budget_scope_id == parent.task_id``）共享
+        同一份汇总预算。已是作用域任务或无预算上限时不做任何写入。
+        """
+        if task.budget_scope_id or (
+            task.max_cost is None and task.max_tokens is None
+        ):
+            return False
+        task.budget_scope_id = task.task_id
+        task.budget_scope_max_cost = task.max_cost
+        task.budget_scope_max_tokens = task.max_tokens
+        saved = await self._task_repo.save_fields(
+            task,
+            (
+                "budget_scope_id",
+                "budget_scope_max_cost",
+                "budget_scope_max_tokens",
+            ),
+        )
+        if saved and self._cache_enabled:
+            self._cache_put(task.task_id, task)
+        return bool(saved)
 
     async def apply_cost(
             self,
@@ -1625,16 +1703,41 @@ class TaskLifecycleManager:
             return False
 
         self._merge_cost(task, cost)
-        await self._task_repo.save_fields(
-            task, ("estimated_cost", "cost_tracking")
+        terminal = task.status.is_terminal()
+        snapshot = build_task_budget_snapshot(task)
+        needs_scope_summary = (
+            not terminal
+            and not snapshot["exceeded"]
+            and bool(task.budget_scope_id)
+            and (
+                task.budget_scope_max_cost is not None
+                or task.budget_scope_max_tokens is not None
+            )
         )
+        scope_summary: Optional[Dict[str, Any]] = None
+        if isinstance(self._task_repo, TaskRepository):
+            _saved, scope_summary = await self._task_repo.save_cost_fields(
+                task,
+                ("estimated_cost", "cost_tracking"),
+                scope_id=task.budget_scope_id if needs_scope_summary else "",
+                events=self._event_drafts(
+                    EventType.COST_REPORTED, task_id, dict(cost)
+                ),
+            )
+        else:
+            await self._task_repo.save_fields(
+                task,
+                ("estimated_cost", "cost_tracking"),
+                events=self._event_drafts(
+                    EventType.COST_REPORTED, task_id, dict(cost)
+                ),
+            )
         if self._cache_enabled:
             self._cache_put(task_id, task)
 
         await self._emit_event(EventType.COST_REPORTED, task_id, cost)
 
-        if not task.status.is_terminal():
-            snapshot = build_task_budget_snapshot(task)
+        if not terminal:
             if snapshot["exceeded"]:
                 await self.fail_task(
                     task_id,
@@ -1651,6 +1754,67 @@ class TaskLifecycleManager:
                     ),
                     lock_fence=lock_fence,
                 )
+            elif needs_scope_summary:
+                if scope_summary is None:
+                    scope_summary = (
+                        await self._task_repo.budget_scope_cost_summary(
+                            task.budget_scope_id
+                        )
+                    )
+                scope_snapshot = build_budget_snapshot(
+                    estimated_cost=float(
+                        scope_summary.get("estimated_cost") or 0.0
+                    ),
+                    tokens_in=int(scope_summary.get("tokens_in") or 0),
+                    tokens_out=int(scope_summary.get("tokens_out") or 0),
+                    max_cost=task.budget_scope_max_cost,
+                    max_tokens=task.budget_scope_max_tokens,
+                )
+                if scope_snapshot["exceeded"]:
+                    await self.fail_task(
+                        task_id,
+                        budget_scope_exceeded_message(
+                            task.budget_scope_id, scope_snapshot
+                        ),
+                        allow_pending=True,
+                        allow_waiting=True,
+                        failure_reason="budget_exceeded",
+                        cost=cost,
+                        cost_applied=True,
+                        snapshot=task,
+                        error_info=build_error_info(
+                            TaskErrorCode.BUDGET_EXCEEDED,
+                            retryable=False,
+                        ),
+                        lock_fence=lock_fence,
+                    )
+        return True
+
+    async def apply_evaluation(
+            self,
+            task_id: str,
+            evaluation: Dict[str, Any],
+    ) -> bool:
+        """写入任务评估结果（最新覆盖）并发布 ``task.evaluation_reported``。
+
+        终态任务同样接受上报；评估不参与调度、重试、预算判定或失败分类。
+        """
+        if not evaluation:
+            return False
+
+        task = await self.get_task(task_id)
+        if not task:
+            return False
+
+        payload = dict(evaluation)
+        task.evaluation = payload
+        await self._task_repo.save_fields(task, ("evaluation",))
+        if self._cache_enabled:
+            self._cache_put(task_id, task)
+
+        await self._emit_event(
+            EventType.EVALUATION_REPORTED, task_id, dict(payload)
+        )
         return True
 
     # ========== checkpoint ==========
@@ -1699,12 +1863,38 @@ class TaskLifecycleManager:
         )
         return version
 
-    async def load_checkpoint(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """读取任务最近一次 checkpoint 的状态；没有则返回 None"""
+    async def load_checkpoint(
+            self,
+            task_id: str,
+            version: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """读取任务 checkpoint 状态；``version`` 为 None 时读取最新版"""
         if self._checkpoint_repo is None:
             return None
-        record = await self._checkpoint_repo.load_latest(task_id)
+        if version is None:
+            record = await self._checkpoint_repo.load_latest(task_id)
+        else:
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version < 1
+            ):
+                return None
+            record = await self._checkpoint_repo.load(task_id, version)
         return record.state if record else None
+
+    async def list_checkpoints(self, task_id: str) -> List[Dict[str, Any]]:
+        """按版本号升序列出 checkpoint 摘要 ``{version, created_at}``"""
+        if self._checkpoint_repo is None:
+            return []
+        records = await self._checkpoint_repo.list_records(task_id)
+        return [
+            {
+                "version": record.version,
+                "created_at": record.created_at.isoformat(),
+            }
+            for record in records
+        ]
 
     async def resume_from_checkpoint(self, task: Task) -> bool:
         """把最近一次 checkpoint 注入 ``task.data``（不落库）
@@ -1752,15 +1942,20 @@ class TaskLifecycleManager:
             task_id: str,
             signal: str,
             timeout: Optional[float] = None,
+            *,
+            waiting_reason: Optional[str] = None,
+            prompt: Optional[str] = None,
     ) -> bool:
         """把运行中的任务持久化为 ``waiting``，等待外部信号
 
         进入等待前确保存在可恢复的 checkpoint（Handler 未保存时以空状态占位），
-        并记录等待键、序号、超时时刻，供 signal 唤醒与超时扫描使用。
+        并记录等待键、序号、超时时刻与可选等待元数据，供 signal 唤醒、
+        超时扫描与操作台展示使用。
 
         Returns:
             任务存在且处于 RUNNING 时返回 True
         """
+        metadata = normalize_waiting_metadata(waiting_reason, prompt)
         task = await self.get_task(task_id)
         if not task or task.status != TaskStatus.RUNNING:
             warning(
@@ -1781,7 +1976,7 @@ class TaskLifecycleManager:
         timeout_at = time.time() + timeout if timeout and timeout > 0 else None
 
         shadow = self._shadow_task(task)
-        shadow.data[SIGNAL_DATA_KEY] = {
+        entry: Dict[str, Any] = {
             "signal": signal,
             "sequence": sequence,
             "payload": None,
@@ -1789,13 +1984,25 @@ class TaskLifecycleManager:
             "consumed": False,
             "timeout_at": timeout_at,
         }
+        previous_history = (
+            previous.get("history") if isinstance(previous, dict) else None
+        )
+        if isinstance(previous_history, list) and previous_history:
+            entry["history"] = copy.deepcopy(previous_history)
+        for key, value in metadata.items():
+            if value is not None:
+                entry[key] = value
+        shadow.data[SIGNAL_DATA_KEY] = entry
         shadow.status = TaskStatus.WAITING
 
-        event_data = {
+        event_data: Dict[str, Any] = {
             "old_status": TaskStatus.RUNNING.value,
             "signal": signal,
             "timeout_at": timeout_at,
         }
+        for key, value in metadata.items():
+            if value is not None:
+                event_data[key] = value
         if not await self._task_repo.save_fields_if_status(
                 shadow,
                 ("status", "data", "node_id", "started_at", "queue_wait_ms"),
@@ -1836,6 +2043,11 @@ class TaskLifecycleManager:
         if not entry or entry.get("signal") != signal or not entry.get("arrived"):
             return False
 
+        history = entry.get("history")
+        if not isinstance(history, list):
+            history = []
+        history.append({"signal": signal, "payload": entry.get("payload")})
+        entry["history"] = history
         entry["arrived"] = False
         entry["consumed"] = True
         entry["payload"] = None
@@ -2023,7 +2235,16 @@ class TaskLifecycleManager:
 
         # 检查是否已经是终态
         if task.status.is_terminal():
-            warning(f"Cannot complete task {task_id}: already in terminal state {task.status.value}")
+            if (
+                    task.status == TaskStatus.FAILED
+                    and task.failure_reason == "budget_exceeded"
+            ):
+                debug(
+                    f"Task {task_id} already failed by budget enforcement; "
+                    "skipping completion"
+                )
+            else:
+                warning(f"Cannot complete task {task_id}: already in terminal state {task.status.value}")
             return False
 
         # 只有 RUNNING 状态的任务可以完成
@@ -2130,7 +2351,16 @@ class TaskLifecycleManager:
 
         # 检查是否已经是终态
         if task.status.is_terminal():
-            warning(f"Cannot fail task {task_id}: already in terminal state {task.status.value}")
+            if (
+                    task.status == TaskStatus.FAILED
+                    and task.failure_reason == "budget_exceeded"
+            ):
+                debug(
+                    f"Cannot fail task {task_id}: already failed by "
+                    "budget enforcement"
+                )
+            else:
+                warning(f"Cannot fail task {task_id}: already in terminal state {task.status.value}")
             return False
 
         allowed = [TaskStatus.RUNNING]
@@ -2384,19 +2614,53 @@ class TaskLifecycleManager:
         await self._emit_event(EventType.RESUMED, task_id, event_data)
         return True
 
-    async def reset_for_retry(self, task_id: str) -> bool:
-        """把已结束的任务重置为 PENDING，供手动重试
+    async def reset_for_retry(
+            self,
+            task_id: str,
+            *,
+            checkpoint_version: Optional[int] = None,
+            rollback_reason: Optional[str] = None,
+    ) -> bool:
+        """把已结束的任务重置为 PENDING，供手动重试或 checkpoint 回退
 
         与 Worker 内部的自动重试不同，手动 ``retry()`` 面对的是已经进入终态的
         任务，必须先恢复成 PENDING 才能再次执行。旧的 future 一并丢弃，
         否则等待方会立刻拿到上一次的失败结果。
 
+        ``checkpoint_version`` / ``rollback_reason`` 任一提供即进入回退模式：
+        从指定版本（None 为最新）恢复，删除更新版本并把 ``{version, reason}``
+        写入 ``task.data["__checkpoint_rollback__"]``。版本无效、不存在或
+        checkpoint 未启用时返回 False 且不修改任务。
+
         Returns:
-            是否重置成功（任务不存在或仍在运行 / 已完成时返回 False）
+            是否重置成功（任务不存在、非终态或回退目标无效时返回 False）
         """
         task = await self.get_task(task_id)
         if not task or not task.status.is_terminal():
             return False
+
+        rollback = checkpoint_version is not None or rollback_reason is not None
+        checkpoint_repo = self._checkpoint_repo
+        record = None
+        reason = ""
+        if rollback:
+            if checkpoint_repo is None:
+                return False
+            if checkpoint_version is not None and (
+                isinstance(checkpoint_version, bool)
+                or not isinstance(checkpoint_version, int)
+                or checkpoint_version < 1
+            ):
+                return False
+            reason = normalize_checkpoint_rollback_reason(rollback_reason)
+            if checkpoint_version is None:
+                record = await checkpoint_repo.load_latest(task_id)
+            else:
+                record = await checkpoint_repo.load(
+                    task_id, checkpoint_version
+                )
+            if record is None:
+                return False
 
         old_status = task.status
         shadow = self._shadow_task(task)
@@ -2409,13 +2673,26 @@ class TaskLifecycleManager:
             "queue_wait_ms", "duration_ms", "data", "checkpoint_version",
             "restore_pending",
         ]
-        await self.resume_from_checkpoint(shadow)
+        if rollback:
+            assert record is not None
+            shadow.checkpoint_version = record.version
+            shadow.data[CHECKPOINT_DATA_KEY] = record.state
+            shadow.data[CHECKPOINT_ROLLBACK_KEY] = {
+                "version": record.version,
+                "reason": reason,
+            }
+        else:
+            await self.resume_from_checkpoint(shadow)
 
         event_data = {
             "retry_count": shadow.retry_count,
             "manual": True,
             "old_status": old_status.value,
         }
+        if rollback:
+            assert record is not None
+            event_data["checkpoint_version"] = record.version
+            event_data["rollback_reason"] = reason
         if not await self._task_repo.save_fields_if_status(
                 shadow,
                 tuple(fields),
@@ -2427,6 +2704,10 @@ class TaskLifecycleManager:
             # 终态被别人先重置（或已删除）时不再重复重试
             self._cache_discard(task_id)
             return False
+        if rollback:
+            assert record is not None and checkpoint_repo is not None
+            # 回退后高版本不再是当前分支：截断使目标版本成为最新版
+            await checkpoint_repo.truncate(task_id, record.version)
         self._clear_progress_flush(task_id)
 
         if self._cache_enabled:

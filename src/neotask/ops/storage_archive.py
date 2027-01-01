@@ -13,7 +13,7 @@ See LICENSE File For Details.
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from neotask.models.config import StorageConfig
 from neotask.models.task import Task, TaskStatus
@@ -106,6 +106,7 @@ async def snapshot_storage(
                 for execution in await periodic_store.load_executions(task_id, limit=1000):
                     periodic_executions.append(execution)
 
+        budget_scope_retired = await task_repo.export_budget_scope_retired()
         return {
             "format_version": FORMAT_VERSION,
             "tool_version": _version(),
@@ -117,8 +118,10 @@ async def snapshot_storage(
                 "checkpoints": len(checkpoints),
                 "periodic_tasks": len(periodic_tasks),
                 "periodic_executions": len(periodic_executions),
+                "budget_scope_retired": len(budget_scope_retired),
             },
             "excluded": ["event_store", "idempotency"],
+            "budget_scope_retired": budget_scope_retired,
             "tasks": [task.to_dict() for task in tasks],
             "queue": [
                 {
@@ -162,6 +165,16 @@ async def restore_archive(
     checkpoints = archive.get("checkpoints", [])
     periodic_tasks = archive.get("periodic_tasks", [])
     periodic_executions = archive.get("periodic_executions", [])
+    retired_entries = archive.get("budget_scope_retired") or {}
+    if not isinstance(retired_entries, Mapping):
+        raise ValueError("budget_scope_retired must be a mapping")
+    for scope_id, summary in retired_entries.items():
+        if not isinstance(scope_id, str) or not scope_id:
+            raise ValueError("budget_scope_retired scope ids must be non-empty strings")
+        if not isinstance(summary, Mapping):
+            raise ValueError(
+                f"budget_scope_retired[{scope_id!r}] must be a mapping"
+            )
     requeued_running = 0
     if requeue_running:
         queued_ids = {entry["task_id"] for entry in queue_entries}
@@ -188,12 +201,14 @@ async def restore_archive(
         "checkpoints": len(checkpoints),
         "periodic_tasks": len(periodic_tasks),
         "periodic_executions": len(periodic_executions),
+        "budget_scope_retired": len(retired_entries),
         "requeued_running": requeued_running,
         "saved_tasks": 0,
         "enqueued": 0,
         "saved_checkpoints": 0,
         "saved_periodic_tasks": 0,
         "saved_periodic_executions": 0,
+        "saved_budget_scope_retired": 0,
     }
     if not apply:
         return report
@@ -209,6 +224,10 @@ async def restore_archive(
 
         saved_ids = set(await task_repo.save_batch(tasks)) if tasks else set()
         report["saved_tasks"] = len(saved_ids)
+        if retired_entries:
+            report["saved_budget_scope_retired"] = (
+                await task_repo.import_budget_scope_retired(retired_entries)
+            )
 
         pending_ids = {task.task_id for task in tasks if task.status == TaskStatus.PENDING}
         known_ids = {task.task_id for task in tasks} | saved_ids

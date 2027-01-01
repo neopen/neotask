@@ -45,7 +45,7 @@ class EventType:
 
     前 10 项为 1.0.x 已有事件，``CHECKPOINTED`` / ``COST_REPORTED`` 由 v1.1.0
     新增，``WAITING`` / ``SIGNAL_RECEIVED`` / ``SIGNAL_REVERTED`` 由 v1.3.0
-    人工介入新增。
+    人工介入新增，``EVALUATION_REPORTED`` 由 v1.14.0 Evals 写读链路新增。
     """
 
     CREATED = "task.created"
@@ -60,6 +60,7 @@ class EventType:
     RECLAIMED = "task.reclaimed"
     CHECKPOINTED = "task.checkpointed"
     COST_REPORTED = "task.cost_reported"
+    EVALUATION_REPORTED = "task.evaluation_reported"
     WAITING = "task.waiting"
     SIGNAL_RECEIVED = "task.signal_received"
     #: signal 已生效但重新入队失败、任务回退到 waiting 时发布

@@ -59,7 +59,16 @@
 - **Cost Tracking** *(v1.1)* - Aggregate tokens, calls, and estimated cost per task or batch
 - **Parent-Child Association** *(v1.1)* - Link tasks to a parent and query the relationship
 - **Checkpoint & Resume** *(v1.1)* - Save intermediate state and resume from the latest checkpoint
-- **Local Blackboard** *(v1.1, Memory backend)* - Share process-local key-value data with optional TTL
+- **Checkpoint History & Rollback** *(v1.14)* - Read/list historical checkpoint versions (`load_checkpoint(version=...)` / `list_checkpoints`) and roll a terminal task back to an earlier version with a reason (`rollback_checkpoint`), truncating newer versions so retries resume from the restored head
+- **Shared Blackboard** *(v1.1; Memory / SQLite / Redis since v1.14)* - Key-value shared context with scoped namespaces (task / group / session), optional TTL, and `max_entries` LRU eviction
+- **Session Dimension** *(v1.14)* - Optional `session_id` (up to 128 chars) on tasks, indexed per-session queries (`TaskQuery` / `list_tasks(session_id=...)`), and per-session cost aggregation (`get_cost_summary(session_id=...)`); pairs with Blackboard `scope="session:<id>"`
+- **Agent Identity Metadata** *(v1.14 P2)* - Optional `agent_id` (up to 256 chars) / `agent_version` (up to 128 chars) on tasks with identity queries (`TaskQuery` / `list_tasks(agent_id=..., agent_version=...)`), aligned with Shared Contracts `agent` fields; no capability matching
+- **MCP Tool Adapter** *(v1.14 P2, optional `neotask[mcp]`)* - `neotask.contrib.mcp.McpToolExecutor` wraps MCP tool calls as schedulable, retryable tasks with progress reporting; `isError` becomes business failure `mcp_tool_error` (optionally retryable); no tool schema in core
+- **Vector Memory** *(v1.14 P2, optional `neotask[vector-pg]`)* - `neotask.contrib.vector_memory` provides the `VectorMemoryStore` port, an in-process `InMemoryVectorStore`, and a Postgres/pgvector `PgVectorMemoryStore`; cosine search, scope isolation, TTL and dimension checks without an embedding-model dependency
+- **Budget Scope Inheritance** *(v1.14 P2)* - chain-level `chain_max_cost` / `chain_max_tokens` on `submit_chain`, parent budget anchoring for parent-child tasks, and session budgets via `TaskPoolConfig` / `SchedulerConfig` / `EngineConfig.session_budgets`; aggregate usage above a scope cap fails the reporting task with `BUDGET_EXCEEDED`
+- **Evals Write/Read Path** *(v1.14)* - `report_evaluation` stores a latest-wins `{score, labels, evaluator}` object on a task (terminal tasks allowed), emits `task.evaluation_reported`, exposes it in task JSON / result views / `explain_task`, and aggregates with `get_evaluation_summary`; scores are not interpreted and never affect scheduling
+- **Read-only Analytics** *(v1.14)* - `neotask analytics` (and `neotask.contrib.analytics.build_quality_report`) consumes durable events read-only and aggregates success rate, retry rate and token cost by `task_type` / `session` / `group` with a `--min-samples` cold-start threshold; `task.cost_reported` is now persisted with durable events for accurate retry/late cost totals
+- **SQLite Group Commit** *(v1.14, opt-in)* - Batches concurrent SQLite transactions into fewer `BEGIN/COMMIT` cycles (`sqlite_group_commit`, default off); failures roll back the batch and replay item-by-item in order
 - **Human-in-the-loop** *(v1.3)* - Tasks wait for an external signal and release the worker slot
 - **Group Limits** *(v1.5)* - Process-local per-group concurrency caps and start-rate limits
 - **Periodic Slot Dedupe** *(v1.5)* - Multi-instance periodic runs are deduplicated by deterministic slot IDs
@@ -316,11 +325,11 @@ timeline
                                   : NonRetryableError & retryable failures
                                   : Agent embedding practices
 
-    section v1.14 (Planned)
+    section v1.14 (Released)
         Local Digital-Employee Base : Blackboard port & Redis / SQLite backends
                                     : Session dimension & aggregation
                                     : Evaluation report & summary
-                                    : Read-only analytics, checkpoint version read
+                                    : Read-only analytics, checkpoint history & rollback
                                     : SQLite write batching (C4b)
 
     section v2.0
@@ -346,7 +355,7 @@ timeline
 
 > The optional companion `neotask-sandbox` has an independent version line, starts on demand, and does not consume a core minor.
 >
-> The 1.x / 2.x capability split and the v1.14 candidate scope are detailed in the [NeoTask evolution roadmap](docs/evolution-roadmap.md).
+> The 1.x / 2.x capability split and current release status are detailed in the [Roadmap](https://task.helpenx.com/en/docs/v2.0/roadmap/); the v1.14 additions are documented in [Shared context (Blackboard)](https://task.helpenx.com/en/docs/v2.0/blackboard/), [Session dimension](https://task.helpenx.com/en/docs/v2.0/session/), [Evaluation reporting (Evals)](https://task.helpenx.com/en/docs/v2.0/evaluations/), [Read-only quality report](https://task.helpenx.com/en/docs/v2.0/analytics/), [Checkpoint history and rollback](https://task.helpenx.com/en/docs/v2.0/checkpoint/#checkpoint-history-rollback) and [SQLite group commit](https://task.helpenx.com/en/docs/v2.0/sqlite-group-commit/).
 >
 
 ------
@@ -373,7 +382,7 @@ pip install neotask[full]
 
 PyPI distributions bundle the pinned HelpenX Shared Contracts `v0.4.0` package (fetched and verified from `https://contracts.helpenx.com` during release builds), so `load_contract_bundle()` works offline after installation. Source checkouts without a generated bundle fetch the pinned version into the local cache on first use; set `NEOTASK_CONTRACTS_DIR` to override with an external directory. See [HelpenX contract adapter](https://task.helpenx.com/en/docs/v2.0/helpenx-contract-adapter/#contract-bundle).
 
-Version lines: pin the maintained 1.x line with `pip install "neotask>=1.13,<2"`; the 2.x line uses `pip install --pre "neotask>=2,<3"` (currently 2.0.0rc1 pre-release). Both lines share the same pinned Shared Contracts baseline (`0.4.0`), while `PAUSED` and `neotask.flow` are 2.x-only capabilities; see [1.x / 2.x compatibility](https://task.helpenx.com/en/docs/v2.0/helpenx-contract-adapter/#version-compatibility).
+Version lines: pin the maintained 1.x line with `pip install "neotask>=1.14,<2"`; the 2.x line uses `pip install --pre "neotask>=2,<3"` (currently 2.0.0rc1 pre-release). Both lines share the same pinned Shared Contracts baseline (`0.4.0`); the 2.0 core inherits the full 1.x (1.15.1) baseline, while `PAUSED` and `neotask.flow` are 2.x-only capabilities; see [1.x / 2.x compatibility](https://task.helpenx.com/en/docs/v2.0/helpenx-contract-adapter/#version-compatibility).
 
 
 
@@ -423,6 +432,8 @@ with TaskPool(executor=process) as pool:
     task_id = pool.submit({"id": 123})
     result = pool.wait_for_result(task_id)
 ```
+
+Async hosts can hoist the lifecycle to the application lifespan with `async with TaskPool(...) as pool`; the pure-async entry also supports `async with TaskEngine(...) as engine`, avoiding creating and destroying a pool per request.
 
 ### Using Event Callbacks
 
@@ -583,7 +594,8 @@ async for view in pool.iter_results_async(ids, timeout=30):  # async generator
 - **Budget guard (opt-in, C2 implemented)**: per-task `max_cost` / `max_tokens`, validated on submit and persisted (rejects bool, negative values, NaN/Inf and wrong types with `InvalidTaskFieldError`; old SQLite databases add the columns automatically). Evaluated at the single `TaskLifecycleManager.apply_cost` point with a strict `>` comparison (equal to the cap does not trigger); exceeding it fails the task with `FAILED` + `BUDGET_EXCEEDED` (`retryable=false`, `failure_reason="budget_exceeded"`), keeps accumulated cost, and skips auto-retries and dead letters. Cost reports to terminal tasks append cost without changing state/errors. Enforcement is cooperative on cost reports / task completion and does not interrupt in-flight model calls.
 - **Budget helpers (C2 implemented)**: inside a handler, `neotask.remaining_budget()` returns a read-only snapshot (async / thread; `None` without a budget or outside execution context; process executors report via `pool.report_cost`, which triggers the same check). `explain_task` adds an optional `budget` section only when a budget cap is configured, keeping `schema_version: 1`; result views add no budget fields.
 - **Retry classification (C3 implemented)**: raising `NonRetryableError` from a handler finalizes the task as `FAILED` (`error_info.code="NON_RETRYABLE_ERROR"`, `retryable=false`, `failure_reason=null`) with no retry, no dead letter and unchanged `retry_count`. `neotask.report_failure(reason, detail="", *, retryable=False)` keeps its default behavior; `retryable=True` enters the existing auto-retry/backoff chain with `error_info.code="BUSINESS_FAILURE"` / `retryable=true` and preserved `failure_reason`, moves to the existing dead letter on exhaustion, and clears `failure_reason` on a successful retry. `pool.report_failure[_async]` remains direct-failure only (no `retryable` parameter, since the parent process cannot guarantee executor state or lock semantics). `explain_task` adds a deterministic `NON_RETRYABLE_ERROR` suggestion and the HelpenX contract maps it to `PERMANENT / retryable=false`.
-- **Agent practices (C4 implemented)**: the [Agent embedding guide](https://task.helpenx.com/en/docs/v2.0/agent-embedding/) covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added.
+- **Agent practices (C4 implemented)**: the [Agent embedding guide](https://task.helpenx.com/en/docs/v2.0/agent-embedding/) covers streaming consumption, budgets, retry classification, artifact references, cancellation boundaries and trace propagation. Runnable examples: `examples/37_streaming_results.py`, `38_budget_guard.py`, `39_retry_classification.py` (assertions also run in unit tests); no core API or contract fields added. The v1.14 evaluation, Session, Blackboard, checkpoint rollback and quality report pages are [Evals](https://task.helpenx.com/en/docs/v2.0/evaluations/), [Session](https://task.helpenx.com/en/docs/v2.0/session/), [Blackboard](https://task.helpenx.com/en/docs/v2.0/blackboard/), [Checkpoints](https://task.helpenx.com/en/docs/v2.0/checkpoint/#checkpoint-history-rollback) and [Analytics](https://task.helpenx.com/en/docs/v2.0/analytics/).
+- **Verification / reflection recipe (v1.14, docs + example)**: the [Verification / reflection recipe](https://task.helpenx.com/en/docs/v2.0/verify-reflect-recipe/) shows a host-side `@with_verifier` decorator composing `submit_chain`, checkpoints and `rollback_checkpoint(reason=...)` with `NonRetryableError` (quality rejection) and `report_failure(..., retryable=True)` (transient verifier failure); runnable in `examples/42_verify_reflect_recipe.py`, still with no new core API.
 - Out of scope: cross-process shared rate limits, SQLite C4b write batching, multi-parent fan-in / DAG, forced interruption, artifact storage or an LLM gateway.
 
 ### NeoFlow Execution Plane Integration (v2.0, optional)
@@ -647,6 +659,15 @@ Inspect events without starting the pool, or read them through the operations pa
 
 ```bash
 neotask events --storage sqlite --sqlite-path tasks.db --task-id TSK... --json
+```
+
+Build a read-only local quality report from the same durable events (success rate,
+retry rate and token cost grouped by `task_type` / `session` / `group`; groups with
+fewer than `--min-samples` terminal tasks are marked `cold_start` and hide rates):
+
+```bash
+neotask analytics --storage sqlite --sqlite-path tasks.db --min-samples 20
+neotask analytics --storage sqlite --sqlite-path tasks.db --json
 ```
 
 Events outlive task rows and are pruned by their own retention policy; capacity rejections raise `EventStoreFullError` instead of silently dropping events, and dead letters can be replayed with `pool.replay_dead_letter(event_id, consumer)`. See
@@ -713,22 +734,29 @@ How the numbers are measured:
 | `pool.submit(data, parent_task_id=parent_id)`                | Submit a child task associated with a parent                 |
 | `pool.get_children(task_id)` / `pool.get_parent(task_id)`    | Query the parent-child relation                              |
 | `pool.report_cost(task_id, tokens_in=0, tokens_out=0, api_calls=0, estimated_cost=None, currency=None)` | Add cost usage to a task and emit `task.cost_reported` |
-| `pool.get_cost_summary(task_ids=None)`                       | Aggregate cost across selected tasks or all tasks             |
-| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id)` | Explicit checkpoint write / latest-state read (works for process executors) |
+| `pool.get_cost_summary(task_ids=None, *, session_id=None)`   | Aggregate cost across selected tasks or all tasks; `session_id` narrows to that session (intersection with `task_ids`, v1.14) |
+| `pool.report_evaluation(task_id, score, labels=None, evaluator="")` | v1.14 write the latest evaluation `{score, labels, evaluator}` (finite score; labels ≤16 / ≤64 chars; evaluator ≤128 chars; terminal tasks accepted) and emit `task.evaluation_reported`; `_async` variant available |
+| `pool.get_evaluation_summary(task_ids=None, *, session_id=None)` | v1.14 aggregate evaluation results: `{task_count, evaluated_count, average_score, min_score, max_score, label_counts, evaluator_counts}`; no scores -> `null`; supports `session_id` / `task_ids` intersection |
+| `pool.save_checkpoint(task_id, state) / pool.load_checkpoint(task_id, version=None)` / `pool.list_checkpoints(task_id)` | Explicit checkpoint write / read latest or a specific version / list `{version, created_at}` history ascending (v1.14 adds version & list; `_async` variants available) |
+| `pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` | v1.14 roll a terminal task back to a checkpoint version (default latest), truncate newer versions, inject state, record `{version, reason}` in `data["__checkpoint_rollback__"]`, and re-enqueue; `_async` variant available |
 | `pool.submit(..., task_id=..., resume_from_checkpoint=True)` | Resubmit with an external id and inject its latest checkpoint |
-| `pool.context_set(key, value, ttl=None) / context_get(key) / context_delete(key)` | Process-local blackboard (Memory backend only) |
-| `await neotask.wait_for_signal(signal, timeout=None)`        | Suspend the handler in `waiting` until a signal arrives; returns the signal payload |
+| `pool.context_set(key, value, ttl=None, *, scope=None) / context_get(key, *, scope=None) / context_delete(key, *, scope=None)` | Shared blackboard (Memory / SQLite / Redis; `_async` variants available; `blackboard_max_entries` caps global size with LRU eviction) |
+| `await neotask.wait_for_signal(signal, timeout=None, *, waiting_reason=None, prompt=None)` | Suspend the handler in `waiting` until a signal arrives; optional waiting reason and prompt (≤128 / ≤1024 chars) are stored in `__signal__` and emitted in `task.waiting` |
 | `pool.signal(task_id, payload=None)`                         | Wake a `waiting` task and re-enqueue it (first come, first served) |
-| `pool.list_tasks(status=None, limit=100, offset=0)`          | List tasks, optionally filtered by status (e.g. `"waiting"`); unknown names raise `ValueError` |
-| `pool.submit(..., task_type="etl", batch_id="b1", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
+| `pool.list_tasks(status=None, limit=100, offset=0, *, session_id=None, agent_id=None, agent_version=None)` | List tasks, optionally filtered by status (e.g. `"waiting"`) and/or `session_id` / agent identity (v1.14 adds session filter, v1.14 P2 adds `agent_id` / `agent_version`); unknown status names raise `ValueError` |
+| `pool.submit(..., task_type="etl", batch_id="b1", session_id="chat-7", agent_id="penshot", agent_version="1.2.0", tags=["a"], metadata={"region": "cn"}, idempotency_key="order-42")` | v1.7 structured fields and idempotent submit; `session_id` added in v1.14 (≤ 128 chars), `agent_id` (≤ 256) / `agent_version` (≤ 128) added in v1.14 P2; the same key + params returns the original task id, different params raise `IdempotencyConflictError` |
+| `neotask.contrib.mcp.McpToolExecutor(session)` / `submit_mcp_tool(pool, "tool", {"q": "..."})` | v1.14 P2 optional MCP adapter: run MCP tool calls as tasks (`submit_mcp_tool_async` available; progress callbacks become `task.progress`; `isError` records `mcp_tool_error`, non-retryable by default, `tool_error_retryable=True` uses the retry chain) |
+| `neotask.contrib.vector_memory.InMemoryVectorStore()` / `PgVectorMemoryStore(dsn, dimension=1536)` | v1.14 P2 optional vector memory: `upsert` / `search` (cosine similarity returning `{id, score, text, metadata}`) / `delete` / `count` / `clear`; scope isolation, TTL, fixed dimension per store; PG backend connects lazily and requires the pgvector extension |
 | `pool.submit(..., max_retries=1, retry_delay=0)`             | Per-task retry overrides (fall back to global config when omitted) |
 | `pool.submit(..., retry_policy=RetryPolicy(max_retries=3, delay=1, backoff="exponential", max_delay=30))` | v1.11 retry policy (conflicts with explicit `max_retries`/`retry_delay` raise) |
 | `pool.submit(..., depends_on=parent_id)` / `pool.submit_chain(steps, inject_parent_result=False)` | v1.11 single-parent dependency and ordered chain; releases the child after parent success and can inject `data["__parent_result__"]` |
 | `pool.submit(..., max_cost=0.25, max_tokens=10_000)`         | Per-task cost / token budget caps (v1.13 C2; also accepted by `submit_many`, `submit_batch` entries, `submit_chain` and `create_pending_task`; exceeding fails with `BUDGET_EXCEEDED` without retries) |
+| `pool.submit_chain(steps, chain_max_cost=1.0, chain_max_tokens=50_000)` | v1.14 P2 chain-level aggregate budget caps shared by every step (`submit_chain_async` / scheduler supported); per-step `max_cost` / `max_tokens` remain independent |
+| `TaskPoolConfig(session_budgets={"chat-7": {"max_cost": 1.0, "max_tokens": 50_000}})` | v1.14 P2 session budget: tasks submitted with matching `session_id` automatically join scope `session:<session_id>` and share the aggregate cap; also on `SchedulerConfig` / `EngineConfig` (`BudgetLimit` accepted) |
 | `neotask.remaining_budget()`                                 | Read-only budget snapshot inside a handler (v1.13 C2; async / thread; returns `None` without a budget cap or outside execution context) |
-| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; includes optional `budget` when a cap is configured, v1.13 C2) |
+| `pool.explain_task(task_id)`                                 | v1.11 task explanation (schema v1: queue / dependency blocking / retry / error / suggestions; no `data` or `result`; optional `budget` when a cap is configured, optional `budget_scope` when a budget scope is attached (v1.14 P2), optional `evaluation` when evaluated (v1.14), and optional `agent` when identity metadata is set (v1.14 P2)) |
 | `pool.update_priority(task_id, priority)`                    | v1.11 change a `PENDING` task's user priority (0–3; best-effort queue reorder) |
-| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
+| `pool.query_tasks(TaskQuery(...), limit=100, offset=0)` / `pool.count_tasks(TaskQuery(...))` | Structured AND queries over type / batch / session (v1.14) / agent identity (v1.14 P2) / tags / status / group / whitelisted metadata, stable `created_at DESC, task_id ASC` order |
 | `pool.purge_tasks(TaskQuery(...), max_tasks=1000)`           | Delete terminal matches only; returns `{matched, deleted, skipped_non_terminal}` |
 | `pool.wait_all(task_ids, timeout=None)`                      | Await many tasks with one shared deadline; results follow input order (`None` for missing), timeout raises `WaitAllTimeoutError` |
 | `pool.iter_results_async(task_ids, timeout=None)`            | Async generator yielding result views in completion order; timeout raises `WaitStreamTimeoutError` (`WAIT_STREAM_TIMEOUT`) without cancelling tasks (v1.13) |
@@ -764,28 +792,73 @@ A few behaviors are easy to trip over, so they are documented explicitly:
 - **`get_result` vs `wait_for_result`**: `wait_for_result(task_id)` returns the
   executor's raw value, while `get_result(task_id)` returns a metadata wrapper
   dict `{task_id, status, result, error, error_info, failure_reason, task_type,
-  batch_id, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
+  batch_id, session_id, agent_id, agent_version, evaluation, tags, metadata, parent_task_id, estimated_cost, cost_tracking,
   queue_wait_ms, duration_ms, created_at, completed_at}` — the real payload is
   under `result`. `error_info` carries the v1.7 structured error
   (`{code, exception_type, retryable, traceback}`) for failed tasks.
+- **`wait_for_result` exceptions**: waiting on a `failed` task raises
+  `TaskFailedError` (message = `task.error or "Task failed"`, attributes
+  `task_id`, `error_info`, `failure_reason`); a `cancelled` task raises
+  `TaskCancelledError` (message `"Task was cancelled"`, attribute `task_id`);
+  an unknown ID raises `TaskNotFoundError`; timeout raises
+  `neotask.TimeoutError`. All inherit from `TaskSchedulerError`.
 - **`wait_all` return type (v1.7)**: returns a list of result views in input
   order (`None` for missing ids, duplicates repeat), replacing the old
   `task_id → result` dict. A shared-deadline timeout raises
   `WaitAllTimeoutError` carrying partial `results` and `timed_out`.
+- **Evaluation reporting (v1.14)**: call `pool.report_evaluation(task_id, score,
+  labels=["pass"], evaluator="rubric")` (or `_async` inside handlers) to store the
+  latest evaluation on a task; reports overwrite previous values and are accepted on
+  terminal tasks. `score` must be a finite number (not interpreted or range-clamped),
+  `labels` are trimmed/deduped (≤16, ≤64 chars each), and `evaluator` is trimmed
+  (≤128 chars, may be `""`). Invalid input raises `InvalidTaskFieldError` and writes
+  nothing. Each successful report emits `task.evaluation_reported` and updates task
+  JSON / result views / `explain_task`; `get_evaluation_summary` aggregates
+  `evaluated_count`, average/min/max score, label counts and non-empty evaluator
+  counts without touching scheduling, retries or budgets.
 - **Cost reporting**: call `neotask.report_cost(tokens_in=..., tokens_out=...,
   api_calls=..., estimated_cost=..., currency="USD")` inside the executor; use
   `pool.report_cost(task_id, ...)` for process executors or usage that arrives
   after the task finished. Repeated reports accumulate. When a task reports a
   cost, the `task.completed` event `data` becomes `{"result": ..., "cost": {...}}`;
-  without a cost it stays the raw result.
+  without a cost it stays the raw result. With durable events enabled,
+  `task.cost_reported` is persisted in the same transaction as cost writes since
+  v1.14 so the read-only quality report can accumulate cost accurately.
 - **Budget guard (v1.13 C2)**: with `max_cost` / `max_tokens` set on a task,
   cost or tokens strictly above the cap finalize the task as `FAILED` with
   `error_info.code="BUDGET_EXCEEDED"` / `failure_reason="budget_exceeded"`,
   keeping accumulated cost and skipping retries and dead letters; cost reports
-  to terminal tasks never change their terminal state. Enforcement is
+  to terminal tasks never change their terminal state. Costs are normalized to
+  4 decimals and must be non-negative finite numbers; token / API counts must be
+  non-negative integers (invalid values raise `InvalidTaskFieldError` without
+  persisting). Enforcement is
   cooperative and does not interrupt in-flight calls; use
   `neotask.remaining_budget()` inside async / thread handlers (process
   executors report through `pool.report_cost`).
+- **Budget scope inheritance (v1.14 P2)**: `submit_chain(..., chain_max_cost=...,
+  chain_max_tokens=...)` creates one random `chain:<uuid>` scope shared by all
+  steps; the auto-generated scope ID is excluded from the idempotency digest
+  (chain cap fields remain included), so concurrent same-key submissions create
+  a single chain (same-key idempotent retries reuse the existing chain and
+  scope; after the idempotency record expires or is purged, re-submitting the
+  key creates an independent scope); a parent with `max_cost` / `max_tokens`
+  becomes a budget anchor on first child submission so parent and descendants
+  are summed against the same cap; matching `session_id` tasks join the
+  configured `session_budgets` scope (`BudgetLimit` or mapping; overlong IDs use
+  deterministic `session:<sha256>` to stay within 128 chars). When the aggregate
+  of all tasks in the scope (including terminal ones, the anchor, and costs
+  archived by the backend after terminal cleanup) strictly exceeds the scope
+  cap, the reporting task fails with `FAILED` + `BUDGET_EXCEEDED` /
+  `failure_reason="budget_exceeded"` and error text `Budget scope <id> exceeded:
+  ...`; costs are normalized to 4 decimal places, reserved `session:` / `chain:`
+  prefixes ignore `task_id` anchor fallback, and task-level caps still apply
+  first. The retired ledger is included in
+  `neotask storage backup/restore/migrate`. For a given scope, persisting a
+  cost report and aggregating the scope are serialized (memory lock / SQLite
+  write transaction / Redis scope mutex), so concurrent reports do not all see
+  each other's persisted cost and falsely exceed the cap. `explain_task` adds
+  an optional `budget_scope` section when scoped; `remaining_budget()` remains
+  the task-level snapshot.
 - **Business failure vs exception**: a task that fails because the *business*
   said so (review rejected, risk score too low) should report a reason instead
   of raising, so it doesn't burn the retry budget. Call
@@ -818,6 +891,17 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   `submit` / `create_pending_task` (requires an explicit `task_id`). Versions are
   pruned to `checkpoint_keep_versions` (default 5), reflected in
   `get_task()["checkpoint_version"]`, and every write emits `task.checkpointed`.
+  v1.14 adds historical reads (`pool.load_checkpoint(task_id, version=...)`,
+  `neotask.load_checkpoint(version=...)`, `load_checkpoint_sync(version=...)`)
+  and `pool.list_checkpoints(task_id)` (ascending `{version, created_at}`).
+  `pool.rollback_checkpoint(task_id, version=None, reason=None, delay=0)` rolls a
+  terminal task (`failed` / `cancelled` / `success`) back to the chosen version:
+  it truncates versions newer than the target, injects the target state, writes
+  `{version, reason}` to the reserved `task.data["__checkpoint_rollback__"]`,
+  resets and re-enqueues like a manual retry, and adds `checkpoint_version` /
+  `rollback_reason` to the `task.retry` event. Missing/invalid targets,
+  non-terminal tasks and disabled checkpoints return `False`; `reason` is limited
+  to 1024 characters.
 - **Human-in-the-loop**: inside a handler call
   `await neotask.wait_for_signal("approval")` (thread executors use
   `wait_for_signal_sync`; process executors are not supported). The task is
@@ -826,10 +910,89 @@ A few behaviors are easy to trip over, so they are documented explicitly:
   first signal wins and the handler replays from the latest checkpoint with the
   payload already arrived. Waiting tasks survive restarts on Memory / SQLite /
   Redis; set `waiting_timeout` (or pass `timeout=`) to fail expired waits with
-  `failure_reason="waiting_timeout"`. `task.data["__signal__"]` is reserved.
-- **Local blackboard**: `context_set` / `context_get` / `context_delete` are
-  process-local and **Memory backend only**. SQLite / Redis raise
-  `UnsupportedFeatureError` instead of silently doing nothing.
+  `failure_reason="waiting_timeout"`. Optional `waiting_reason` (≤128 chars) /
+  `prompt` (≤1024 chars) are stored in `task.data["__signal__"]` and emitted in
+  `task.waiting` for console display; blank values are omitted and invalid
+  values raise `ValueError`. `task.data["__signal__"]` is reserved.
+- **Shared blackboard**: `context_set` / `context_get` / `context_delete` (and
+  `_async` variants) work on Memory / SQLite / Redis and are isolated by `scope`
+  (e.g. `task:<id>` / `group:<g>` / `session:<s>`; `None` is the global namespace).
+  TTL and a global `blackboard_max_entries` cap (LRU eviction) are supported.
+  Memory keeps arbitrary deep-copyable values and sync calls inside handlers;
+  SQLite / Redis require JSON-serializable values; sync calls on external
+  backends start the pool automatically, but async variants should be used inside
+  pool handlers. Concurrent writes to the same key resolve to last-write-wins.
+  SQLite ships with the base
+  package; Redis needs `neotask[memory-redis]` (`neotask[memory-sqlite]` alias is
+  also provided), or inject a custom `BlackboardStore` via
+  `TaskPool(..., blackboard_store=...)` / `TaskScheduler(..., blackboard_store=...)`.
+  Capacity guidance: start with `blackboard_max_entries=1000~10000` (size by average
+  value and memory budget; keep individual values under ~10KB), prefer `ttl` for
+  short-lived data, and note the Redis cap is shared across processes. See
+  [Shared context (Blackboard)](https://task.helpenx.com/en/docs/v1.0/blackboard/).
+- **Session dimension (v1.14)**: pass optional `session_id` (≤ 128 chars) to
+  `submit[_async]`, `submit_many`, `submit_batch`, `submit_chain` and the scheduler
+  entry points; tasks keep `session_id` in task JSON and result views, with `""`
+  for legacy/unset tasks. `list_tasks(session_id=...)` and
+  `TaskQuery(session_id=...)` filter by session (stable order and pagination
+  unchanged), and `get_cost_summary(session_id=...)` aggregates only that session
+  (intersect with `task_ids` when both are given). Old SQLite databases add the
+  column automatically; omitting `session_id` keeps v1.13 digest and API behavior.
+  Align Blackboard scopes with `scope=f"session:{session_id}"` when tasks in one
+  session share context.
+- **Agent identity metadata (v1.14 P2)**: pass optional `agent_id` (≤ 256 chars) /
+  `agent_version` (≤ 128 chars) to `submit[_async]`, `submit_many`, `submit_batch`,
+  `submit_chain`, `create_pending_task` and scheduler entry points; either field may be
+  provided independently, defaulting to `""` for legacy/unset tasks. Invalid types or
+  overlong values raise `InvalidTaskFieldError` and persist nothing. Both fields appear in
+  task JSON and result views; `list_tasks(agent_id=..., agent_version=...)` and
+  `TaskQuery(agent_id=..., agent_version=...)` filter by exact equality (`""` matches
+  unset tasks), and `explain_task` includes an optional `agent` section when set. Old
+  SQLite databases add columns/indexes automatically; Redis indexes `agent` /
+  `agent_version` dimensions. Omitting both keeps the existing idempotency digest.
+  Shared Contracts `agent` objects map into these fields; core performs no semver
+  enforcement, capability matching or scheduling routing.
+- **MCP tool adapter (v1.14 P2, optional)**: `pip install "neotask[mcp]"` installs the
+  official SDK, while `McpToolExecutor(session)` only requires an async
+  `call_tool(name, arguments=None, ...)` method (no SDK version or tool schema coupling).
+  Use it as the TaskPool executor and submit via `submit_mcp_tool[_async](pool, tool_name,
+  arguments)`; tasks default to `task_type="mcp.tool"` and forward all other submit
+  options (`session_id`, `agent_id`, `max_retries`, `max_cost`, `idempotency_key`, ...).
+  MCP progress callbacks become `task.progress` (normalized to 0..1 when `total` is
+  present); `CallToolResult.isError=true` records business failure `mcp_tool_error`
+  (non-retryable by default, `tool_error_retryable=True` uses the retry chain), caller
+  exceptions follow `max_retries` / backoff, and malformed `__mcp__` payloads fail with
+  `NON_RETRYABLE_ERROR`. The adapter never discovers tools or hosts an MCP server;
+  `__mcp__` is an adapter-level task-data key.
+- **Vector memory (v1.14 P2, optional)**: `neotask.contrib.vector_memory` stays out
+  of the core task protocol and expects caller-provided embeddings.
+  `InMemoryVectorStore()` needs no extra dependency (single-process/test use) while
+  `PgVectorMemoryStore(dsn, dimension=N)` requires `pip install "neotask[vector-pg]"`
+  and the pgvector extension on the target database (extension/table creation is lazy).
+  `upsert(record_id, vector, text="", metadata=None, *, scope=None, ttl=None)`
+  overwrites the same key; `search(vector, top_k=5, *, scope=None, min_score=None)`
+  returns `{id, score, text, metadata}` ordered by cosine similarity descending (ties
+  by id ascending); `delete` / `count` / `clear` / `close` are also available.
+  `scope=None` is the default namespace `""` and different scopes are fully isolated;
+  dimension is fixed per store, invalid/empty/zero-norm vectors and non-JSON metadata
+  raise `ValueError`, and expired TTL entries are filtered lazily on read/count.
+  PG table names are allow-list validated, metadata is stored as JSONB, and the
+  default table is `neotask_vector_memory`.
+- **SQLite group commit (v1.14, opt-in, default off)**: set
+  `sqlite_group_commit=True` on `StorageConfig.sqlite(...)`, `TaskPoolConfig`,
+  `SchedulerConfig`, or `EngineConfig` to merge concurrent `run_transaction` calls on the same SQLite
+  database into one commit. `sqlite_group_commit_max_batch` (default 16) and
+  `sqlite_group_commit_window_ms` (default 1.0) bound each batch. If any transaction
+  in a batch fails, the whole batch rolls back and replays each member in original
+  order in its own transaction, preserving per-transaction commit and failure
+  isolation; transaction bodies must therefore be replayable database operations.
+  Best for concurrent producers or high worker concurrency. A single sequential
+  submitter with a non-zero window can lose throughput because every batch waits
+  for the window. In the interleaved A/B benchmark (300 tasks, 16 workers, 8
+  concurrent submitters, 1ms window): 215.7 -> 304.2 tasks/s (+41.0%), p95
+  completion latency 232.5 -> 151.7 ms, average 13.4 transactions per commit
+  (`scripts/benchmark_sqlite_group_commit.py`, `benchmarks/sqlite_group_commit_ab.json`).
+  See [SQLite group commit](https://task.helpenx.com/en/docs/v1.0/sqlite-group-commit/).
 - **Graceful shutdown scope**: `shutdown(graceful=True)` drains tasks that are
   already enqueued (pending + running) before returning. Unexpired delayed
   tasks and periodic/cron schedules are **not** fired during shutdown — cancel

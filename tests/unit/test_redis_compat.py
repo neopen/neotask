@@ -41,6 +41,20 @@ class TestResolveProtocol:
         assert resolve_protocol(2) == 2
         assert resolve_protocol() == 3
 
+    def test_from_url_uses_blocking_connection_pool(self):
+        from redis.asyncio import BlockingConnectionPool
+
+        from neotask.utils.redis_compat import from_url
+
+        pool = from_url(
+            "redis://127.0.0.1:6379/2",
+            protocol=2,
+            max_connections=2,
+            decode_responses=True,
+        )
+        assert isinstance(pool, BlockingConnectionPool)
+        assert pool.max_connections == 2
+
 
 def _use_client_in_standalone_loop(client) -> None:
     """在一个全新的（非测试）事件循环中首次使用客户端。"""

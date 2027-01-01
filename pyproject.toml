@@ -81,6 +81,24 @@ sqlite = [
     "aiosqlite>=0.19.0",
 ]
 
+# Blackboard 外部后端（v1.14；内存后端随基础包提供）
+memory-redis = [
+    "redis>=4.5.0,<8",
+]
+memory-sqlite = [
+    "aiosqlite>=0.19.0",
+]
+
+# 向量记忆 Postgres/pgvector 后端（v1.14 P2，可选；内存后端无额外依赖）
+vector-pg = [
+    "psycopg[binary]>=3.1",
+]
+
+# MCP 工具适配（v1.14 P2，可选；contrib.mcp 在未安装时也可复用已有 session）
+mcp = [
+    "mcp>=1.0.0",
+]
+
 # 监控支持
 monitor = [
     "psutil>=5.9.0",
@@ -103,7 +121,7 @@ flow = [
 
 # 完整功能
 full = [
-    "neotask[ui,redis,sqlite,monitor,color,metrics,flow]",
+    "neotask[ui,redis,sqlite,memory-redis,memory-sqlite,monitor,color,metrics,flow]",
 ]
 
 # 开发依赖

@@ -10,6 +10,7 @@ See LICENSE File For Details.
 @Time: 2026/3/27 23:55
 """
 
+import asyncio
 import json
 import time
 import uuid
@@ -20,6 +21,7 @@ from typing import (
     Dict,
     Iterable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -46,6 +48,8 @@ from neotask.common.exceptions import (
     TaskAlreadyExistsError,
     UnsupportedFeatureError,
 )
+from neotask.common.logger import warning
+from neotask.core.cost import round_cost
 from neotask.models.event import EventDraft
 from neotask.models.idempotency import (
     IdempotencyRecord,
@@ -56,10 +60,19 @@ from neotask.models.idempotency import (
 from neotask.models.query import TaskQuery, normalize_limit, normalize_offset
 from neotask.models.task import Task, TaskPriority, TaskStatus
 from neotask.storage.base import (
+    BlackboardStore,
     CheckpointRecord,
     CheckpointRepository,
     QueueRepository,
     TaskRepository,
+    merge_cost_summary,
+    new_cost_summary,
+    normalize_blackboard_scope,
+    record_task_cost,
+    task_budget_scope_keys,
+    task_matches_budget_scope,
+    validate_blackboard_key,
+    validate_blackboard_max_entries,
     waiting_timeout_at,
 )
 from neotask.storage.redis_events import (
@@ -107,6 +120,37 @@ _QUERY_INDEX_READY_KEY = redis_key("tasks:index:ready")
 #: v1.7 幂等记录键前缀：<prefix><idempotency_key> → 记录 JSON
 _IDEMPOTENCY_PREFIX = redis_key("idempotency:")
 
+#: 已清理终态任务的预算作用域归档用量前缀：<prefix><scope_id> → 汇总 JSON
+_SCOPE_RETIRED_PREFIX = redis_key("budget_scope:retired:")
+
+_SCOPE_RETIRE_LUA = """
+local raw = redis.call('GET', KEYS[1])
+local cur = {}
+if raw then
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and type(decoded) == 'table' then
+        cur = decoded
+    end
+end
+cur['task_count'] = (tonumber(cur['task_count']) or 0) + tonumber(ARGV[1])
+cur['tasks_with_cost'] = (tonumber(cur['tasks_with_cost']) or 0) + tonumber(ARGV[2])
+cur['tokens_in'] = (tonumber(cur['tokens_in']) or 0) + tonumber(ARGV[3])
+cur['tokens_out'] = (tonumber(cur['tokens_out']) or 0) + tonumber(ARGV[4])
+cur['api_calls'] = (tonumber(cur['api_calls']) or 0) + tonumber(ARGV[5])
+cur['estimated_cost'] = (tonumber(cur['estimated_cost']) or 0) + tonumber(ARGV[6])
+local existing = cur['currency'] or ''
+local incoming = ARGV[7]
+if incoming ~= '' then
+    if existing == '' then
+        cur['currency'] = incoming
+    elseif existing ~= incoming then
+        cur['currency'] = 'MIXED'
+    end
+end
+redis.call('SET', KEYS[1], cjson.encode(cur))
+return 1
+"""
+
 
 def _query_index_key(dimension: str, value: str) -> str:
     """结构化查询索引集合键"""
@@ -122,9 +166,10 @@ def _metadata_index_value(key: str, value: Any) -> str:
 def _query_index_pairs(task_dict: Dict[str, Any]) -> List[str]:
     """把任务的可索引字段展开成 ``[set_key, task_id, ...]``。
 
-    ``task_type`` / ``batch_id`` / ``group`` 为空不建索引；标签逐项、
-    metadata 逐键（值为规范化 JSON）。这些字段创建后不再变更，因此只在新
-    建路径与删除路径维护成员关系。
+    ``task_type`` / ``batch_id`` / ``group`` 为空不建索引；``session_id`` /
+    ``agent_id`` / ``agent_version`` 为空串时仍建索引（空串表示未归属，支持按空串
+    查询旧任务/未归属任务）；标签逐项、metadata 逐键（值为规范化 JSON）。这些字段
+    创建后不再变更，因此只在新建路径与删除路径维护成员关系。
     """
     task_id = str(task_dict.get("task_id") or "")
     if not task_id:
@@ -132,16 +177,20 @@ def _query_index_pairs(task_dict: Dict[str, Any]) -> List[str]:
 
     pairs: List[str] = []
 
-    def add(dimension: str, value: Any) -> None:
+    def add(dimension: str, value: Any, *, allow_empty: bool = False) -> None:
         if value is None:
             return
         text = str(value)
-        if not text:
+        if not text and not allow_empty:
             return
         pairs.extend([_query_index_key(dimension, text), task_id])
 
     add("type", task_dict.get("task_type"))
     add("batch", task_dict.get("batch_id"))
+    add("session", task_dict.get("session_id"), allow_empty=True)
+    add("agent", task_dict.get("agent_id"), allow_empty=True)
+    add("agent_version", task_dict.get("agent_version"), allow_empty=True)
+    add("budget_scope", task_dict.get("budget_scope_id"))
     add("group", task_dict.get("task_group"))
     for tag in task_dict.get("tags") or ():
         add("tag", tag)
@@ -543,6 +592,18 @@ return cjson.encode(ids)
 
 _SAVE_IF_ABSENT_LUA = _plain_script(_SAVE_IF_ABSENT_LUA_BODY)
 _SAVE_LUA = _plain_script(_SAVE_LUA_BODY)
+
+#: 预算作用域成本写入互斥：释放时仅删除自己持有的 token，避免锁过期后误删他人锁。
+_SCOPE_LOCK_RELEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+_SCOPE_LOCK_TTL_MS = 10_000
+_SCOPE_LOCK_WAIT_SECONDS = 15.0
+_SCOPE_LOCK_POLL_SECONDS = 0.005
+
 _SUBMIT_LUA = _plain_script(_SUBMIT_LUA_BODY)
 _SUBMIT_BATCH_LUA = _plain_script(_SUBMIT_BATCH_LUA_BODY)
 _SUBMIT_IDEMPOTENT_LUA = _plain_script(_SUBMIT_IDEMPOTENT_LUA_BODY)
@@ -929,6 +990,7 @@ class RedisTaskRepository(TaskRepository):
         self._update_fields_script: Optional[Any] = None
         self._delete_script: Optional[Any] = None
         self._index_script: Optional[Any] = None
+        self._scope_retire_script: Optional[Any] = None
         self._submit_idempotent_script: Optional[Any] = None
         self._expiry_key = _TERMINAL_EXPIRY_KEY
         #: 事件版脚本缓存：key 为脚本名，避免每次写入都重新注册
@@ -1499,6 +1561,192 @@ class RedisTaskRepository(TaskRepository):
         await self._index_task_dicts([task.to_dict() for task in created])
         return [task.task_id for task in created]
 
+    def _scope_retired_key(self, scope_id: str) -> str:
+        return f"{_SCOPE_RETIRED_PREFIX}{scope_id}"
+
+    async def _retire_scope_snapshots(self, tasks: Sequence[Task]) -> None:
+        """把已删除任务的预算作用域用量累加到归档键。"""
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for task in tasks:
+            for scope_id in task_budget_scope_keys(task):
+                summary = grouped.setdefault(scope_id, new_cost_summary())
+                record_task_cost(summary, task)
+        if not grouped:
+            return
+        client = await self._get_client()
+        if self._scope_retire_script is None:
+            self._scope_retire_script = client.register_script(_SCOPE_RETIRE_LUA)
+        for scope_id, delta in grouped.items():
+            await self._scope_retire_script(
+                keys=[self._scope_retired_key(scope_id)],
+                args=[
+                    delta["task_count"],
+                    delta["tasks_with_cost"],
+                    delta["tokens_in"],
+                    delta["tokens_out"],
+                    delta["api_calls"],
+                    delta["estimated_cost"],
+                    delta["currency"],
+                ],
+            )
+
+    async def export_budget_scope_retired(
+            self,
+    ) -> Dict[str, Dict[str, Any]]:
+        client = await self._get_client()
+        result: Dict[str, Dict[str, Any]] = {}
+        cursor = 0
+        while True:
+            cursor, keys = await client.scan(
+                cursor=cursor,
+                match=f"{_SCOPE_RETIRED_PREFIX}*",
+                count=500,
+            )
+            if keys:
+                raws = await client.mget(list(keys))
+                for key, raw in zip(keys, raws):
+                    if not raw:
+                        continue
+                    try:
+                        payload = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    scope_id = str(key)[len(_SCOPE_RETIRED_PREFIX):]
+                    summary = new_cost_summary()
+                    merge_cost_summary(summary, payload)
+                    result[scope_id] = summary
+            if cursor == 0:
+                break
+        return result
+
+    async def import_budget_scope_retired(
+            self,
+            entries: Mapping[str, Mapping[str, Any]],
+    ) -> int:
+        if not entries:
+            return 0
+        client = await self._get_client()
+        pipe = client.pipeline(transaction=False)
+        for scope_id, payload in entries.items():
+            summary = new_cost_summary()
+            merge_cost_summary(summary, payload)
+            pipe.set(
+                self._scope_retired_key(str(scope_id)),
+                json.dumps(summary, ensure_ascii=False),
+            )
+        await pipe.execute()
+        return len(entries)
+
+    @staticmethod
+    def _parse_raw_tasks(raws: Sequence[Any]) -> List[Task]:
+        tasks: List[Task] = []
+        for raw in raws:
+            if not raw:
+                continue
+            try:
+                tasks.append(Task.from_dict(json.loads(raw)))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return tasks
+
+    @staticmethod
+    def _scope_lock_key(scope_id: str) -> str:
+        """作用域成本写入互斥键（仅成本上报期间短暂存在）"""
+        return redis_key(f"budget-scope-lock:{scope_id}")
+
+    async def _release_scope_lock(
+            self,
+            client: Any,
+            lock_key: str,
+            token: str,
+    ) -> None:
+        script = getattr(self, "_scope_lock_release_script", None)
+        if script is None:
+            script = client.register_script(_SCOPE_LOCK_RELEASE_LUA)
+            self._scope_lock_release_script = script
+        await script(keys=[lock_key], args=[token])
+
+    async def save_cost_fields(
+            self,
+            task: Task,
+            fields: Iterable[str],
+            *,
+            scope_id: str = "",
+            events: Sequence[EventDraft] = (),
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """在作用域互斥保护下写入成本字段并返回聚合（跨实例串行化）。
+
+        未设作用域时直接走 ``save_fields``；设了作用域时用 Redis SET NX PX
+        互斥键把「写成本 + 汇总作用域」串成一个临界区，避免多个实例并发上报
+        时所有任务都看到对方已落库的成本而全部误判超限。
+        """
+        if not scope_id:
+            saved = await self.save_fields(task, fields, events=events)
+            return saved, None
+        client = await self._get_client()
+        lock_key = self._scope_lock_key(scope_id)
+        token = uuid.uuid4().hex
+        acquired = False
+        deadline = time.monotonic() + _SCOPE_LOCK_WAIT_SECONDS
+        while True:
+            acquired = bool(
+                await client.set(
+                    lock_key, token, nx=True, px=_SCOPE_LOCK_TTL_MS
+                )
+            )
+            if acquired or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(_SCOPE_LOCK_POLL_SECONDS)
+        if not acquired:
+            warning(
+                f"Budget scope lock timeout for scope '{scope_id}'; "
+                "proceeding without cross-instance serialization"
+            )
+        try:
+            saved = await self.save_fields(task, fields, events=events)
+            summary = await self.budget_scope_cost_summary(scope_id)
+            return saved, summary
+        finally:
+            if acquired:
+                try:
+                    await self._release_scope_lock(client, lock_key, token)
+                except Exception:
+                    pass
+
+    async def budget_scope_cost_summary(
+            self,
+            scope_id: str,
+    ) -> Dict[str, Any]:
+        """预算作用域聚合：归档台账 + 作用域索引集合 + 可能的锚点任务 ID。"""
+        summary = new_cost_summary()
+        if not scope_id:
+            return summary
+        client = await self._get_client()
+        retired_raw = await client.get(self._scope_retired_key(scope_id))
+        if retired_raw:
+            try:
+                retired = json.loads(retired_raw)
+            except (TypeError, ValueError):
+                retired = None
+            if isinstance(retired, dict):
+                merge_cost_summary(summary, retired)
+        members = await client.smembers(
+            _query_index_key("budget_scope", scope_id)
+        )
+        task_ids = {str(member) for member in members}
+        task_ids.add(scope_id)
+        tasks = await self.get_many(sorted(task_ids))
+        for task in tasks:
+            if task is None:
+                continue
+            if not task_matches_budget_scope(task, scope_id):
+                continue
+            record_task_cost(summary, task)
+        summary["estimated_cost"] = round_cost(summary["estimated_cost"])
+        return summary
+
     async def get_many(self, task_ids: Sequence[str]) -> List[Optional[Task]]:
         """批量读取任务（``MGET`` 分块），返回列表与输入等长。"""
         if not task_ids:
@@ -1536,6 +1784,7 @@ class RedisTaskRepository(TaskRepository):
     ) -> bool:
         """原子删除任务实体与全部派生索引（1 次往返）"""
         client = await self._get_client()
+        raw = await client.get(self._task_key(task_id))
         await self._unindex_task_ids([task_id])
         keys = self._delete_keys(task_id)
         if events:
@@ -1548,10 +1797,14 @@ class RedisTaskRepository(TaskRepository):
                 args=[task_id, "", *event_args],
             )
             event_repo.check_append_result(outcome)
-            return int(outcome) == 1
-        script = self._get_delete_script(client)
-        outcome = await script(keys=keys, args=[task_id, ""])
-        return int(outcome) == 1
+            deleted = int(outcome) == 1
+        else:
+            script = self._get_delete_script(client)
+            outcome = await script(keys=keys, args=[task_id, ""])
+            deleted = int(outcome) == 1
+        if deleted and raw:
+            await self._retire_scope_snapshots(self._parse_raw_tasks([raw]))
+        return deleted
 
     async def delete_batch(self, task_ids: List[str]) -> int:
         """批量删除任务
@@ -1566,6 +1819,7 @@ class RedisTaskRepository(TaskRepository):
             return 0
 
         client = await self._get_client()
+        raws = await client.mget([self._task_key(task_id) for task_id in task_ids])
         await self._unindex_task_ids(task_ids)
         script = self._get_delete_script(client)
         pipe = client.pipeline()
@@ -1573,6 +1827,12 @@ class RedisTaskRepository(TaskRepository):
             script(keys=self._delete_keys(task_id), args=[task_id, ""], client=pipe)
 
         outcomes = await pipe.execute()
+        deleted_raws = [
+            raw for raw, outcome in zip(raws, outcomes) if int(outcome) == 1
+        ]
+        deleted_tasks = self._parse_raw_tasks(deleted_raws)
+        if deleted_tasks:
+            await self._retire_scope_snapshots(deleted_tasks)
         return sum(1 for outcome in outcomes if int(outcome) == 1)
 
     async def delete_expired_terminal(
@@ -1605,6 +1865,7 @@ class RedisTaskRepository(TaskRepository):
         if not candidates:
             return []
 
+        raws = await client.mget([self._task_key(task_id) for task_id in candidates])
         await self._unindex_task_ids(candidates)
         script = self._get_delete_script(client)
         pipe = client.pipeline()
@@ -1613,6 +1874,11 @@ class RedisTaskRepository(TaskRepository):
                    args=[task_id, _TERMINAL_STATUS_FILTER], client=pipe)
         outcomes = await pipe.execute()
 
+        deleted_tasks = self._parse_raw_tasks([
+            raw for raw, outcome in zip(raws, outcomes) if int(outcome) == 1
+        ])
+        if deleted_tasks:
+            await self._retire_scope_snapshots(deleted_tasks)
         # 脚本已顺带将「实体不存在」与「已被改回非终态」的候选摘出过期索引，
         # 这里只需统计真正删掉的任务
         return [
@@ -2038,6 +2304,12 @@ class RedisTaskRepository(TaskRepository):
             sets.append(_query_index_key("type", query.task_type))
         if query.batch_id is not None:
             sets.append(_query_index_key("batch", query.batch_id))
+        if query.session_id is not None:
+            sets.append(_query_index_key("session", query.session_id))
+        if query.agent_id is not None:
+            sets.append(_query_index_key("agent", query.agent_id))
+        if query.agent_version is not None:
+            sets.append(_query_index_key("agent_version", query.agent_version))
         if query.task_group is not None:
             sets.append(_query_index_key("group", query.task_group))
         for tag in query.normalized_tags():
@@ -2857,6 +3129,35 @@ class RedisCheckpointRepository(CheckpointRepository):
             return None
         return _parse_checkpoint(task_id, version, raw)
 
+    async def list_records(self, task_id: str) -> List[CheckpointRecord]:
+        client = await self._get_client()
+        raw_map = await client.hgetall(self._ckpt_key(task_id))
+        records: List[CheckpointRecord] = []
+        for field, raw in raw_map.items():
+            record = _parse_checkpoint(task_id, field, raw)
+            if record is not None:
+                records.append(record)
+        records.sort(key=lambda item: item.version)
+        return records
+
+    async def truncate(self, task_id: str, version: int) -> int:
+        client = await self._get_client()
+        key = self._ckpt_key(task_id)
+        keep_version = int(version)
+        fields = await client.hkeys(key)
+        stale = []
+        for field in fields:
+            try:
+                field_version = int(field)
+            except (ValueError, TypeError):
+                continue
+            if field_version > keep_version:
+                stale.append(field)
+        if not stale:
+            return 0
+        await client.hdel(key, *stale)
+        return len(stale)
+
     async def prune(self, task_id: str, keep: int) -> int:
         client = await self._get_client()
         key = self._ckpt_key(task_id)
@@ -2913,3 +3214,210 @@ class RedisCheckpointRepository(CheckpointRepository):
         if self._client:
             await self._client.close()
             self._client = None
+
+
+#: Blackboard 原子操作：hash 存 JSON 值，lru zset 记最近访问，exp zset 记过期时刻。
+#: 所有清理 / 淘汰 / 读写都在同一 Lua 脚本内完成，跨进程并发写不会互相覆盖索引。
+_BB_KEYS_PREAMBLE = """
+if redis.replicate_commands then
+    redis.replicate_commands()
+end
+local hash_key = KEYS[1]
+local lru_key = KEYS[2]
+local exp_key = KEYS[3]
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local function purge_expired()
+    local expired = redis.call('ZRANGEBYSCORE', exp_key, '-inf', now)
+    for _, member in ipairs(expired) do
+        redis.call('HDEL', hash_key, member)
+        redis.call('ZREM', lru_key, member)
+        redis.call('ZREM', exp_key, member)
+    end
+end
+"""
+
+_BB_SET_LUA = _BB_KEYS_PREAMBLE + """
+local field = ARGV[1]
+local value = ARGV[2]
+local ttl = ARGV[3]
+local max_entries = tonumber(ARGV[4]) or 0
+purge_expired()
+local exists = redis.call('HEXISTS', hash_key, field)
+if exists == 0 and max_entries > 0 then
+    while redis.call('HLEN', hash_key) >= max_entries do
+        local oldest = redis.call('ZRANGE', lru_key, 0, 0)
+        if #oldest == 0 then
+            break
+        end
+        local victim = oldest[1]
+        redis.call('ZREM', lru_key, victim)
+        redis.call('HDEL', hash_key, victim)
+        redis.call('ZREM', exp_key, victim)
+    end
+end
+redis.call('HSET', hash_key, field, value)
+redis.call('ZADD', lru_key, now, field)
+if ttl ~= '' then
+    redis.call('ZADD', exp_key, now + tonumber(ttl), field)
+else
+    redis.call('ZREM', exp_key, field)
+end
+if max_entries > 0 then
+    while redis.call('HLEN', hash_key) > max_entries do
+        local oldest = redis.call('ZRANGE', lru_key, 0, 0)
+        if #oldest == 0 then
+            break
+        end
+        local victim = oldest[1]
+        if victim == field then
+            redis.call('ZADD', lru_key, now, field)
+            break
+        end
+        redis.call('ZREM', lru_key, victim)
+        redis.call('HDEL', hash_key, victim)
+        redis.call('ZREM', exp_key, victim)
+    end
+end
+return 1
+"""
+
+_BB_GET_LUA = _BB_KEYS_PREAMBLE + """
+local field = ARGV[1]
+local exp = redis.call('ZSCORE', exp_key, field)
+if exp and tonumber(exp) <= now then
+    redis.call('HDEL', hash_key, field)
+    redis.call('ZREM', lru_key, field)
+    redis.call('ZREM', exp_key, field)
+    return false
+end
+local value = redis.call('HGET', hash_key, field)
+if not value then
+    redis.call('ZREM', lru_key, field)
+    redis.call('ZREM', exp_key, field)
+    return false
+end
+redis.call('ZADD', lru_key, now, field)
+return value
+"""
+
+_BB_DELETE_LUA = _BB_KEYS_PREAMBLE + """
+local field = ARGV[1]
+local exp = redis.call('ZSCORE', exp_key, field)
+if exp and tonumber(exp) <= now then
+    redis.call('HDEL', hash_key, field)
+    redis.call('ZREM', lru_key, field)
+    redis.call('ZREM', exp_key, field)
+    return 0
+end
+local removed = redis.call('HDEL', hash_key, field)
+redis.call('ZREM', lru_key, field)
+redis.call('ZREM', exp_key, field)
+return removed
+"""
+
+_BB_COUNT_LUA = _BB_KEYS_PREAMBLE + """
+purge_expired()
+return redis.call('HLEN', hash_key)
+"""
+
+
+class RedisBlackboardStore(BlackboardStore):
+    """Redis Blackboard 存储（跨进程共享 + Lua 原子 TTL / LRU 淘汰）"""
+
+    def __init__(
+            self,
+            redis_url: str,
+            max_connections: int = 10,
+            max_entries: Optional[int] = None,
+    ):
+        self.redis_url = redis_url
+        self.max_connections = max_connections
+        self._max_entries = validate_blackboard_max_entries(max_entries)
+        self._client: Optional[Any] = None
+        self._set_script: Optional[Any] = None
+        self._get_script: Optional[Any] = None
+        self._delete_script: Optional[Any] = None
+        self._count_script: Optional[Any] = None
+
+    async def _get_client(self) -> Any:
+        if not HAS_REDIS:
+            raise RuntimeError("redis not installed. Run: pip install neotask[memory-redis]")
+        if self._client is None:
+            self._client = redis_compat.create_client(
+                self.redis_url,
+                max_connections=self.max_connections,
+                decode_responses=True,
+            )
+        return self._client
+
+    @staticmethod
+    def _keys() -> List[str]:
+        return [
+            redis_key("blackboard"),
+            redis_key("blackboard:lru"),
+            redis_key("blackboard:exp"),
+        ]
+
+    @staticmethod
+    def _field(key: str, scope: Optional[str]) -> str:
+        validate_blackboard_key(key)
+        scope_text = normalize_blackboard_scope(scope)
+        return json.dumps([scope_text, key], ensure_ascii=False, separators=(",", ":"))
+
+    async def _scripts(self) -> Tuple[Any, Any, Any, Any]:
+        client = await self._get_client()
+        if self._set_script is None:
+            self._set_script = client.register_script(_BB_SET_LUA)
+            self._get_script = client.register_script(_BB_GET_LUA)
+            self._delete_script = client.register_script(_BB_DELETE_LUA)
+            self._count_script = client.register_script(_BB_COUNT_LUA)
+        return (
+            self._set_script,
+            self._get_script,
+            self._delete_script,
+            self._count_script,
+        )
+
+    async def set(
+            self,
+            key: str,
+            value: Any,
+            ttl: Optional[float] = None,
+            *,
+            scope: Optional[str] = None,
+    ) -> bool:
+        field = self._field(key, scope)
+        payload = json.dumps(value, ensure_ascii=False)
+        ttl_arg = "" if ttl is None else repr(float(ttl))
+        set_script, _, _, _ = await self._scripts()
+        await set_script(
+            keys=self._keys(),
+            args=[field, payload, ttl_arg, str(self._max_entries or 0)],
+        )
+        return True
+
+    async def get(self, key: str, *, scope: Optional[str] = None) -> Any:
+        field = self._field(key, scope)
+        _, get_script, _, _ = await self._scripts()
+        raw = await get_script(keys=self._keys(), args=[field])
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    async def delete(self, key: str, *, scope: Optional[str] = None) -> bool:
+        field = self._field(key, scope)
+        _, _, delete_script, _ = await self._scripts()
+        removed = await delete_script(keys=self._keys(), args=[field])
+        return bool(removed)
+
+    async def count(self) -> int:
+        _, _, _, count_script = await self._scripts()
+        total = await count_script(keys=self._keys(), args=[])
+        return int(total or 0)
+
+    async def close(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.close()

@@ -64,7 +64,10 @@ def main():
         print("恢复出队，等待执行...\n")
 
         results = pool.wait_all(task_ids, timeout=10)
-        failed = [tid for tid, r in results.items() if isinstance(r, dict) and "error" in r]
+        failed = [
+            view["task_id"] for view in results
+            if view and view["status"] != "success"
+        ]
 
         print(f"\n实际执行顺序: {' → '.join(EXECUTED)}")
         expected = ["CRITICAL", "HIGH", "NORMAL", "LOW"]

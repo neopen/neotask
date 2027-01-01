@@ -78,8 +78,8 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 **目标**：在不引入任何控制面前提下，把本地执行能力补全到可直接支撑生产任务的程度。
 
 > **实现依据**：本节范围已由 [neotask-v1.1.0-design.md](./neotask-v1.1.0-design.md) 定稿细化，
-> 其中第 5 项 Blackboard 收缩为仅 Memory 后端，第 7 项外部 task_id 在 1.0.x 已基本落地、本版本
-> 仅补 `task_exists()` 的重复提交校验。与本文档冲突处以设计文档为准。
+> 其中第 5 项 Blackboard 在 v1.1 收缩为仅 Memory 后端（v1.14 起已端口化并支持 Memory / SQLite / Redis 三后端），
+> 第 7 项外部 task_id 在 1.0.x 已基本落地、本版本仅补 `task_exists()` 的重复提交校验。与本文档冲突处以设计文档为准。
 
 ### P0 功能项
 
@@ -115,11 +115,15 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 - `task.failed` 事件携带 `reason` 字段，区别于系统异常。
 - 收尾语义与持久化细节见设计文档决策 2；用法见 `examples/17_business_failure.py`。
 
-#### 5. 本地上下文读写原语（Blackboard，已交付）
-- `context_set(key, value, ttl=...)` / `context_get(key)` / `context_delete(key)`。
-- 仅实现 Memory 后端（进程内 dict + 惰性 TTL 清理）；SQLite / Redis 调用时抛
-  `UnsupportedFeatureError`，不静默降级。
-- 仅在单进程内生效，**不承担跨服务数据传递职责**；用法见 `examples/21_blackboard.py`。
+#### 5. 共享上下文读写原语（Blackboard，已交付；v1.14 三后端化）
+- `context_set(key, value, ttl=..., scope=...)` / `context_get(key, scope=...)` / `context_delete(key, scope=...)`（含 `_async` 变体）。
+- v1.1 仅实现 Memory 后端；v1.14 起统一为 `BlackboardStore` 端口，Memory / SQLite / Redis 三后端可用，并支持
+  `TaskPool` / `TaskScheduler` 的 `blackboard_store=` 注入。
+- 命名空间通过 `scope` 隔离（如 `task:<id>` / `group:<g>` / `session:<s>`，`None` 为全局）；支持可选 TTL 与全局条目上限
+  `blackboard_max_entries`（按最近访问 LRU 淘汰）。外部后端只支持 JSON 可序列化值，并发写同一键以最后一次写入为准。
+- Memory 后端保持进程内 dict + 惰性 TTL 清理与同步调用兼容；SQLite / Redis 后端可跨进程共享，SQLite 随基础包提供，
+  Redis 需 `neotask[memory-redis]`（`neotask[memory-sqlite]` 为别名）。
+- Blackboard 仍是本地 SDK 共享上下文，**不承担跨服务契约数据传递职责**；用法见 `examples/21_blackboard.py`。
 
 #### 6. 事件类型补全（已交付）
 - 已有：`task.created` / `task.started` / `task.completed` / `task.failed` /
@@ -138,7 +142,7 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 ### 验收标准
 
-- Memory / SQLite / Redis 后端下所有功能可用（Blackboard 仅 Memory），每项配示例与测试，
+- Memory / SQLite / Redis 后端下所有功能可用（Blackboard 自 v1.14 起三后端统一），每项配示例与测试，
   新增模块行覆盖率 ≥80%。
 - 线协议与契约文档一致，不出现文档未覆盖的公开字段。
 
@@ -434,7 +438,7 @@ hotfix 从维护线发布后需回流 `main` / `dev`。1.8 / 1.9 均属 1.x，�
 
 ### 3. 等待语义
 
-- 进入等待自动保存一次 checkpoint（执行器未保存时以空状态占位）；signal payload 通过保留键 `task.data["__signal__"]` 注入，业务不得占用该键。
+- 进入等待前确保存在可恢复 checkpoint（执行器未保存且无历史版本时以空状态占位保存一次）；signal payload 通过保留键 `task.data["__signal__"]` 注入，业务不得占用该键。
 - payload 被 `wait_for_signal` 消费后清除，并记录等待序号，避免同一任务用同一等待键二次挂起时误命中旧信号。
 - 默认不超时（等人没有系统超时）；显式传 `timeout` 或配置 `waiting_timeout` 时，到期转 `failed` 且 `failure_reason="waiting_timeout"`，由调度线程扫描触发。
 - 等待任务不参与 RUNNING 超时回收、心跳续期与故障回收；节点下线不影响等待任务，任何节点都可 signal。
@@ -1222,9 +1226,10 @@ HTTPS webhook / gRPC / MQ，实例注册可用 HTTPS / gRPC / Redis。端到端�
 ## 九、文档同步要求
 
 - 线协议变更先改 [neotask-execution-contract.md](./neotask-execution-contract.md)，再改实现。
-- 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.13.0 已发布；v1.12 为生产预设、
-  事件驱动等待与扩展配方，已发布（2026-12-18）；v1.13 为流式回收（C1）/预算护栏（C2）/重试分类（C3）/
-  智能体实践（C4），已发布（2026-12-20）；v2.0 为
+- 版本状态变化时同步 README / README_zh 的路线图区块（当前 v1.14.0 已发布（2026-12-27）；
+  v1.12 为生产预设、事件驱动等待与扩展配方，已发布（2026-12-18）；v1.13 为流式回收（C1）/
+  预算护栏（C2）/重试分类（C3）/智能体实践（C4），已发布（2026-12-20）；v1.14 为 Blackboard 三后端 /
+  Session / Evals / Analytics / Checkpoint 回退 / SQLite 组提交；v2.0 为
   NeoFlow 执行面接入；沙箱为可选伴随组件 `neotask-sandbox`，独立版本）。
 - 每个发布版本同步 `examples/readme.txt` 索引与 CHANGELOG（由 release-please 生成）。
 

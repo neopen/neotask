@@ -50,7 +50,7 @@ def build_app():
 
     @asynccontextmanager
     async def lifespan(app):
-        pool = TaskPool(
+        async with TaskPool(
             executor=generate,
             config=TaskPoolConfig(
                 worker_concurrency=2,
@@ -58,13 +58,9 @@ def build_app():
                 enable_reclaimer=False,
                 enable_heartbeat=False,
             ),
-        )
-        pool.start()
-        app.state.pool = pool
-        try:
+        ) as pool:
+            app.state.pool = pool
             yield
-        finally:
-            pool.shutdown()
 
     app = FastAPI(title="NeoTask FastAPI Embed", lifespan=lifespan)
 

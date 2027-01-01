@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import sys
 import time
 from typing import Callable
 
@@ -17,6 +18,7 @@ from neotask.utils import dedicated_loop
 from neotask.utils.dedicated_loop import (
     DedicatedLoopError,
     DedicatedLoopRunner,
+    _new_loop,
     get_shared_loop,
     run_on_loop,
 )
@@ -34,6 +36,18 @@ def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> None:
 
 def _stop(loop: asyncio.AbstractEventLoop) -> None:
     loop.call_soon_threadsafe(loop.stop)
+
+
+def test_dedicated_loop_uses_selector_on_windows():
+    """Windows 上专用 I/O loop 必须避开 Proactor，防止关闭 socket 打死 loop。"""
+    loop = _new_loop()
+    try:
+        if sys.platform == "win32":
+            assert isinstance(loop, asyncio.SelectorEventLoop)
+        else:
+            assert isinstance(loop, asyncio.AbstractEventLoop)
+    finally:
+        loop.close()
 
 
 def test_loop_is_rebuilt_after_stop():
